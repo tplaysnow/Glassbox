@@ -43,5 +43,9 @@ $env:INCLUDE = "$($msvc.FullName)\include;" + (('ucrt', 'shared', 'um', 'winrt' 
 # Blood refuses a cache inside the checkout it builds. An empty .git folder makes app\ its own checkout (Git ignores it).
 if (-not (Test-Path "$bb\app\.git")) { New-Item -ItemType Directory -Force "$bb\app\.git" | Out-Null }
 
+# The linker reads this: put the part of Microsoft's C runtime that Windows doesn't bring along into the program, so that it starts on
+# every PC. The rest (ucrt) belongs to Windows.
+$env:LINK = 'libvcruntime.lib'
+
 $env:PATH = "$bloodBin;$(Split-Path $env:BLOOD_CC);$env:PATH"
 Set-Location $bb

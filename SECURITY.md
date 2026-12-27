@@ -10,7 +10,7 @@ maintainers can read it. If you can't find that button, send a maintainer a dire
 
 We'll answer as soon as we can, keep you informed, and name you in the fix if you like. This is a small project without a bounty.
 
-Until version 1 is out, only the newest code is looked after.
+Only the newest version is looked after.
 
 ## What we rely on
 

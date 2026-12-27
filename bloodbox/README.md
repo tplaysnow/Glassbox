@@ -28,8 +28,8 @@ Set-ExecutionPolicy -Scope Process Bypass   # if PowerShell refuses to run scrip
 .\tools\build.ps1 -NoTests   # only check and build
 ```
 
-`out\Bloodbox.exe` is the whole program. It runs on processors without AVX2, too. On another PC it may need Microsoft's Visual C++
-Redistributable, like Glassbox.
+`out\Bloodbox.exe` is the whole program. It runs on processors without AVX2, too, and needs nothing that Windows doesn't
+bring along. The [releases](https://github.com/tplaysnow/Glassbox/releases/latest) have it ready to run.
 
 ## How we know that it is the same
 

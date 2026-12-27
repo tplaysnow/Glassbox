@@ -5,7 +5,9 @@ fills your drives and what your graphics card is up to, and it lets you do somet
 
 ![The Processes tab: cards for CPU, GPU, memory, disk and network above a list of processes, with details of one beside it](docs/images/processes.webp)
 
-**Version 1 is in progress.** There is no download yet: for now you [build it yourself](#build-it), which takes some minutes the first time.
+**[Download Glassbox for Windows 11](https://github.com/tplaysnow/Glassbox/releases/latest)**: `Glassbox.exe` is the whole program. It needs no
+installation and no administrator rights. It isn't signed, so Windows may warn you the first time: choose "More info" and "Run anyway". Or
+[build it yourself](#build-it).
 
 ## What it does
 
@@ -35,9 +37,8 @@ cargo build --release
 .\target\release\glassbox.exe
 ```
 
-That one file is the whole program. It needs no installation and no administrator rights. Some things, such as ending another user's
-process, work only when it runs as administrator, and Glassbox says so when that matters. On another PC it may need Microsoft's Visual C++
-Redistributable.
+Some things, such as ending another user's process, work only when it runs as administrator, and Glassbox says so when that matters.
+To give your exe to others, build it as [docs/development.md](docs/development.md#building-and-testing) describes.
 
 ## What it saves and sends
 

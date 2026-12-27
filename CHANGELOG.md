@@ -2,7 +2,7 @@
 
 What changes for the people who use Glassbox. The newest is on top.
 
-## 1.0.0, in progress
+## 0.1.0, December 27, 2026
 
 The first version, for Windows 11:
 
@@ -12,3 +12,4 @@ The first version, for Windows 11:
 - GPU: overview and processes
 - AI: a local MCP server for your own AI apps, you decide what they may do
 - An appearance panel for transparency, glow and light
+- Bloodbox, the same app written in the language Blood

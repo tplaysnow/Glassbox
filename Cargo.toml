@@ -1,10 +1,11 @@
 [package]
 name = "glassbox"
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Glassbox - a lightweight liquid-glass task manager for Windows"
 license = "GPL-3.0-only"
+repository = "https://github.com/tplaysnow/Glassbox"
 readme = "README.md"
 publish = false
 

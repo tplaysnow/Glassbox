@@ -48,8 +48,8 @@ other pages.
 `cargo build --release` and `cargo test --release` are all you need. `env.ps1` is a convenience: dot-source it (`. .\env.ps1`) and
 everything that cargo writes stays in this folder.
 
-Use it for every program that you give to others: without it, the exe contains the name of your Windows account (Rust writes the paths of
-source files into its error messages).
+Use it for every program that you give to others. Without it, the exe contains the name of your Windows account (Rust writes the paths of
+source files into its error messages), and it doesn't start on a PC without Microsoft's Visual C++ runtime.
 
 These tests are ignored unless you ask for them with `-- --ignored`:
 
