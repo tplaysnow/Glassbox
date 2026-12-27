@@ -1,6 +1,6 @@
 # How we treat each other
 
-Everyone is welcome here, whatever their experience, origin, gender, age, religion, language or abilities.
+Everyone is welcome here.
 
 - Be friendly and patient. Criticize the work, not the person.
 - No insults, harassment, threats, sexual remarks or attention, and no publishing of other people's private data.
