@@ -1,0 +1,93 @@
+/// GPU calls: the kernel graphics interface (`D3DKMT*` in `gdi32`), performance counters (PerfLib V2 in
+/// `advapi32`), device properties (`cfgmgr32`) and the shapes of NVML's functions.
+namespace os
+
+// ------------------------------------------------------------------ D3DKMT
+
+/// `D3DKMT_QUERYSTATISTICS`: a question about one adapter, and Windows' answer.
+@repr(C)
+pub struct GpuQuery {
+    pub kind: u32 = 0
+    /// The adapter's LUID in two halves.
+    pub luid_low: u32 = 0
+    pub luid_high: u32 = 0
+    pub process: u64 = 0
+    /// A union in C. Every value read here is a whole `u64`, or half of one.
+    pub answer: [u64; 97] = [0; 97]
+    /// Which node, segment or physical adapter.
+    pub index: u32 = 0
+    pub reserved: u32 = 0
+}
+
+/// `D3DKMT_ENUMADAPTERS2`: `list` is the address of `count` `D3DKMT_ADAPTERINFO`s (20 bytes each).
+@derive(Copy)
+@repr(C)
+pub struct AdapterList { pub count: u32 = 0, pub list: u64 = 0 }
+
+/// `D3DKMT_QUERYADAPTERINFO`: `data` is the address of `bytes` bytes, whose layout depends on `kind`.
+@derive(Copy)
+@repr(C)
+pub struct AdapterQuery { pub adapter: u32 = 0, pub kind: u32 = 0, pub data: u64 = 0, pub bytes: u32 = 0 }
+
+// ------------------------------------------------------------------ PerfLib V2
+
+/// `PERF_COUNTER_IDENTIFIER` and the instance name that follows it ("*").
+@derive(Copy)
+@repr(C)
+pub struct CounterRequest {
+    pub set: Guid = Guid {}
+    pub status: u32 = 0
+    pub size: u32 = 48
+    pub counter: u32 = 0
+    /// `PERF_WILDCARD_COUNTER`: every instance.
+    pub instance: u32 = 0xFFFF_FFFF
+    pub index: u32 = 0
+    pub reserved: u32 = 0
+    pub name: [u16; 4] = [0x2A, 0, 0, 0]
+}
+
+/// `DEVPROPKEY`
+@derive(Copy)
+@repr(C)
+pub struct PropertyKey { pub set: Guid = Guid {}, pub id: u32 = 0 }
+
+/// `nvmlPciInfo_t`
+@repr(C)
+pub struct NvPci {
+    pub legacy_id: [u8; 16] = [0; 16]
+    pub domain: u32 = 0
+    pub bus: u32 = 0
+    pub device: u32 = 0
+    pub device_id: u32 = 0
+    pub subsystem_id: u32 = 0
+    pub bus_id: [u8; 32] = [0; 32]
+}
+
+pub shareable extern service Graphics {
+    fn enum_adapters(mut list: AdapterList) -> i32 = "D3DKMTEnumAdapters2"
+    /// `D3DKMT_CLOSEADAPTER` holds nothing but the handle.
+    fn close_adapter(mut adapter: u32) -> i32 = "D3DKMTCloseAdapter"
+    fn query_adapter(mut q: AdapterQuery) -> i32 = "D3DKMTQueryAdapterInfo"
+    fn query_statistics(mut q: GpuQuery) -> i32 = "D3DKMTQueryStatistics"
+
+    fn open_query(machine: Option<Ptr>, mut h: u64) -> u32 = "PerfOpenQueryHandle"
+    fn close_query(h: u64) -> u32 = "PerfCloseQueryHandle"
+    fn add_counter(h: u64, mut counter: CounterRequest, bytes: u32) -> u32 = "PerfAddCounters"
+    fn query_data(h: u64, @ptr mut out: [u8], bytes: u32, mut needed: u32) -> u32 = "PerfQueryCounterData"
+    fn counter_set_info(machine: Option<Ptr>, set: Guid, what: u32, language: u32, @ptr mut out: [u8], bytes: u32, mut needed: u32) -> u32 = "PerfQueryCounterSetRegistrationInfo"
+    fn counter_sets(machine: Option<Ptr>, @ptr mut out: [Guid], n: u32, mut found: u32) -> u32 = "PerfEnumerateCounterSet"
+
+    fn device_node(mut node: u32, @ptr instance: [u16], flags: u32) -> u32 = "CM_Locate_DevNodeW"
+    fn device_property(node: u32, key: PropertyKey, mut kind: u32, @ptr mut out: [u8], mut bytes: u32, flags: u32) -> u32 = "CM_Get_DevNode_PropertyW"
+
+    // NVML's functions by shape: `f` is the function's address, `device` NVML's own handle.
+    @indirect fn nv(f: u64) -> i32
+    @indirect fn nv_count(f: u64, mut out: u32) -> i32
+    @indirect fn nv_text(f: u64, @ptr mut out: [u8], bytes: u32) -> i32
+    @indirect fn nv_device(f: u64, index: u32, mut out: u64) -> i32
+    @indirect fn nv_pci(f: u64, device: u64, mut out: NvPci) -> i32
+    @indirect fn nv_u32(f: u64, device: u64, mut out: u32) -> i32
+    @indirect fn nv_u64(f: u64, device: u64, mut out: u64) -> i32
+    @indirect fn nv_of(f: u64, device: u64, what: u32, mut out: u32) -> i32
+    @indirect fn nv_pair(f: u64, device: u64, mut a: u32, mut b: u32) -> i32
+}

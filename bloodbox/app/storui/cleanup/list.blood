@@ -1,0 +1,435 @@
+/// The items that can be cleaned: rows in three sections, each with its size, its button and, opened, its folders.
+/// Port of the item list in src/storui/cleanup.rs.
+namespace storui.cleanup
+
+priv const ROW_H: f32 = 64.0
+priv const RESULT_H: f32 = 18.0
+priv const PATH_H: f32 = 28.0
+/// How wide the lines of the empty list are, while it is being read.
+priv const SKELETON: [f32; 8] = [0.46, 0.30, 0.38, 0.26, 0.42, 0.33, 0.28, 0.4]
+
+/// A place in the list, from the top. Rows glide between them.
+@derive(Copy)
+priv struct Slot {
+    /// The item that belongs here.
+    item: u64
+    y: f32
+    h: f32
+    /// How far it is opened, 0..1.
+    open: f32
+    /// A section begins here: the top and the height of its title.
+    title: Option<(f32, f32)>
+    /// Where the item is painted now.
+    shown: f32 = 0.0
+}
+
+/// Puts the items in `st.nav` in the order they have on screen: by section, and in there as they were found while
+/// measuring, then the largest first (until the next scan). They are never sorted again under the pointer or while
+/// something asks for a second click, and rows glide to their new places.
+priv fn sort_items(mut st: State, ui: gui.Ui, c: storage.CleanupState) {
+    let n = c.items.len()
+    let on_list = if ui.pointer.pos is .Some(p) && st.list_rect is .Some(r) { r.contains(p) } else { false }
+    if !c.scanning && c.updated is .Some(_) && st.order_for != c.updated && !on_list && st.confirm is .None {
+        let largest = [i for i in 0..n]
+        largest.sort_by { a, b => (c.items[b].size ?? 0).cmp(c.items[a].size ?? 0) }
+        st.order = [c.items[i].id.clone() for i in largest]
+        st.order_for = c.updated
+    }
+    // Until the first scan is done, the order they were found in. After that the last one holds, also during another
+    // scan, and new items come last.
+    st.ranks.clear()
+    for i in c.items { st.ranks.push(rank_of(st.order, i.id)) }
+    st.nav.clear()
+    for s in SECTIONS {
+        let from = st.nav.len()
+        for i in 0..n {
+            if c.items[i].safety != s { continue }
+            let at = st.nav.len()
+            st.nav.push(i)
+            while at > from && st.ranks[st.nav[at - 1]] > st.ranks[i] {
+                st.nav[at] = st.nav[at - 1]
+                at -= 1
+            }
+            st.nav[at] = i
+        }
+    }
+}
+
+/// Where `id` is in `order`; new ones come last.
+priv fn rank_of(order: [str], id: str) -> u64 {
+    for k in 0..order.len() { if order[k] == id { return k } }
+    std.u64.MAX
+}
+
+priv fn list_panel(mut ui: gui.Ui, r: gui.Rect, mut st: State, c: storage.CleanupState, nav: [u64], mut cx: pages.Cx) needs { os.Host, desk.All } {
+    st.list_rect = .Some(r.intersect(ui.clip))
+    netui.widgets.panel(mut ui, r)
+    let inner = r.shrink2(6.0, 8.0)
+    if c.items.len() == 0 { list_placeholder(mut ui, inner, mut st, c); return }
+    ui.begin_scope(inner)
+    ui.begin_scroll(ui.id().with("cl-list"))
+    ui.spacing = gui.vec2(0.0, 0.0)
+    list_rows(mut ui, mut st, c, nav, mut cx)
+    ui.add_space(6.0)
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+priv fn list_card(mut ui: gui.Ui, w: f32, mut st: State, c: storage.CleanupState, nav: [u64], mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let (r, _) = ui.allocate(w, if c.items.len() == 0 { 330.0 } else { std.f32.max(st.list_h, 120.0) }, .Hover)
+    st.list_rect = .Some(r.intersect(ui.clip))
+    netui.widgets.panel(mut ui, r)
+    let inner = r.shrink2(6.0, 8.0)
+    if c.items.len() == 0 { list_placeholder(mut ui, inner, mut st, c); return }
+    let top = begin_measured(mut ui, inner)
+    list_rows(mut ui, mut st, c, nav, mut cx)
+    let need = end_measured(mut ui, top) + 16.0 + 6.0
+    if std.f32.abs(need - st.list_h) > 0.5 {
+        st.list_h = need
+        ui.request_repaint()
+    }
+}
+
+/// Starts a region at `r` that leaves the one around it alone. `end_measured` ends it and says how high it became.
+priv fn begin_measured(mut ui: gui.Ui, r: gui.Rect) -> f32 {
+    ui.begin_region(r)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    ui.cursor_rect().top()
+}
+priv fn end_measured(mut ui: gui.Ui, top: f32) -> f32 {
+    let h = ui.cursor_rect().top() - top
+    let _ = ui.end_region()
+    h
+}
+
+/// Starts a part that takes up all of `r` in the region around it, so that what follows is never placed over it.
+/// `ui.end_scope()` ends it.
+priv fn begin_part(mut ui: gui.Ui, r: gui.Rect) {
+    ui.begin_scope(r)
+    ui.expand_to(r)
+}
+
+priv fn head_h(it: storage.CleanItem) -> f32 { ROW_H + (if it.result is .Some(_) { RESULT_H } else { 0.0 }) }
+priv fn paths_h(it: storage.CleanItem) -> f32 { std.num.max(it.paths.len(), 1).to_f32() * PATH_H + 10.0 }
+
+priv fn smooth(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Where row `rank` is, also between two places.
+priv fn slot_y(slots: [Slot], rank: f32) -> f32 {
+    if slots.len() == 0 { return 0.0 }
+    let r = std.f32.clamp(rank, 0.0, (slots.len() - 1).to_f32())
+    let k = std.f32.floor(r).to_u64()
+    let a = slots[k].y
+    let b = if k + 1 < slots.len() { slots[k + 1].y } else { a }
+    a + (b - a) * (r - std.f32.trunc(r))
+}
+
+priv fn list_rows(mut ui: gui.Ui, mut st: State, c: storage.CleanupState, nav: [u64], mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let w = ui.available_width()
+    let slots = std.mem.take(mut st.slots)
+    slots.clear()
+    let y: f32 = 0.0
+    let last: Option<storage.Safety> = .None
+    for i in nav {
+        let it = c.items[i]
+        let title: Option<(f32, f32)> = .None
+        if last != .Some(it.safety) {
+            let h: f32 = if last is .None { 36.0 } else { 48.0 }
+            last = .Some(it.safety)
+            title = .Some((y, h))
+            y += h
+        }
+        let open = smooth(ui.animate_bool(gui.id("cl-open").with(it.id), st.expanded.contains(it.id), 0.22))
+        let h = head_h(it) + paths_h(it) * open
+        slots.push(Slot { item: i, y, h, open, title })
+        y += h
+    }
+    let (all, _) = ui.allocate(w, y, .Hover)
+
+    // A spring holds each row's place in the list, so they glide when they are sorted again. Heights follow exactly.
+    let chosen: Option<u64> = .None
+    for k in 0..slots.len() {
+        let id = c.items[slots[k].item].id
+        let (rank, _) = glass.spring(mut ui, gui.id("cl-rank").with(id), k.to_f32())
+        slots[k].shown = all.top() + slot_y(slots, rank)
+        if chosen is .None && st.selected is .Some(s) && s == id { chosen = .Some(k) }
+    }
+
+    // The springy blue glass follows the chosen row, below what is in the rows.
+    let (sel_y, sel_h) = (gui.id("cl-sel-y"), gui.id("cl-sel-h"))
+    if chosen is .Some(k) {
+        let (yy, v) = glass.spring(mut ui, sel_y, slots[k].shown - all.top())
+        let (hh, _) = glass.spring(mut ui, sel_h, head_h(c.items[slots[k].item]))
+        netui.widgets.selection_pill(mut ui, all.left(), w, all.top() + yy, hh, std.f32.min(std.f32.abs(v) * 0.012, 8.0))
+    } else {
+        glass.forget_spring(mut ui, sel_y)
+        glass.forget_spring(mut ui, sel_h)
+    }
+
+    for s in slots {
+        if s.title is .Some(t) { section_header(mut ui, gui.rect_at(gui.pos2(all.left(), all.top() + t.0), w, t.1), c.items[s.item].safety, c) }
+        row(mut ui, gui.rect_at(gui.pos2(all.left(), s.shown), w, s.h), s.item, s.open, mut st, c, mut cx)
+    }
+    st.slots = move slots
+}
+
+priv fn section_header(mut ui: gui.Ui, r: gui.Rect, s: storage.Safety, c: storage.CleanupState) {
+    let (label, sub, accent) = match s {
+        .Safe => ("Safe to clean", "Temporary files and caches that rebuild themselves", glass.GREEN)
+        .Review => ("Review", "Your own files — look before you delete", glass.ORANGE)
+        .System => ("Windows tools", "Cleaned up by Windows' own tools", glass.BLUE)
+    }
+    let cy = r.bottom() - 15.0
+    let x = r.left() + 16.0
+    let dot = gui.pos2(x + 4.0, cy)
+    glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(accent, 160), 10.0)
+    ui.disc(dot, 3.5, glass.lerp_color(accent, gui.WHITE, 0.25))
+    let lr = glass.caps(mut ui, gui.pos2(x + 13.0, cy - 7.0), label, glass.text2())
+    let bytes = total(c) { i => i.safety == s }
+    let right = r.right() - 16.0
+    if bytes > 0 { right = ui.text(gui.pos2(r.right() - 16.0, cy), .RightCenter, fmt.bytes(bytes), gui.font_sb(12.5), glass.text2()).left() }
+    let sx = lr.right() + 10.0
+    let sw = right - 16.0 - sx
+    if sw > 60.0 {
+        let g = glass.elided(mut ui, sub, sw, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(sx, cy - g.size().y / 2.0), g)
+    }
+}
+
+/// What an item's button says: before, when it asks again, and while it works.
+priv fn labels(a: storage.CleanAction) -> (str, str, str) {
+    match a {
+        .EmptyRecycleBin => ("Empty", "Click again to empty", "Emptying…")
+        .DeleteOld => ("Clean", "Click again to clean", "Cleaning…")
+        .Recycle => ("Move to Bin", "Click again to move", "Moving…")
+        .Open => ("Review", "Review", "Opening…")
+        .DiskCleanup => ("Open Disk Cleanup", "Open Disk Cleanup", "Opening…")
+    }
+}
+
+priv fn destructive(a: storage.CleanAction) -> bool { a is .EmptyRecycleBin | .DeleteOld | .Recycle }
+
+@derive(Copy, Eq, Show)
+priv enum Pill {
+    /// It can be clicked: its colour, and whether it stands out.
+    Go(glass.Tone, bool)
+    /// It can't. True while something is going on.
+    Off(bool)
+}
+
+/// An item's button. Writes what it says to `label`.
+priv fn pill_state(mut label: str, it: storage.CleanItem, admin: bool, armed: bool) -> Pill {
+    let (name, confirm, busy) = labels(it.action)
+    label.clear()
+    if it.busy { label.push(busy); return .Off(true) }
+    if it.needs_admin && !admin { label.push("Needs administrator"); return .Off(false) }
+    if destructive(it.action) {
+        match it.size {
+            // It is being measured: nothing to confirm until its size is known.
+            .None => { label.push("Measuring…"); return .Off(true) }
+            .Some(0) => { label.push(name); return .Off(false) }
+            // It says how much goes: "Click again to empty 25.0 GB".
+            .Some(b) if armed => {
+                label.push(confirm)
+                label.push(" ")
+                label.push(fmt.bytes(b))
+                return .Go(.Danger, true)
+            }
+            .Some(_) => {}
+        }
+    }
+    label.push(name)
+    if it.action is .Open && it.paths.len() == 0 { .Off(false) } else { .Go(.Glass, false) }
+}
+
+priv fn files_text(n: u64) -> str { if n == 0 { "" } else if n == 1 { "1 file" } else { "${util.thousands(n)} files" } }
+
+priv fn text_w(mut ui: gui.Ui, s: str, f: gui.Font) -> f32 { ui.line_of(s, f, glass.TEXT).size().x }
+
+priv fn row(mut ui: gui.Ui, r: gui.Rect, i: u64, open: f32, mut st: State, c: storage.CleanupState, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let it = c.items[i]
+    let (sign, color) = (st.looks[i].sign, st.looks[i].color)
+    let head = gui.rect_at(r.min, r.width(), head_h(it))
+    let id = gui.id("cl-row").with(it.id)
+    let resp = ui.interact(head, id, .Click)
+    let selected = if st.selected is .Some(s) { s == it.id } else { false }
+    if selected && st.scroll_sel {
+        ui.scroll_to_rect(head.expand2(0.0, 10.0), .None)
+        st.scroll_sel = false
+    }
+    let hovered = ui.contains_pointer(head)
+    if hovered && !selected { netui.widgets.row_hover(mut ui, head) }
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+
+    let top = head.top()
+    let mid = top + 32.0
+    chevron(mut ui, gui.pos2(head.left() + 15.0, mid), 3.6, open, if hovered || selected { glass.TEXT } else { glass.text3() })
+    let tile_r = gui.rect_around(gui.pos2(head.left() + 45.0, mid), 36.0, 36.0)
+    tile(mut ui, tile_r, sign, color)
+
+    // The button, on the right. It glides to its new width when it says something else.
+    let label = std.mem.take(mut st.line)
+    let kind = pill_state(mut label, it, cx.is_admin, confirming(st, ui, it.id))
+    let target_w = std.f32.max(text_w(mut ui, label, gui.font_sb(13.0)) + 32.0, 84.0)
+    let pw = ui.animate_value(id.with("pw"), target_w, 0.16)
+    let pill = gui.rect_at(gui.pos2(head.right() - 14.0 - pw, mid - 15.0), pw, 30.0)
+
+    // The size, left of it.
+    let sx = pill.left() - 16.0
+    match it.size {
+        // Something to delete whose size isn't known outside a scan is being measured again (the Recycle Bin after Space).
+        .None if c.scanning || it.busy || destructive(it.action) => {
+            shimmer(mut ui, gui.ltrb(sx - 62.0, top + 15.0, sx, top + 29.0), 7.0)
+            shimmer(mut ui, gui.ltrb(sx - 40.0, top + 36.0, sx, top + 45.0), 4.5)
+        }
+        .None | .Some(0) if it.action is .DiskCleanup => {}
+        .None => { let _ = ui.text(gui.pos2(sx, top + 22.0), .RightCenter, "—", gui.font_sb(15.0), glass.text3()) }
+        // Without administrator rights such a folder can't be read: 0 means "unknown", not "empty".
+        .Some(0) if it.needs_admin && !cx.is_admin => { let _ = ui.text(gui.pos2(sx, top + 22.0), .RightCenter, "—", gui.font_sb(15.0), glass.text3()) }
+        .Some(0) => { let _ = ui.text(gui.pos2(sx, top + 22.0), .RightCenter, "Empty", gui.font_sb(13.5), glass.text3()) }
+        .Some(b) => {
+            let _ = ui.text(gui.pos2(sx, top + 22.0), .RightCenter, fmt.bytes(b), gui.font_sb(15.0), glass.TEXT)
+            if it.files > 0 { let _ = ui.text(gui.pos2(sx, top + 41.0), .RightCenter, files_text(it.files), gui.font(11.5), glass.text3()) }
+        }
+    }
+
+    // What it is, and what came of cleaning it.
+    let tx = tile_r.right() + 14.0
+    let tw = std.f32.max(sx - 92.0 - tx, 40.0)
+    let g = glass.elided(mut ui, it.title, tw, gui.font_sb(14.0), glass.TEXT)
+    let title_w = g.size().x
+    ui.galley(gui.pos2(tx, top + 13.0), g)
+    if it.needs_admin && title_w + 70.0 < tw { lock_badge(mut ui, gui.pos2(tx + title_w + 8.0, top + 22.0), cx.is_admin) }
+    let g = glass.elided(mut ui, it.detail, tw, gui.font(12.0), glass.text3())
+    ui.galley(gui.pos2(tx, top + 33.0), g)
+    if it.result is .Some(said) { outcome(mut ui, gui.pos2(tx, top + 58.5), std.f32.max(sx - tx - 18.0, 40.0), said, it.result_ok) }
+    if it.busy { busy_bar(mut ui, gui.ltrb(tx, head.bottom() - 7.0, pill.right(), head.bottom() - 4.0), color) }
+
+    match kind {
+        .Off(works) => pill_off(mut ui, pill, label, works)
+        .Go(tone, stands_out) => {
+            let pressed = glass.pill_button(mut ui, id.with("act"), pill, label, tone, stands_out)
+            if deliberate(ui, pressed) {
+                st.selected = .Some(it.id.clone())
+                act(ui, mut st, c, it, cx.is_admin)
+            }
+        }
+    }
+    st.line = move label
+
+    if resp.clicked {
+        st.selected = .Some(it.id.clone())
+        toggle(mut st.expanded, it.id)
+    }
+    if open > 0.01 { paths(mut ui, r, head, tx, it, open, mut cx) }
+}
+
+/// What came of cleaning: a tick or a warning, and the words, from `at` on.
+priv fn outcome(mut ui: gui.Ui, at: gui.Pos2, w: f32, said: str, ok: bool) {
+    let color = if ok { GOOD } else { BAD }
+    if ok { ui.line([at, at.add(3.5, 3.5), at.add(10.0, -3.5)], gui.stroke(1.6, color)) } else {
+        ui.ring(at.add(5.0, 0.0), 5.0, gui.stroke(1.3, color))
+        ui.segment(at.add(5.0, -2.6), at.add(5.0, 0.6), gui.stroke(1.3, color))
+        ui.disc(at.add(5.0, 2.6), 0.8, color)
+    }
+    let g = glass.elided(mut ui, said, w, gui.font_sb(12.0), color)
+    ui.galley(gui.pos2(at.x + 16.0, at.y - g.size().y / 2.0), g)
+}
+
+priv fn act(ui: gui.Ui, mut st: State, c: storage.CleanupState, it: storage.CleanItem, admin: bool) needs { os.Host, desk.All } {
+    match it.action {
+        .Open => { for k in 0..std.num.min(it.paths.len(), 4) { desk.Pc.open_folder(it.paths[k]) } }
+        .DiskCleanup => desk.Stor.run_cleanup(it.id)
+        _ => { if confirm_click(mut st, ui, it.id, stake(c, it.id, admin)) { desk.Stor.run_cleanup(it.id) } }
+    }
+}
+
+/// The opened part of a row: its folders. A click copies the path, "Open" shows the folder.
+priv fn paths(mut ui: gui.Ui, r: gui.Rect, head: gui.Rect, tx: f32, it: storage.CleanItem, open: f32, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let block = gui.rect(gui.pos2(r.left(), head.bottom()), r.max)
+    let clip = block.intersect(ui.clip)
+    if !clip.is_positive() { return }
+    let (old, solid) = (ui.clip, ui.fade)
+    ui.clip = clip
+    ui.multiply_opacity(open)
+    let live = open > 0.98
+    let x0 = tx - 8.0
+    let x1 = r.right() - 14.0
+    if it.paths.len() == 0 {
+        let g = glass.elided(mut ui, "Windows manages these files itself; there is no folder to show.", x1 - tx, gui.font(12.0), glass.text3())
+        ui.galley(gui.pos2(tx, block.top() + PATH_H / 2.0 - g.size().y / 2.0), g)
+    }
+    for k in 0..it.paths.len() {
+        let pr = gui.ltrb(x0, block.top() + k.to_f32() * PATH_H, x1, block.top() + (k + 1).to_f32() * PATH_H)
+        if pr.top() >= clip.bottom() { break }
+        path_row(mut ui, pr, it.id, k, it.paths[k], live, mut cx)
+    }
+    ui.clip = old
+    ui.fade = solid
+}
+
+priv fn path_row(mut ui: gui.Ui, r: gui.Rect, item: str, k: u64, path: str, live: bool, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let cy = r.center().y
+    let open_r = gui.ltrb(r.right() - 64.0, cy - 12.0, r.right(), cy + 12.0)
+    let text_r = gui.rect(r.min, gui.pos2(open_r.left() - 8.0, r.max.y))
+    let sense: gui.Sense = if live { .Click } else { .Hover }
+    let copy = ui.interact(text_r.intersect(ui.clip), gui.id("cl-path").with(item).with_n(k), sense)
+    let show = ui.interact(open_r.intersect(ui.clip), gui.id("cl-path-open").with(item).with_n(k), sense)
+    if live && copy.hovered {
+        ui.rect(text_r.shrink2(0.0, 2.0), 8.0, glass.white(12))
+        ui.set_cursor(.Copy)
+    }
+    draw_sign(mut ui, gui.pos2(r.left() + 15.0, cy), 13.0, .Folder, glass.text2())
+    let g = glass.elided(mut ui, path, text_r.width() - 38.0, gui.font(12.0), glass.text2())
+    ui.galley(gui.pos2(r.left() + 30.0, cy - g.size().y / 2.0), g)
+    if live && copy.hovered { let _ = ui.text(gui.pos2(text_r.right() - 8.0, cy), .RightCenter, "Copy", gui.font(11.0), glass.text3()) }
+    let hot = live && show.hovered
+    glass.capsule(mut ui, open_r, if hot { 0.7 } else { 0.0 }, .None)
+    let _ = ui.text(open_r.center(), .Center, "Open", gui.font_sb(12.0), if hot { glass.TEXT } else { netui.widgets.LINK })
+    if hot { ui.set_cursor(.PointingHand) }
+    if live && copy.clicked {
+        ui.copy_text(path)
+        cx.toast("Copied", false)
+    }
+    if live && show.clicked { desk.Pc.open_folder(path) }
+}
+
+/// The list without items: grey rows while the first scan looks for some, or a big tick.
+priv fn list_placeholder(mut ui: gui.Ui, r: gui.Rect, mut st: State, c: storage.CleanupState) {
+    if scanning(c) {
+        shimmer(mut ui, gui.rect_at(gui.pos2(r.left() + 16.0, r.top() + 14.0), 118.0, 10.0), 5.0)
+        let y = r.top() + 36.0
+        let full = std.f32.max(r.width() - 300.0, 80.0)
+        for f in SKELETON {
+            if y + ROW_H > r.bottom() { break }
+            let mid = y + 32.0
+            shimmer(mut ui, gui.rect_around(gui.pos2(r.left() + 45.0, mid), 36.0, 36.0), 10.0)
+            let tx = r.left() + 77.0
+            shimmer(mut ui, gui.rect_at(gui.pos2(tx, y + 16.0), full * f, 12.0), 6.0)
+            shimmer(mut ui, gui.rect_at(gui.pos2(tx, y + 36.0), full * std.f32.min(f + 0.25, 1.0), 9.0), 4.5)
+            let pill = gui.rect_at(gui.pos2(r.right() - 14.0 - 84.0, mid - 15.0), 84.0, 30.0)
+            shimmer(mut ui, pill, 15.0)
+            shimmer(mut ui, gui.ltrb(pill.left() - 16.0 - 58.0, y + 15.0, pill.left() - 16.0, y + 29.0), 7.0)
+            y += ROW_H
+        }
+        return
+    }
+    let mid = r.center().add(0.0, -28.0)
+    let disc = gui.rect_around(mid, 54.0, 54.0)
+    glass.glow(mut ui, disc, 27.0, glass.rgba(glass.GREEN, 60), 26.0)
+    glass.gradient_rrect(mut ui, disc, 27.0, glass.rgba(glass.GREEN, 90), glass.rgba(glass.GREEN, 45))
+    glass.rim_tinted(mut ui, disc, 27.0, 0.9, .Some((glass.GREEN, 0.5)))
+    draw_sign(mut ui, mid, 30.0, .Check, gui.WHITE)
+    let _ = ui.text(mid.add(0.0, 46.0), .Center, "Nothing to clean up", gui.font_sb(15.0), glass.TEXT)
+    if st.centered.text.is_empty() {
+        st.centered = gui.job("${brand.NAME} didn't find temporary files, caches or other space it can safely reclaim.", gui.font(12.5), glass.text3())
+        st.centered.max_rows = 3
+        st.centered.halign = .Center
+    }
+    st.centered.max_width = std.f32.clamp(r.width() - 80.0, 160.0, 420.0)
+    let g = ui.layout(st.centered)
+    ui.galley(gui.pos2(mid.x, mid.y + 60.0), g)
+}

@@ -1,0 +1,34 @@
+namespace os
+
+test "raw memory reads back what was written, at any size" {
+    provide { std.Unsafe } { provide { Host } {
+        let at = alloc(64)
+        assert load_u64(at) == 0 && load_u64(at + 56) == 0
+        store_u32(at + 4, 0xDEAD_BEEF)
+        store_u16(at + 8, 0x1234)
+        store_u64(at + 16, 0x0102_0304_0506_0708)
+        assert load_u32(at) == 0 && load_u32(at + 4) == 0xDEAD_BEEF && load_u16(at + 8) == 0x1234
+        assert load_u8(at + 16) == 8 && load_u64(at + 16) == 0x0102_0304_0506_0708
+        assert load_i32(at + 4) == -559038737
+        assert bytes_at(at + 16, 3) == [8, 7, 6]
+        put_bytes(at + 32, b"abc")
+        assert bytes_at(at + 32, 4) == [97, 98, 99, 0]
+        free(at)
+    } }
+}
+
+test "text makes the trip to UTF-16 and back" {
+    provide { std.Unsafe } { provide { Host } {
+        for s in ["", "plain", "Wi‑Fi — 5 GHz", "emoji 🎮 done"] {
+            let at = pin_wide(s)
+            assert wide_at(at) == s && from_wide(wide(s)) == s
+            free(at)
+        }
+        assert wide_at(0) == ""
+        let at = pin_wide("cut here")
+        assert wide_n_at(at, 3) == "cut"
+        free(at)
+        assert env("GLASSBOX_SURELY_NOT_SET") is .None && env("OS") == .Some("Windows_NT")
+        assert exe_path().ends_with(".exe")
+    } }
+}

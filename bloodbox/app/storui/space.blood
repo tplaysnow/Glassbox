@@ -1,0 +1,454 @@
+/// Storage: the Space page. What uses the space, as a sunburst and as a list; drilling into folders, and moving things
+/// to the Recycle Bin. Port of src/storui/space.rs.
+///
+/// The toolbar has the drives, "Folder…" and Analyze, Rescan or Cancel. The page is one of
+///   * a welcome with a tile for each drive (nothing analyzed yet),
+///   * the running scan: liquid progress, counters, and a race of glowing bars for the largest so far,
+///   * the result: a sunburst (a glass orb with up to five rings around it) beside a pane with Folders, Largest files
+///     and File types, and what can be done with the selected item.
+///
+/// A tree can have a million nodes. It stays with the hub, which lends it for a frame (`desk.Stor.tree`), and what a
+/// frame needs of it (segments, rows) is worked out once per change.
+///
+/// Test hooks, read once at the start:
+///   GLASSBOX_SPACE_ANALYZE=<path>   analyze a drive or folder as soon as the drives are known
+///   GLASSBOX_SPACE_DRILL=<a\b>      open this folder (relative to the analyzed one) when the result arrives
+///   GLASSBOX_SPACE_SELECT=<name>    then select this item
+///   GLASSBOX_SPACE_HOVER=<name>     as if the pointer rested on this item's segment
+///   GLASSBOX_SPACE_VIEW=folders|files|types
+///   GLASSBOX_SPACE_CONFIRM=1        arm "Move to Recycle Bin" for the selected item
+///   GLASSBOX_SPACE_PICK=1           open the folder picker once
+namespace storui.space
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Folders, Largest, Types }
+
+@derive(Copy, Eq, Show)
+pub enum SortKey { Size, Name, Items }
+
+/// Which tree the view belongs to. Recycling keeps it, a new scan doesn't.
+pub struct TreeId { pub at: u64, pub elapsed: f64, pub root: str, pub nodes: u64 }
+
+/// What the rows of the folder list were made for.
+@derive(Copy, Eq)
+pub struct RowsKey { pub version: u64, pub current: u32, pub sort: SortKey, pub desc: bool }
+
+/// Whether an item of one tree can be recycled, and why not.
+pub struct Block { pub version: u64, pub node: u32, pub why: Option<str> }
+
+/// "Move to Recycle Bin" was pressed once for this item, at this time.
+@derive(Copy)
+pub struct Armed { pub node: u32, pub at: f64 }
+
+/// The test hooks that wait for their moment.
+pub struct Hooks {
+    pub analyze: Option<str> = .None
+    pub drill: Option<str> = .None
+    pub select: Option<str> = .None
+    pub hover: Option<str> = .None
+    pub confirm: bool = false
+    pub pick: bool = false
+}
+
+pub struct State {
+    /// Drive or folder the user last asked for (lights a chip before there is a result).
+    priv pick: Option<str> = .None
+    /// The folder at the centre of the sunburst and in the list.
+    priv current: u32 = storage.ROOT
+    priv tree_id: Option<TreeId> = .None
+    /// The tree as it is now: changes with every scan and removal.
+    priv version: u64 = 0
+    /// What the tree is of, for the toolbar, and the version it was read from.
+    priv root: str = ""
+    priv root_version: Option<u64> = .None
+    priv selected: Option<u32> = .None
+    /// (recycled item, its neighbour): the neighbour is selected once the item is gone.
+    priv reselect: Option<(u32, u32)> = .None
+    priv tab: Tab = .Folders
+    priv sort: SortKey = .Size
+    priv desc: bool = true
+    priv cat_filter: Option<storage.Category> = .None
+    priv confirm: Option<Armed> = .None
+    /// Whether something is protected can take a question to a file server, so the page doesn't ask in every frame.
+    /// The recycling itself asks again.
+    priv block: Option<Block> = .None
+    priv sun: Option<Sun> = .None
+    priv trans: Option<Trans> = .None
+    priv epoch: u64 = 0
+    /// The segment under the pointer (last frame): the list lights its row.
+    priv sun_hover: Option<u32> = .None
+    /// The row under the pointer (last frame): the sunburst lifts its segment.
+    priv list_hover: Option<u32> = .None
+    /// Segments on their way up or down, by `seg_key`, and how far up they are.
+    priv lifted: Vec<u64> = []
+    priv lifts: Vec<(u64, f32)> = []
+    priv scroll_to: Option<u64> = .None
+    /// How far the list is scrolled, and how high it is.
+    priv scrolled: f32 = 0.0
+    priv list_h: f32 = 0.0
+    priv rows_key: Option<RowsKey> = .None
+    priv rows: Vec<u32> = []
+    priv largest_key: Option<(u64, Option<storage.Category>)> = .None
+    priv largest: Vec<u32> = []
+    /// The folder picker is open.
+    priv picking: bool = false
+    /// Analyze this as soon as the running scan has wound down.
+    priv queued: Option<str> = .None
+    /// `SpaceState.started` of the last error that was shown.
+    priv seen_error: Option<Option<os.Instant>> = .None
+    /// The places of the live preview's names, which decide their colours: they stay while the bars reorder.
+    priv slots: Map<str, u64> = Map.new()
+    priv slots_for: Option<os.Instant> = .None
+    priv overflow_open: bool = false
+    priv overflow_btn: gui.Rect = gui.NOTHING
+    /// Go to this folder (or select this file) as soon as the result covers it.
+    priv open_at: Option<str> = .None
+    priv hooks: Hooks = Hooks {}
+    /// Recycle this once the tree is given back: the hub takes it out of the tree.
+    priv recycling: Option<u32> = .None
+    /// Lists that are used again in every frame.
+    priv scratch: Scratch = Scratch {}
+    priv acts: Vec<Act> = []
+    priv draws: Vec<Draw> = []
+    priv raised: Vec<(Draw, f32)> = []
+    priv vols: Vec<u64> = []
+    priv widths: Vec<f32> = []
+    priv show: Vec<u64> = []
+}
+
+/// Reads the page's test hooks.
+pub fn State.new() -> State needs { os.Host } {
+    let tab: Tab = match std.text.ascii_lower_str(os.env("GLASSBOX_SPACE_VIEW") ?? "") { "files" => .Largest, "largest" => .Largest, "types" => .Types, _ => .Folders }
+    State {
+        tab
+        hooks: Hooks {
+            analyze: hook("GLASSBOX_SPACE_ANALYZE"), drill: hook("GLASSBOX_SPACE_DRILL"), select: hook("GLASSBOX_SPACE_SELECT")
+            hover: hook("GLASSBOX_SPACE_HOVER"), confirm: hook("GLASSBOX_SPACE_CONFIRM") is .Some(_), pick: hook("GLASSBOX_SPACE_PICK") is .Some(_)
+        }
+    }
+}
+
+priv fn hook(name: str) -> Option<str> needs { os.Host } {
+    let v = (os.env(name) ?? "").trim()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Go to a folder of the analyzed drive, or select a file in it (full path).
+pub fn State.open_path(mut st: State, path: str) { st.open_at = .Some(path.clone()) }
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if v.space.scanning || st.queued is .Some(_) {
+        scanning_view(mut ui, rect, mut st, v, mut cx)
+        return
+    }
+    if v.space.tree is .Some(version) {
+        let _ = desk.Stor.tree().with { t => result_view(mut ui, rect, mut st, v, t, version, mut cx) }
+        // The tree is the hub's again: now it can take the item out.
+        if std.mem.take(mut st.recycling) is .Some(id) { desk.Stor.recycle_node(version, id) }
+    } else { hero(mut ui, rect, mut st, v, mut cx) }
+}
+
+// ------------------------------------------------------------------ what the user asks for
+
+/// Reads what the tree is of, once per tree.
+priv fn note_root(mut st: State, v: storage.StorView) needs { os.Host, desk.All } {
+    if v.space.tree == st.root_version { return }
+    st.root_version = v.space.tree
+    st.root = desk.Stor.tree().with({ t => t.root_path.clone() }) ?? ""
+}
+
+/// What the chips light: the running scan, else the result on screen, else what the user picked.
+priv fn shown_root(st: State, v: storage.StorView) -> Option<view str> from { st, v } {
+    if v.space.scanning { lent(v.space.target) } else if v.space.tree is .Some(_) { .Some(st.root) } else { lent(st.pick) }
+}
+
+priv fn lent(s: Option<str>) -> Option<view str> { if s is .Some(x) { .Some(x) } else { .None } }
+
+priv fn is_root(shown: Option<view str>, root: str) -> bool { if shown is .Some(s) { same_root(s, root) } else { false } }
+
+/// What "Analyze" analyzes: what the user picked, else Windows' drive, else the first one.
+priv fn default_root(st: State, d: storage.Drives) -> str {
+    if st.pick is .Some(p) { return p.clone() }
+    for v in d.volumes { if scannable(v) && v.is_system { return v.root.clone() } }
+    for v in d.volumes { if scannable(v) { return v.root.clone() } }
+    "C:\\"
+}
+
+/// Analyzes `root`. A running scan is cancelled, and this one starts as soon as it has stopped.
+priv fn start(mut st: State, v: storage.StorView, root: str) needs { os.Host, desk.All } {
+    let root = root.clone()
+    if root.len() == 2 && root.ends_with(":") { root.push("\\") }
+    st.pick = .Some(root.clone())
+    st.overflow_open = false
+    if desk.Stor.is_analyzing() || v.space.scanning {
+        if st.queued is .None && is_root(lent(v.space.target), root) { return }
+        desk.Stor.cancel_analyze()
+        st.queued = .Some(root)
+    } else { desk.Stor.analyze(root) }
+}
+
+priv fn cancel(mut st: State) needs { os.Host, desk.All } {
+    st.queued = .None
+    desk.Stor.cancel_analyze()
+}
+
+priv fn open_picker(mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if st.picking { return }
+    let from: Option<str> = if shown_root(st, v) is .Some(s) { .Some(s.to_owned()) } else { .None }
+    if desk.Pc.pick_folder(cx.hwnd, from) { st.picking = true } else { cx.toast("Couldn't open the folder picker", true) }
+}
+
+/// What has to be looked after in every frame: the picker's answer, scans that wait, errors to tell, test hooks, and
+/// the end of an unconfirmed "Move to Recycle Bin".
+priv fn poll(mut ui: gui.Ui, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if st.picking {
+        match desk.Pc.picked() {
+            .Open => {}
+            .Folder(path) => {
+                st.picking = false
+                start(mut st, v, path)
+            }
+            _ => st.picking = false
+        }
+    }
+    if st.queued is .Some(_) && !desk.Stor.is_analyzing() {
+        if std.mem.take(mut st.queued) is .Some(root) {
+            // The scan that was cancelled says "Cancelled". That is expected, not news.
+            st.seen_error = .Some(v.space.started)
+            desk.Stor.analyze(root)
+        }
+    }
+    if !v.space.scanning && st.queued is .None && v.space.error is .Some(e) && st.seen_error != .Some(v.space.started) {
+        st.seen_error = .Some(v.space.started)
+        if std.text.eq_ignore_ascii_case(e, "cancelled") { cx.toast("Scan cancelled", false) } else { cx.toast(e, true) }
+    }
+    if st.hooks.analyze is .Some(_) {
+        if v.drives.volumes.len() > 0 || ui.time > 1.5 {
+            if std.mem.take(mut st.hooks.analyze) is .Some(path) { start(mut st, v, path) }
+        } else { ui.request_repaint_after(0.15) }
+    }
+    if st.hooks.pick {
+        st.hooks.pick = false
+        open_picker(mut st, v, mut cx)
+    }
+    if st.confirm is .Some(c) {
+        let left = CONFIRM_SECS - short_secs(age_of(ui, c))
+        if left <= 0.0 { st.confirm = .None } else { ui.request_repaint_after((left + 0.05).to_f64()) }
+    }
+}
+
+// ------------------------------------------------------------------ the tree and the way through it
+
+priv fn is_tree(id: Option<TreeId>, t: storage.SpaceTree) -> bool {
+    if id is .Some(i) { i.at == t.scanned_at && i.elapsed == t.elapsed && i.nodes == t.nodes.len() && i.root == t.root_path } else { false }
+}
+
+/// A new result starts the view over; a changed one (recycled items) keeps it valid.
+priv fn sync_tree(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, version: u64) {
+    st.version = version
+    if !is_tree(st.tree_id, tree) {
+        st.tree_id = .Some(TreeId { at: tree.scanned_at, elapsed: tree.elapsed, root: tree.root_path.clone(), nodes: tree.nodes.len() })
+        st.current = storage.ROOT
+        st.selected = .None
+        st.confirm = .None
+        st.block = .None
+        st.sun = .None
+        st.rows_key = .None
+        st.cat_filter = .None
+        st.lifted.clear()
+        begin_trans(mut ui, mut st, Trans { from: storage.ROOT, to: storage.ROOT, motion: .Some(.Fade), old_hue: root_hue(), id: gui.id("space-trans") })
+        if std.mem.take(mut st.hooks.drill) is .Some(path) {
+            for part in path.replace("/", "\\").split("\\") {
+                if part.is_empty() { continue }
+                let .Some(c) = child_named(tree, st.current, part) else { break }
+                if !is_dir(tree, c) { break }
+                st.current = c
+            }
+        }
+        if std.mem.take(mut st.hooks.select) is .Some(name) {
+            st.selected = child_named(tree, st.current, name)
+            if st.selected is .None {
+                for l in tree.largest { if tree.node(l) is .Some(n) && std.text.eq_ignore_ascii_case(n.name, name) { st.selected = .Some(l); break } }
+            }
+            st.scroll_to = .None
+        }
+        if st.hooks.confirm {
+            st.hooks.confirm = false
+            st.confirm = if st.selected is .Some(s) { .Some(Armed { node: s, at: ui.time }) } else { .None }
+        }
+    }
+    // Keep the open folder valid: it may have been recycled.
+    for guard in 0..4097 {
+        let .Some(n) = tree.node(st.current) else { st.current = storage.ROOT; break }
+        if n.kind is .Dir && alive(tree, st.current) { break }
+        if n.parent == storage.NO_NODE || guard == 4096 { st.current = storage.ROOT; break }
+        st.current = n.parent
+    }
+    if st.selected is .Some(s) && !alive(tree, s) {
+        st.selected = .None
+        st.confirm = .None
+    }
+    if st.open_at is .Some(p) && inside(p, rootless(tree.root_path)) {
+        if std.mem.take(mut st.open_at) is .Some(path) { open_inside(mut ui, mut st, tree, path) }
+    }
+}
+
+/// Does `path` start with `root`, whatever the case?
+priv fn inside(path: str, root: str) -> bool {
+    if path.len() < root.len() || !path.is_char_boundary(root.len()) { return false }
+    let head: view str = path[0..root.len()]
+    std.text.eq_ignore_ascii_case(head, root)
+}
+
+/// Goes to the folder `path`, or selects what it names in its folder. `path` is inside the tree's root.
+priv fn open_inside(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, path: str) {
+    let at = storage.ROOT
+    let pick: Option<u32> = .None
+    let rest: str = path[rootless(tree.root_path).len()..].clone()
+    for part in rest.split("\\") {
+        if part.is_empty() { continue }
+        let c = child_named(tree, at, part)
+        if c is .Some(id) && is_dir(tree, id) { at = id } else { pick = c; break }
+    }
+    go(mut ui, mut st, tree, at, pick)
+}
+
+/// Starts the change from one picture to another. `t.id` is made here.
+priv fn begin_trans(mut ui: gui.Ui, mut st: State, move t: Trans) {
+    if st.trans is .Some(old) { glass.forget_spring(mut ui, old.id) }
+    st.epoch = st.epoch.wrapping_add(1)
+    t.id = gui.id("space-trans").with_n(st.epoch)
+    ui.keep_pair(t.id, 0.0, 0.0)
+    ui.request_repaint()
+    st.trans = .Some(move t)
+}
+
+/// Opens folder `to`, and selects one of its items if `select` says which.
+priv fn go(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, to: u32, select: Option<u32>) {
+    if !is_dir(tree, to) || !alive(tree, to) { return }
+    if to != st.current {
+        let t = Trans { from: st.current, to, motion: .None, old_hue: root_hue(), id: gui.id("space-trans") }
+        if st.sun is .Some(s) {
+            t.old.append_copy(s.segs)
+            for g in s.segs { if g.node != storage.NO_NODE { let _ = t.old_colors.put(g.node, g.rgb) } }
+            t.old_hue = s.hue
+        }
+        begin_trans(mut ui, mut st, move t)
+        st.current = to
+        st.confirm = .None
+    }
+    st.selected = select
+    st.scroll_to = .None
+    if select is .Some(_) { st.tab = .Folders }
+}
+
+priv fn go_up(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree) {
+    if st.current == storage.ROOT { return }
+    let from = st.current
+    let p = parent_of(tree, from)
+    if p != storage.NO_NODE { go(mut ui, mut st, tree, p, .Some(from)) }
+}
+
+/// Makes the segments of the open folder, unless they are there already, and finds out how a change that waits for
+/// them moves.
+priv fn ensure_sun(mut st: State, tree: storage.SpaceTree, rings: u8) {
+    let .Some(root) = tree.node(storage.ROOT) else { return }
+    let key = SunKey { at: tree.scanned_at, elapsed: tree.elapsed, current: st.current, size: root.size, files: root.files, dirs: root.dirs, rings }
+    if st.sun is .Some(s) && same_sun(s.key, key) { return }
+    let sun = build_sun(mut st.scratch.chain, tree, st.current, key)
+    let motion: Option<Motion> = if st.trans is .Some(tr) && tr.motion is .None { .Some(motion_of(tree, tr, sun)) } else { .None }
+    if motion is .Some(_) && st.trans is .Some(_) {
+        if std.mem.take(mut st.trans) is .Some(tr) { st.trans = .Some(Trans { motion, ..tr }) }
+    }
+    st.sun = .Some(move sun)
+}
+
+priv fn motion_of(tree: storage.SpaceTree, tr: Trans, sun: Sun) -> Motion {
+    if is_ancestor(tree, tr.from, tr.to) {
+        for s in tr.old { if s.node == tr.to { return .In { k: s.depth.to_f32(), s0: s.a0, s1: s.a1 } } }
+    } else if is_ancestor(tree, tr.to, tr.from) {
+        for s in sun.segs { if s.node == tr.from { return .Out { k: s.depth.to_f32(), s0: s.a0, s1: s.a1 } } }
+    }
+    .Fade
+}
+
+// ------------------------------------------------------------------ rows
+
+/// The folder's children in the chosen order.
+priv fn folder_rows(tree: storage.SpaceTree, current: u32, sort: SortKey, desc: bool) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    let .Some(n) = tree.node(current) else { return rows }
+    for c in n.children { if tree.node(c) is .Some(x) && !x.removed { rows.push(c) } }
+    match sort {
+        .Size => rows.sort_by { (a: u32, b: u32) -> Ordering => size_of(tree, b).cmp(size_of(tree, a)) }
+        .Items => rows.sort_by { (a: u32, b: u32) -> Ordering => count_of(tree, b).cmp(count_of(tree, a)) }
+        .Name => {
+            let named: Vec<(str, u32)> = []
+            for id in rows { named.push((if tree.node(id) is .Some(x) { std.text.lower(x.name) } else { "" }, id)) }
+            // Groups of small files go last.
+            named.sort_by { (a: (str, u32), b: (str, u32)) -> Ordering => small(tree, a.1).cmp(small(tree, b.1)).then(a.0.cmp(b.0)).then(a.1.cmp(b.1)) }
+            rows.clear()
+            for x in named { rows.push(x.1) }
+        }
+    }
+    if desc != (sort != .Name) { rows.reverse() }
+    rows
+}
+
+priv fn size_of(tree: storage.SpaceTree, id: u32) -> u64 { if tree.node(id) is .Some(n) { n.size } else { 0 } }
+priv fn count_of(tree: storage.SpaceTree, id: u32) -> u64 { if tree.node(id) is .Some(n) { items_of(n) } else { 0 } }
+priv fn small(tree: storage.SpaceTree, id: u32) -> u64 { if tree.node(id) is .Some(n) && n.kind is .SmallFiles { 1 } else { 0 } }
+
+/// The largest files that are still there, of one type if `only` says so.
+priv fn largest_rows(tree: storage.SpaceTree, only: Option<storage.Category>) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    for l in tree.largest {
+        if !alive(tree, l) { continue }
+        if only is .Some(c) && !(if tree.node(l) is .Some(n) { cat_of(n.name) == c } else { false }) { continue }
+        rows.push(l)
+    }
+    rows
+}
+
+/// Brings `st.rows` and `st.largest` up to date.
+priv fn refresh_rows(mut st: State, tree: storage.SpaceTree) {
+    let key = RowsKey { version: st.version, current: st.current, sort: st.sort, desc: st.desc }
+    if st.rows_key == .Some(key) { return }
+    st.rows_key = .Some(key)
+    st.rows = folder_rows(tree, st.current, st.sort, st.desc)
+}
+
+priv fn refresh_largest(mut st: State, tree: storage.SpaceTree) {
+    let key = (st.version, st.cat_filter)
+    if st.largest_key == .Some(key) { return }
+    st.largest_key = .Some(key)
+    st.largest = largest_rows(tree, st.cat_filter)
+}
+
+/// Works out `st.lifts`: which segments are lifted in this frame, and how far.
+priv fn lift(mut ui: gui.Ui, mut st: State, hovered: Option<u64>) {
+    let base = gui.id("space-lift")
+    if hovered is .Some(h) && !st.lifted.contains(h) {
+        let _ = ui.animate_value(base.with_n(h), 0.0, 0.16)
+        st.lifted.push(h)
+    }
+    st.lifts.clear()
+    let kept: u64 = 0
+    for i in 0..st.lifted.len() {
+        let k = st.lifted[i]
+        let target: f32 = if hovered == .Some(k) { 1.0 } else { 0.0 }
+        let x = ui.animate_value(base.with_n(k), target, 0.16)
+        if x > 0.002 || target > 0.0 {
+            st.lifts.push((k, smooth(x)))
+            st.lifted[kept] = k
+            kept += 1
+        }
+    }
+    st.lifted.truncate(kept)
+    if st.lifted.len() > 6 { st.lifted.drop_front(st.lifted.len() - 6) }
+}
+
+priv fn lift_of(st: State, key: u64) -> f32 {
+    for l in st.lifts { if l.0 == key { return l.1 } }
+    0.0
+}

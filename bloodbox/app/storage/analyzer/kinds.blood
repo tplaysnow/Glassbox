@@ -1,0 +1,203 @@
+/// What kind of file it is, from its name and size. Port of the categories in `src/storage/analyzer.rs`.
+namespace storage.analyzer
+
+/// Length of `storage.CATEGORIES`. (An array's length has to be written as a number: the `12`s in `tree.blood`.)
+priv const NCAT: u64 = 12
+priv const OTHER: u64 = NCAT - 1
+priv const VIDEO: u64 = 0
+priv const MODEL: u64 = 8
+/// ".ts" / ".mts" at least this big is an MPEG transport stream (OBS recordings, TV captures, AVCHD camcorder
+/// clips), not TypeScript.
+priv const TS_VIDEO: u64 = 4 << 20
+/// Extensionless content-addressed blobs (Ollama, Hugging Face cache) at least this big are AI models.
+priv const BLOB_MODEL: u64 = 16 << 20
+
+/// Extensions of one kind: lowercase, no dot. `kind` is a position in `storage.CATEGORIES`.
+priv struct Words { kind: u64, exts: str }
+
+/// The extension table. Every extension is in it once (a test counts them); what isn't is `Other`.
+priv const WORDS: [Words; 34] = [
+    // Video
+    Words { kind: 0, exts: "mp4 m4v mkv mk3d mov qt avi webm wmv asf flv f4v m2ts m2t 3gp 3g2 mpg mpeg mpe mpv m1v m2v vob ogv rm rmvb" }
+    Words { kind: 0, exts: "divx mxf dv hevc h264 h265 264 265 y4m yuv braw r3d insv lrv bik bk2 usm wtv dvr-ms trec" }
+    // Pictures (camera raw, layered and vector formats included)
+    Words { kind: 1, exts: "jpg jpeg jpe jfif pjpeg png apng gif webp heic heif hif avif jxl bmp dib tif tiff raw cr2 cr3 crw nef nrw" }
+    Words { kind: 1, exts: "arw srf sr2 dng orf rw2 raf pef srw x3f erf kdc mrw 3fr iiq rwl psd psb svg svgz ico icns cur ani xcf kra" }
+    Words { kind: 1, exts: "ora exr hdr tga dds jp2 j2k jpf jpx pcx ppm pgm pbm pnm wdp jxr hdp emf wmf eps ai afphoto afdesign clip" }
+    Words { kind: 1, exts: "procreate sketch xmp thm" }
+    // Music & audio (game audio banks included)
+    Words { kind: 2, exts: "mp3 mp2 flac wav wave aac m4a m4b m4p m4r ogg oga opus wma aiff aif aifc alac mid midi kar ape wv mka ac3" }
+    Words { kind: 2, exts: "eac3 dts amr au snd caf dsf dff mpc ra spx tta voc mod xm s3m sf2 sfz flp als rpp ptx cpr weba gsm wem bnk" }
+    Words { kind: 2, exts: "bank fsb xwm xwb acb awb" }
+    // Documents, books, mail stores
+    Words { kind: 3, exts: "pdf doc docx docm dot dotx dotm rtf odt ott ods ots odp otp odg odf xls xlsx xlsm xlsb xlt xltx xltm csv tsv" }
+    Words { kind: 3, exts: "ppt pptx pptm pps ppsx pot potx key numbers pages txt text md markdown rst adoc org tex bib epub mobi azw" }
+    Words { kind: 3, exts: "azw3 kfx fb2 djvu djv xps oxps one onepkg pub vsd vsdx msg eml emlx mbox pst ost chm ics vcf wpd wps wri" }
+    // Archives
+    Words { kind: 4, exts: "zip zipx rar 7z tar gz gzip tgz bz2 tbz tbz2 xz txz zst zstd tzst lz lzma tlz lz4 z cab arj lzh lha ace sit" }
+    Words { kind: 4, exts: "sitx cpio br zpaq arc lrz" }
+    // Disk images and virtual machines
+    Words { kind: 5, exts: "iso img vhd vhdx avhd avhdx vhdpmem vmdk qcow qcow2 vdi wim swm esd dmg nrg mdf mds cdi cue ova hdd vmem" }
+    Words { kind: 5, exts: "vmsn vmss vfd ffu" }
+    // Apps, installers, plug-ins
+    Words { kind: 6, exts: "exe dll msi msix msixbundle appx appxbundle appinstaller drv ocx cpl scr com apk xapk apks aab ipa appimage" }
+    Words { kind: 6, exts: "deb rpm pkg flatpak snap vsix xll vst vst3 aax ax asar" }
+    // Code, build output and developer packages
+    Words { kind: 7, exts: "rs c h cc cpp cxx c++ hpp hh hxx h++ ipp inl tcc cs csx fs fsi fsx vb java kt kts scala sc groovy gradle clj" }
+    Words { kind: 7, exts: "cljs cljc edn py pyi pyw pyx pxd pyc pyo pyd ipynb js mjs cjs jsx ts mts cts tsx vue svelte astro go rb erb" }
+    Words { kind: 7, exts: "php swift m mm dart lua r rmd jl pl pm hs lhs elm ex exs erl hrl zig nim cr v sv svh vhdl sql json json5" }
+    Words { kind: 7, exts: "jsonc jsonl ndjson toml yaml yml xml xsd xsl xslt dtd plist html htm xhtml css scss sass less styl lock" }
+    Words { kind: 7, exts: "lockb o obj pdb rlib rmeta lib a so dylib class jar war ear aar dex wasm wat node d ninja cmake mk props" }
+    Words { kind: 7, exts: "targets csproj vcxproj vbproj fsproj sln ilk exp idb pch ipch iobj ipdb tlog sh bash zsh fish ps1 psm1 psd1" }
+    Words { kind: 7, exts: "bat cmd vbs asm s proto graphql gql tf tfvars hcl patch diff map tsbuildinfo pack idx crate nupkg snupkg whl" }
+    Words { kind: 7, exts: "egg gem nuspec tlb winmd ll bc bzl bazel properties gitignore gitattributes gitmodules editorconfig" }
+    Words { kind: 7, exts: "dockerfile" }
+    // AI / machine-learning models and tensors
+    Words { kind: 8, exts: "gguf ggml ggjt safetensors ckpt pt pth onnx ort tflite mlmodel keras h5 hdf5 pb caffemodel npy npz pkl" }
+    Words { kind: 8, exts: "pickle joblib llamafile nemo pte" }
+    // Games: engine packages, saves, console images
+    Words { kind: 9, exts: "pak upk uasset umap ubulk uexp utoc ucas vpk bsa ba2 esm esp forge unity3d assets resource ress rpf pck xnb" }
+    Words { kind: 9, exts: "wad mpq gcf ncf obb sav vdf acf dem nsp xci nes sfc smc gba gb gbc n64 z64 v64 nds 3ds cia wbfs rvz gcm cso" }
+    Words { kind: 9, exts: "chd mcworld mcpack mca lvl bundle iwd ff lotpack ushaderprecache lsv civ5save civ6save civ7save" }
+    // Windows itself: page/hibernation files, logs (incl. OneDrive .odl), dumps, update packages, fonts, catalogs
+    Words { kind: 10, exts: "sys log etl evtx evt dmp mdmp hdmp wer msp msu regtrans-ms blf edb jrs jfm chk cat mum manifest pf mui nls" }
+    Words { kind: 10, exts: "inf pnf sdb efi ini ttf otf ttc fon fnt woff woff2 odl odlgz odlsent aodl hprof" }
+]
+
+/// An extension as numbers: the first 8 letters and the next 8.
+@derive(Copy, Eq)
+priv struct Ext { a: u64 = 0, b: u64 = 0, n: u64 = 0 }
+
+/// The longest extension in the table has 15 letters.
+priv const MAX_EXT: u64 = 15
+priv const TS: Ext = ext_of("ts")
+priv const MTS: Ext = ext_of("mts")
+
+@inline
+priv fn Ext.add(mut e: Ext, c: u64) {
+    let low = if c >= 65 && c <= 90 { c + 32 } else { c }
+    if e.n < 8 { e.a = (e.a << 8) | low } else { e.b = (e.b << 8) | low }
+    e.n += 1
+}
+
+priv fn ext_of(s: str) -> Ext {
+    let e = Ext {}
+    for i in 0..std.num.min(s.len(), MAX_EXT + 1) { e.add(s.byte(i).to_u64()) }
+    e
+}
+
+priv const SLOTS: u64 = 1024
+/// Where an extension of up to 7 letters is, or would be, in `SHORT`.
+@inline @overflow(wrap)
+priv fn slot_of(a: u64) -> u64 { (a * 0x9E37_79B9_7F4A_7C15) >> 54 }
+
+/// Both tables in one word per extension: the letters, and the kind plus one in the byte above them.
+priv struct Tables {
+    /// Up to 7 letters. A hash table where a full slot sends you to the next one.
+    short: [u64; 1024] = [0; 1024]
+    /// 8 to 15 letters: the first 8, then the rest with the kind.
+    long: [[u64; 2]; 32] = [[0; 2]; 32]
+    count: u64 = 0
+}
+
+priv const TABLES: Tables = build()
+priv const LOW: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+priv fn build() -> Tables {
+    let t = Tables {}
+    let long: u64 = 0
+    for w in WORDS {
+        let e = Ext {}
+        for i in 0..w.exts.len() + 1 {
+            let c: u8 = if i < w.exts.len() { w.exts.byte(i) } else { ' ' }
+            if c != ' ' { e.add(c.to_u64()); continue }
+            let kind = (w.kind + 1) << 56
+            if e.n < 8 {
+                let at = slot_of(e.a)
+                while t.short[at] != 0 { at = (at + 1) % SLOTS }
+                t.short[at] = e.a | kind
+            } else {
+                t.long[long] = [e.a, e.b | kind]
+                long += 1
+            }
+            t.count += 1
+            e = Ext {}
+        }
+    }
+    t
+}
+
+priv fn kind_of(e: Ext) -> u64 {
+    if e.n == 0 || e.n > MAX_EXT { return OTHER }
+    if e.n < 8 {
+        let at = slot_of(e.a)
+        loop {
+            let v = TABLES.short[at]
+            if v == 0 { return OTHER }
+            if (v & LOW) == e.a { return (v >> 56) - 1 }
+            at = (at + 1) % SLOTS
+        }
+    }
+    for v in TABLES.long { if v[0] == e.a && (v[1] & LOW) == e.b && v[1] != 0 { return (v[1] >> 56) - 1 } }
+    OTHER
+}
+
+/// Size-aware rules on top of the table.
+@inline
+priv fn kind_with_size(e: Ext, size: u64) -> u64 { if size >= TS_VIDEO && (e == TS || e == MTS) { VIDEO } else { kind_of(e) } }
+
+/// Category for a file extension, with or without the dot, in any case. ".ts" and ".mts" are TypeScript here; see
+/// `category_of_name` for the size-aware rule the analyzer counts by.
+pub fn category_of(ext: str) -> storage.Category { storage.CATEGORIES[kind_of(ext_of(if ext.starts_with(".") { ext[1..] } else { ext[0..] }))] }
+
+/// Category of a file from its name and size, exactly as the analyzer counts it (the categories breakdown,
+/// `remove`). Prefer this over `category_of` to color a file.
+pub fn category_of_name(name: str, size: u64) -> storage.Category { storage.CATEGORIES[kind_of_name(name, size)] }
+
+/// The same as a position in `storage.CATEGORIES`.
+priv fn kind_of_name(name: str, size: u64) -> u64 {
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot > 0 && dot < name.len() { return kind_with_size(ext_of(name[dot..]), size) }
+    if size >= BLOB_MODEL && is_blob_name(name) { MODEL } else { OTHER }
+}
+
+/// `kind_of_name` for a name as Windows gives it.
+priv fn kind_of_units(name: [u16], size: u64) -> u64 {
+    let n = name.len()
+    let dot = n
+    while dot > 0 && name[dot - 1] != 46 { dot -= 1 }
+    if dot == 0 || dot == n {
+        return if size >= BLOB_MODEL && is_blob_name(std.utf16.utf16_to_utf8_lossy(name)) { MODEL } else { OTHER }
+    }
+    if n - dot > MAX_EXT { return OTHER }
+    let e = Ext {}
+    for i in dot..n {
+        // Not a letter any extension in the table has, and it wouldn't fit in a byte.
+        if name[i] >= 0x80 { return OTHER }
+        e.add(name[i].to_u64())
+    }
+    kind_with_size(e, size)
+}
+
+/// Content-addressed blob names: 64 hex digits, optionally prefixed "sha256-" / "sha256_" / "sha256:" (Ollama
+/// model layers, the Hugging Face hub cache).
+priv fn is_blob_name(name: str) -> bool {
+    match name.len() {
+        64 => hex_from(name, 0)
+        71 => {
+            // The prefix is only cut off once the rest is known to be plain letters: that is never inside a character.
+            if !hex_from(name, 7) { return false }
+            let head = std.text.lower(name[0..7])
+            head == "sha256-" || head == "sha256_" || head == "sha256:"
+        }
+        _ => false
+    }
+}
+
+priv fn hex_from(s: str, from: u64) -> bool {
+    for i in from..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}

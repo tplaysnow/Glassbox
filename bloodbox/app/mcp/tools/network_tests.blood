@@ -1,0 +1,239 @@
+/// The network tools on the demo's made-up network. Nothing is scanned, sent, closed or saved: what would do that is
+/// asked about and refused here, or never gets that far.
+namespace mcp.tools.network
+
+priv fn plain(s: str) -> bool { std.bytes.of_str(s).all({ b => (b >= 'a' && b <= 'z') || b == '_' }) }
+
+/// What an app that lists tools expects of each (from `tools_fit_the_apps_that_use_them` in src/mcp/tools/mod.rs).
+pub fn fits(list: Vec<mcp.tool.Tool>) {
+    for t in list {
+        assert t.name.len() <= 40 && plain(t.name) && t.title.len() >= 3 && t.title.len() <= 40
+        assert t.about.len() >= 40 && t.about.len() <= 900
+        let d = t.describe().text()
+        assert d.len() < 4_000 && !d.contains("anyOf") && !d.contains("$$ref")
+        for a in t.args {
+            assert plain(a.name) && a.about.len() > 8
+            if a.kind is .OneOf(words) { assert !words.is_empty() && words.all({ w => w == std.text.lower(w) }) }
+        }
+        // What changes the PC says why, so the user can decide; what only looks never claims to destroy.
+        assert (t.risk == .Change) == t.args.any({ a => a.name == "reason" })
+        assert !(t.destroys && t.risk != .Change)
+    }
+}
+
+/// A hub on the made-up network.
+priv fn made_up() -> mcp.McpHub needs { os.Host } {
+    let h = mcp.test_hub()
+    h.back.net.made_up(demo.network_at(3.0))
+    // With an empty table the tools would look around: then nothing below may run.
+    assert !h.back.net.view().devices.devices.is_empty() && h.back.net.view().devices.finished is .Some(_) && h.back.net.is_scanning()
+    h
+}
+
+priv fn asked(name: str, text: str) -> mcp.tool.Args {
+    let j = mcp.json.parse(text).ok() ?? mcp.json.Json.Null
+    for t in tools() { if t.name == name { return mcp.must(t.check(.Some(j)).ok()) } }
+    assert "no tool is called $name" == ""
+    mcp.must(.None)
+}
+
+/// Calls a tool as an app does; "! " and why if it says no.
+priv fn call(h: mcp.McpHub, name: str, text: str) -> str needs { os.Host } {
+    let a = asked(name, text)
+    let from = mcp.Caller { name: "App", wire: mcp.Wire { off: os.Flag.new(), streaming: os.Flag.new() } }
+    for t in move tools() {
+        if t.name != name { continue }
+        return match h.call(move from, move t, a) { .Ok(o) => o.data.text(), .Err(e) => "! $e" }
+    }
+    ""
+}
+
+/// The user says no; what they were asked and what the app heard.
+priv fn denied(h: mcp.McpHub, name: str, text: str) -> (mcp.Request, str) needs { os.Host } {
+    let user = mcp.must((std.sys.Thread.spawn(h, os.named("user")) { move h =>
+        let r = mcp.asked_for(h)
+        h.answer(r.id, .Deny)
+        r
+    }).ok())
+    let said = call(h, name, text)
+    (user.join(), said)
+}
+
+test "the network tools fit the apps that use them" {
+    fits(tools())
+    assert tools().len() == 7
+}
+
+priv fn found(list: Vec<net.Device>, q: str) -> str { match pick(list, q) { .Ok(d) => d.ip.text(), .Err(e) => "! $e" } }
+
+test "one device is found by name, address or MAC" {
+    let list = demo.devices()
+    for d in list {
+        assert found(list, d.ip.text()) == d.ip.text()
+        if d.mac is .Some(m) {
+            let mac = net.mac_str(m)
+            assert found(list, mac) == d.ip.text() && found(list, " ${std.text.lower(mac).replace(":", "-")} ") == d.ip.text()
+        }
+    }
+    for q in ["nobody here", "10.9.9.9", "", "é", "‮", "192.168.1.", "::::"] { assert found(list, q).starts_with("!") }
+    // Several fit: the answer says which.
+    assert found(list, "phone").starts_with("!")
+}
+
+test "waking and scanning are refused where they make no sense" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = made_up()
+        assert call(h, "scan_ports", "{\"device\":\"LARKSPUR\",\"reason\":\"x\"}").starts_with("! That is this PC.")
+        assert call(h, "wake_device", "{\"device\":\"LARKSPUR\",\"reason\":\"x\"}") == "! That is this PC; it is awake."
+        assert call(h, "wake_device", "{\"device\":\"192.168.1.1\",\"reason\":\"x\"}").ends_with("is online already.")
+        assert call(h, "wake_device", "{\"device\":\"192.168.1.130\",\"reason\":\"x\"}").contains("hardware address")
+        assert call(h, "wake_device", "{\"device\":\"nobody\",\"reason\":\"x\"}").starts_with("!")
+        assert h.view().requests.is_empty()
+    } }
+}
+
+test "nothing happens before the user has said yes" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = made_up()
+        let (r, said) = denied(h, "scan_ports", "{\"device\":\"192.168.1.12\",\"reason\":\"To\\n see\"}")
+        assert r.title.starts_with("Scan the ports of ") && r.detail == "192.168.1.12 · 127 common services" && r.reason == .Some("To see") && r.always
+        assert said.starts_with("!") && !h.back.net.ports_scanning(std.sys.Ipv4Addr.from_octets([192, 168, 1, 12]))
+        let off = demo.devices().find({ d => !d.online && d.mac is .Some(_) })
+        if off is .Some(d) {
+            let (r, said) = denied(h, "wake_device", "{\"device\":\"${d.ip}\",\"reason\":\"x\"}")
+            assert r.title == "Wake ${d.display_name()}" && r.detail.contains(net.mac_str(mcp.must(d.mac))) && said.starts_with("!")
+        } else { assert "the demo has a device that is off" == "" }
+        let was = h.back.net.view().devices.devices[2].display_name()
+        let (r, said) = denied(h, "rename", "{\"device\":\"192.168.1.12\",\"name\":\"  The\\u202e Box \",\"reason\":\"x\"}")
+        assert r.title == "Rename $was to The Box" && r.detail == "192.168.1.12 · only in ${brand.NAME}" && said.starts_with("!")
+        assert h.back.net.view().devices.devices[2].display_name() == was
+        let (r, _) = denied(h, "rename", "{\"device\":\"192.168.1.12\",\"reason\":\"x\"}")
+        assert r.title == "Forget the name you gave $was"
+    } }
+}
+
+test "renaming says what is missing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = made_up()
+        assert call(h, "rename", "{\"reason\":\"x\"}") == "! Say what to rename: device or drive."
+        assert call(h, "rename", "{\"device\":\"a\",\"drive\":\"b\",\"reason\":\"x\"}") == "! Rename a device or a drive, not both at once."
+        assert call(h, "rename", "{\"drive\":\"C:\\\\x\",\"reason\":\"x\"}").starts_with("!")
+        assert call(h, "rename", "{\"device\":\"nobody\",\"name\":\"x\",\"reason\":\"x\"}").starts_with("!")
+        assert h.view().requests.is_empty()
+    } }
+}
+
+test "a name is kept and forgotten" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // The hub saves names: only into a folder made for tests.
+        if os.env("BLOODBOX_DATA") is .None { return }
+        let h = made_up()
+        let d = h.back.net.view().devices.devices[2].clone()
+        let named = perform(.NameDevice { key: d.key.clone(), old: d.display_name(), new: "Lamp" }, h)
+        assert named.is_ok() && mcp.must(named.ok()).data.text().contains("is called Lamp in ${brand.NAME} now")
+        assert h.back.net.view().devices.devices[2].display_name() == "Lamp"
+        assert perform(.NameDevice { key: d.key.clone(), old: "Lamp", new: "" }, h).is_ok()
+        assert h.back.net.view().devices.devices[2].display_name() == d.display_name()
+        // The device left meanwhile.
+        assert mcp.must(perform(.NameDevice { key: "gone", old: "Gone", new: "" }, h).ok()).data.text().contains("Gone")
+    } }
+}
+
+test "a scan of a device that left says so" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = made_up()
+        // (An address outside this PC's network: the hub refuses it, so nothing is sent.)
+        let ip = std.sys.Ipv4Addr.from_octets([203, 0, 113, 7])
+        match perform(.ScanPorts { key: "gone", ip, name: "Gone" }, h) { .Ok(_) => { assert "it was scanned" == "" }, .Err(e) => { assert e == "The device left the list while it was being scanned." } }
+    } }
+}
+
+test "the devices as a list" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = demo.network_at(3.0).devices
+        let all = listed(t, true, asked("list_devices", "{}")).text()
+        assert all.contains("\"devices\":[") && all.contains("\"network\":\"192.168.1.0/24\"") && !all.contains("still_scanning") && !all.contains("\"more\"")
+        assert listed(t, true, asked("list_devices", "{\"limit\":1}")).text().contains("more. Raise limit")
+        assert !listed(t, true, asked("list_devices", "{\"search\":\"no such\"}")).text().contains("\"ip\"")
+        assert listed(t, false, asked("list_devices", "{}")).text().contains("still_scanning")
+        assert listed(net.DeviceTable {}, true, asked("list_devices", "{}")).text().contains("\"devices\":[]")
+        for d in t.devices { assert !known(d).text().contains("NaN") }
+    } }
+}
+
+priv fn talking(all: Vec<net.Conn>, snap: collector.Snapshot, text: str) -> str { who_talks(all, snap, asked("list_connections", text)).text() }
+
+test "who talks to whom" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (all, snap) = (demo.network_at(3.0).conns.conns, demo.snapshot(3.0))
+        for show in ["active", "listening", "udp", "all"] {
+            for more in ["", ",\"by_app\":true", ",\"limit\":1", ",\"scope\":\"internet\"", ",\"search\":\"443\"", ",\"pid\":4"] {
+                assert talking(all, snap, "{\"show\":\"$show\"$more}").starts_with("{\"showing\":\"$show\",\"matching\":")
+            }
+        }
+        assert talking(all, snap, "{\"show\":\"all\"}").contains("\"matching\":${all.len()}")
+        assert talking(all, snap, "{\"show\":\"all\",\"pid\":4294967295}").contains("\"matching\":0")
+        assert talking(all, snap, "{\"show\":\"listening\"}").contains("\"reachable_from\"") && !talking(all, snap, "{\"show\":\"listening\"}").contains("\"remote\"")
+        // Nobody has read the processes yet.
+        assert who_talks(all, collector.Snapshot {}, asked("list_connections", "{\"show\":\"all\"}")).text().contains("(exited)")
+        assert counted(["b", "a", "b", "c"]) == [(2, "b"), (1, "a"), (1, "c")] && counted([]).is_empty()
+    } }
+}
+
+priv fn read(s: str) -> str { if address(s) is .Some(a) { a.text() } else { "-" } }
+
+test "addresses are read as Rust reads them" {
+    assert read("1.2.3.4:443") == "1.2.3.4:443" && read("1.2.3.4:00443") == "1.2.3.4:443" && read("1.2.3.4:000") == "1.2.3.4:0"
+    assert read("[::1]:80") == "[::1]:80" && read("[::1]:080") == "[::1]:80" && read("[fe80::1%007]:4") == "[fe80::1%7]:4"
+    for bad in ["", ":", "1.2.3.4", "1.2.3.4:", "1.2.3.4:70000", "01.2.3.4:4", "1.2.3:4", "1.2.3.4:+4", "1.2.3.4: 4", "::1:4", "[::1]", "[::1]:", "[fe80::1%x]:4", "é:4", "1.2.3.4:4é", "localhost:80", "[1.2.3.4]:5", "[", "]", "%", "0", "00"] {
+        assert read(bad) == "-"
+    }
+}
+
+test "closing a connection takes rights and one that is open" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let one = "{\"pid\":7,\"remote\":\"1.1.1.1:1\",\"reason\":\"x\"}"
+        let h = made_up()
+        assert call(h, "close_connection", one).contains("administrator")
+        let h = mcp.as_admin(h)
+        assert call(h, "close_connection", "{\"pid\":7,\"remote\":\"here\",\"reason\":\"x\"}") == "! \"remote\" must be an address with a port, for example 203.0.113.24:443."
+        assert call(h, "close_connection", "{\"pid\":7,\"remote\":\"1.1.1.1:1\",\"local\":\"x\",\"reason\":\"x\"}").starts_with("! \"local\" must be")
+        assert h.view().requests.is_empty()
+    } }
+}
+
+priv fn conn(port: u16, state: net.TcpState) -> net.Conn {
+    let local = std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])), port)
+    net.Conn { proto: .Tcp, local, remote: address("203.0.113.24:443"), state: .Some(state), pid: 7, scope: .Internet, remote_host: .None }
+}
+
+priv fn said(r: Result<net.Conn, str>) -> str { match r { .Ok(c) => c.local.text(), .Err(e) => "! $e" } }
+
+test "the connection to close is one, or none" {
+    let remote = mcp.must(address("203.0.113.24:443"))
+    let all: Vec<net.Conn> = [conn(50_000, .Established), conn(50_001, .TimeWait)]
+    assert said(the_one(all, 7, remote, .None)) == "192.168.1.20:50000"
+    // Another process, another end, or no longer open.
+    assert said(the_one(all, 8, remote, .None)).contains("no open connection to 203.0.113.24:443")
+    assert said(the_one(all, 7, mcp.must(address("203.0.113.24:80")), .None)).starts_with("!")
+    assert said(the_one(all, 7, remote, address("192.168.1.20:50001"))).starts_with("!")
+    let many: Vec<net.Conn> = [conn(50_000 + i, .Established) for i in 0..10u16]
+    let e = said(the_one(many, 7, remote, .None))
+    assert e.starts_with("! PID 7 has 10 connections") && e.contains("192.168.1.20:50007") && !e.contains("192.168.1.20:50008")
+    assert said(the_one(many, 7, remote, address("192.168.1.20:50009"))) == "192.168.1.20:50009"
+}
+
+test "every adapter can be described" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let ov = demo.network_at(3.0).overview
+        for a in ov.adapters { assert adapter(a).text().contains("\"name\":") }
+        let p = ov.primary_adapter()
+        assert p is .Some(x) && connected(ov, x).text().contains("\"connected\":true")
+        assert dash("Wi‑Fi") == "Wi-Fi" && when(std.u64.MAX) == "Never"
+        let j = mcp.json.obj()
+        set_ms(mut j, "a", .Some(std.f32.NAN))
+        set_ms(mut j, "b", .None)
+        set_ms(mut j, "c", .Some(1.26))
+        assert j.text() == "{\"c\":1.3}"
+    } }
+}

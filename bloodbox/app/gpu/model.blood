@@ -1,0 +1,187 @@
+/// GPU data shared by the backend (`gpu`) and the UI (`gpuui`, the Processes tab's GPU card). Port of
+/// `src/gpu/model.rs`.
+///
+/// Units: utilization in percent 0..=100, memory in bytes, temperature in °C, power in watts, clocks in MHz.
+/// A value the hardware or driver doesn't report is `.None` (scalars) or NaN (history samples), never 0.
+namespace gpu
+
+/// Samples kept per history (one per refresh tick, oldest first), the same length as the Processes cards.
+pub const HIST: u64 = 90
+
+/// Sub-pages of the GPU tab.
+@derive(Copy, Eq, Show, Hash)
+pub enum Page { Overview, Processes }
+
+pub const PAGES: [Page; 2] = [.Overview, .Processes]
+
+pub fn Page.label(p: Page) -> str { match p { .Overview => "Overview", .Processes => "Processes" } }
+
+/// Position in `PAGES`.
+pub fn Page.index(p: Page) -> u64 { match p { .Overview => 0, .Processes => 1 } }
+
+@derive(Copy, Eq, Show)
+pub enum Vendor { Nvidia, Amd, Intel, Microsoft, Qualcomm, Other }
+
+pub fn Vendor.from_pci_id(id: u32) -> Vendor {
+    match id {
+        0x10DE => .Nvidia
+        0x1002 | 0x1022 => .Amd
+        0x8086 => .Intel
+        0x1414 => .Microsoft
+        0x5143 | 0x4D4F4351 => .Qualcomm
+        _ => .Other
+    }
+}
+
+pub fn Vendor.label(v: Vendor) -> str {
+    match v { .Nvidia => "NVIDIA", .Amd => "AMD", .Intel => "Intel", .Microsoft => "Microsoft", .Qualcomm => "Qualcomm", .Other => "GPU" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuKind {
+    /// Its own memory on the card (dedicated VRAM).
+    Discrete
+    /// Part of the CPU; uses shared system memory.
+    Integrated
+    Unknown
+}
+
+pub fn GpuKind.label(k: GpuKind) -> str { match k { .Discrete => "Discrete", .Integrated => "Integrated", .Unknown => "GPU" } }
+
+/// One engine type of a GPU (3D, Copy, Video Decode, Video Encode, Compute…), like Task Manager's small graphs.
+pub struct Engine {
+    /// Display name, e.g. "3D", "Copy", "Video Decode", "Video Encode", "Compute", "Cuda", "Video Processing".
+    pub name: str
+    /// Utilization now: the busiest node of this type.
+    pub util: f32 = 0.0
+    /// HIST samples, oldest first (NaN before the first measurement).
+    pub hist: Vec<f32> = []
+}
+
+/// Live sensor readings. NVIDIA cards get them from NVML; others from Windows' own GPU performance data
+/// (WDDM 2.7+), when the driver reports them.
+pub struct Sensors {
+    pub temp_c: Option<f32> = .None
+    /// Board power draw.
+    pub power_w: Option<f32> = .None
+    /// The power limit the driver enforces.
+    pub power_limit_w: Option<f32> = .None
+    /// Power as a share of the maximum, when only that is known (Windows performance data).
+    pub power_pct: Option<f32> = .None
+    pub fan_pct: Option<f32> = .None
+    pub fan_rpm: Option<u32> = .None
+    pub core_mhz: Option<u32> = .None
+    pub core_max_mhz: Option<u32> = .None
+    pub mem_mhz: Option<u32> = .None
+    pub mem_max_mhz: Option<u32> = .None
+    /// Performance state, 0 = P0 (fastest) … 15.
+    pub pstate: Option<u8> = .None
+    /// Why clocks are held back right now, in plain words ("Power limit", "Temperature", "Idle"…).
+    pub throttle: Vec<str> = []
+    /// PCI Express link now and at most: (generation, lanes).
+    pub pcie: Option<(u8, u8)> = .None
+    pub pcie_max: Option<(u8, u8)> = .None
+    /// Video encoder / decoder utilization (NVIDIA), percent.
+    pub encoder_pct: Option<f32> = .None
+    pub decoder_pct: Option<f32> = .None
+}
+
+pub struct Gpu {
+    /// Stable id for this session: the adapter LUID as a u64 (high part << 32 | low part).
+    pub key: u64
+    /// "NVIDIA GeForce RTX 3090".
+    pub name: str
+    pub vendor: Vendor
+    pub kind: GpuKind
+    /// Driver version as Windows shows it ("32.0.16.1692").
+    pub driver_version: Option<str> = .None
+    /// Vendor driver version where it differs ("576.92" for NVIDIA).
+    pub vendor_driver: Option<str> = .None
+    /// "2026-11-04".
+    pub driver_date: Option<str> = .None
+    /// "PCI bus 1, device 0, function 0".
+    pub location: Option<str> = .None
+    /// "WDDM 3.2".
+    pub wddm: Option<str> = .None
+    /// Overall utilization now: the busiest engine (as Task Manager does).
+    pub util: f32 = 0.0
+    pub util_hist: Vec<f32> = []
+    /// Engines that exist on this GPU, in a stable order (3D, Copy, Video Decode, Video Encode, Compute…,
+    /// then others by name).
+    pub engines: Vec<Engine> = []
+    pub dedicated_used: Option<u64> = .None
+    pub dedicated_total: Option<u64> = .None
+    pub shared_used: Option<u64> = .None
+    pub shared_total: Option<u64> = .None
+    /// Memory in use in percent of its total: dedicated for discrete GPUs, shared for integrated ones.
+    pub mem_hist: Vec<f32> = []
+    pub sensors: Sensors = Sensors {}
+    pub temp_hist: Vec<f32> = []
+    /// Watts when known, else percent of max power.
+    pub power_hist: Vec<f32> = []
+    /// Where the sensor readings come from: "NVIDIA driver (NVML)", "Windows", or None when there are none.
+    pub sensors_from: Option<str> = .None
+}
+
+/// The memory a user cares about for this GPU: (used, total) of dedicated memory, or of shared memory
+/// for an integrated GPU.
+pub fn Gpu.main_memory(g: Gpu) -> (Option<u64>, Option<u64>) {
+    if g.kind is .Integrated || (g.dedicated_total ?? 0) == 0 { (g.shared_used, g.shared_total) } else { (g.dedicated_used, g.dedicated_total) }
+}
+
+/// "RTX 3090" from "NVIDIA GeForce RTX 3090", "UHD Graphics 770" from "Intel(R) UHD Graphics 770".
+pub fn Gpu.short_name(g: Gpu) -> str {
+    let s = g.name.replace("(R)", "").replace("(TM)", "").replace("(tm)", "")
+    for p in ["NVIDIA ", "GeForce ", "AMD ", "Radeon(TM) ", "Intel ", "Microsoft "] {
+        if s.starts_with(p) { s = s[p.len()..].clone() }
+    }
+    let words = [w.clone() for w in s.split(" ") if !w.is_empty()]
+    if words.is_empty() { g.name.clone() } else { std.text.join(words, " ") }
+}
+
+/// A process using a GPU, while the GPU tab's Processes page is visible.
+@derive(Eq, Show)
+pub struct GpuProc {
+    pub pid: u32
+    /// `Gpu.key` of the GPU it uses (a process using two GPUs appears once per GPU).
+    pub gpu: u64
+    /// Busiest engine type's utilization by this process, percent.
+    pub util: f32 = 0.0
+    /// That engine's display name ("3D", "Video Decode"…).
+    pub engine: str = ""
+    pub dedicated: u64 = 0
+    pub shared: u64 = 0
+}
+
+/// Everything the GPU tab shows, as the UI keeps it between frames.
+pub struct GpuView {
+    /// Real GPUs only (no Basic Render Driver, no display-only or virtual monitor adapters).
+    /// Order: discrete GPUs first (largest dedicated memory first), then integrated, then the rest.
+    pub gpus: Vec<Gpu> = []
+    /// Filled only while the Processes page is visible; sorted by util, then dedicated memory, descending.
+    pub procs: Vec<GpuProc> = []
+    /// The process list has had its first measurement (rates need two samples).
+    pub procs_ready: bool = false
+    /// Why there can be no process list although GPUs are read (Windows' GPU performance counters can't
+    /// be opened), in plain words. None when the list works or isn't wanted.
+    pub procs_error: Option<str> = .None
+    /// When the last sample was taken; None before the first one.
+    pub updated: Option<os.Instant> = .None
+    /// When utilization was last really measured (`updated` also moves with baseline samples, which only read
+    /// memory and sensors).
+    pub measured: Option<os.Instant> = .None
+    /// Samples since measuring last started: the histories may go back to long before that.
+    pub run: u64 = 0
+    /// Why there is no GPU data, in plain words (None when everything works).
+    pub error: Option<str> = .None
+    /// Which version this is (see `GpuHub.sync`).
+    pub gen: u64 = 0
+}
+
+/// The GPU the Processes tab's card shows: the first in `gpus` (see its ordering).
+pub fn GpuView.primary(v: GpuView) -> Option<view Gpu> { v.gpus.get_view(0) }
+
+pub fn GpuView.gpu(v: GpuView, key: u64) -> Option<view Gpu> {
+    for i in 0..v.gpus.len() { if v.gpus[i].key == key { return v.gpus.get_view(i) } }
+    .None
+}

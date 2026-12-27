@@ -1,0 +1,245 @@
+/// What the mouse, the wheel and the keyboard did since the last frame. Port of egui's input_state/mod.rs.
+namespace gui
+
+/// Farther than this from where the button went down, and it's a drag.
+priv const MAX_CLICK_DIST: f32 = 6.0
+/// Held longer than this, and it's a drag.
+priv const MAX_CLICK_SECS: f64 = 0.8
+priv const DOUBLE_CLICK_SECS: f64 = 0.3
+
+@derive(Copy, Eq, Show)
+pub enum PointerEvent {
+    Moved(Pos2)
+    Pressed { pos: Pos2, button: Button }
+    /// `clicks` is 0 when it wasn't a click, 2 for a double click, 3 for a triple click.
+    Released { button: Button, clicks: u32 }
+}
+
+@derive(Copy)
+priv struct PastPos { time: f64, pos: Pos2 }
+
+pub struct Pointer {
+    /// Where the pointer is, or nothing when it left the window (`hover_pos`, `latest_pos`).
+    pub pos: Option<Pos2> = .None
+    /// Where it was last in this frame, also when it has just left (`interact_pos`).
+    pub interact_pos: Option<Pos2> = .None
+    /// How far it moved since the last frame.
+    pub delta: Vec2 = Vec2 {}
+    /// Points per second.
+    pub velocity: Vec2 = Vec2 {}
+    pub direction: Vec2 = Vec2 {}
+    /// What happened in this frame, in order.
+    pub events: Vec<PointerEvent> = []
+    /// Where the button went down.
+    pub press_origin: Option<Pos2> = .None
+    pub moved_too_much: bool = false
+    priv press_start: Option<f64> = .None
+    priv down: [bool; 5] = [false; 5]
+    priv history: Vec<PastPos> = []
+    priv time: f64 = std.f64.NEG_INFINITY
+    priv last_click: f64 = std.f64.NEG_INFINITY
+    priv last_last_click: f64 = std.f64.NEG_INFINITY
+    priv last_move: f64 = std.f64.NEG_INFINITY
+}
+
+priv fn button_ix(b: Button) -> u64 { match b { .Primary => 0, .Secondary => 1, .Middle => 2, .Extra1 => 3, .Extra2 => 4 } }
+
+pub fn Pointer.button_down(p: Pointer, b: Button) -> bool { p.down[button_ix(b)] }
+pub fn Pointer.primary_down(p: Pointer) -> bool { p.down[0] }
+pub fn Pointer.any_down(p: Pointer) -> bool { p.down[0] || p.down[1] || p.down[2] || p.down[3] || p.down[4] }
+pub fn Pointer.any_pressed(p: Pointer) -> bool { p.events.any { e => e is .Pressed { .. } } }
+pub fn Pointer.any_released(p: Pointer) -> bool { p.events.any { e => e is .Released { .. } } }
+pub fn Pointer.any_click(p: Pointer) -> bool { p.events.any { e => match e { .Released { clicks, .. } => clicks > 0, _ => false } } }
+pub fn Pointer.pressed(p: Pointer, b: Button) -> bool { p.events.any { e => match e { .Pressed { button, .. } => button == b, _ => false } } }
+pub fn Pointer.released(p: Pointer, b: Button) -> bool { p.events.any { e => match e { .Released { button, .. } => button == b, _ => false } } }
+pub fn Pointer.clicked(p: Pointer, b: Button) -> bool { p.events.any { e => match e { .Released { button, clicks } => button == b && clicks > 0, _ => false } } }
+/// It rests on one spot.
+pub fn Pointer.is_still(p: Pointer) -> bool { p.velocity.is_zero() }
+pub fn Pointer.since_move(p: Pointer) -> f32 { (p.time - p.last_move).to_f32() }
+pub fn Pointer.since_click(p: Pointer) -> f32 { (p.time - p.last_click).to_f32() }
+
+/// The button hasn't been held too long or moved too far for a click.
+pub fn Pointer.could_be_click(p: Pointer) -> bool {
+    if !(p.any_down() || p.any_released()) || p.moved_too_much { return false }
+    if p.press_start is .Some(t) { p.time - t <= MAX_CLICK_SECS } else { true }
+}
+
+/// Certainly a drag and not a click (`is_decidedly_dragging`).
+pub fn Pointer.is_dragging(p: Pointer) -> bool {
+    (p.any_down() || p.any_released()) && !p.any_pressed() && !p.could_be_click() && !p.any_click()
+}
+
+priv fn Pointer.forget_old(mut p: Pointer, now: f64) {
+    let max_age: f32 = 0.1
+    let old: u64 = 0
+    let n = p.history.len()
+    while n - old > 1000 { old += 1 }
+    while n - old > 2 && p.history[old].time < now - max_age.to_f64() { old += 1 }
+    if old > 0 { p.history.drop_front(old) }
+}
+
+priv fn Pointer.speed(p: Pointer) -> Vec2 {
+    let n = p.history.len()
+    if n == 0 { return Vec2 {} }
+    let (first, last) = (p.history[0], p.history[n - 1])
+    let dt = (last.time - first.time).to_f32()
+    if dt > 0.0 { last.pos.sub(first.pos).over(dt) } else { Vec2 {} }
+}
+
+priv fn pointer_begin(mut p: Pointer, time: f64, events: Vec<Event>) {
+    p.time = time
+    p.events.clear()
+    let before = p.pos
+    p.interact_pos = p.pos
+    let gone = false
+    for e in events {
+        match e {
+            .PointerMoved(at) => {
+                p.pos = .Some(at)
+                p.interact_pos = .Some(at)
+                if p.press_origin is .Some(from) && from.distance(at) > MAX_CLICK_DIST { p.moved_too_much = true }
+                p.last_move = time
+                p.events.push(.Moved(at))
+            }
+            .PointerButton { pos, button, pressed, .. } => {
+                p.pos = .Some(pos)
+                p.interact_pos = .Some(pos)
+                if pressed {
+                    // Start of a drag: the speed counts from here.
+                    p.history.clear()
+                    p.press_origin = .Some(pos)
+                    p.press_start = .Some(time)
+                    p.moved_too_much = false
+                    p.events.push(.Pressed { pos, button })
+                } else {
+                    let clicks: u32 = 0
+                    if p.could_be_click() {
+                        clicks = if time - p.last_last_click < DOUBLE_CLICK_SECS * 2.0 { 3 } else if time - p.last_click < DOUBLE_CLICK_SECS { 2 } else { 1 }
+                        p.last_last_click = p.last_click
+                        p.last_click = time
+                    }
+                    p.events.push(.Released { button, clicks })
+                    p.press_origin = .None
+                    p.press_start = .None
+                }
+                // Last, because `could_be_click` looks at it.
+                p.down[button_ix(button)] = pressed
+            }
+            // `interact_pos` stays: a finger that lifts still clicks where it was.
+            .PointerGone => { p.pos = .None; gone = true }
+            _ => {}
+        }
+    }
+    p.delta = match (before, p.pos) { (.Some(a), .Some(b)) => b.sub(a), _ => Vec2 {} }
+    if p.pos is .Some(at) { p.history.push(PastPos { time, pos: at }) }
+    p.forget_old(time)
+    // Few or quick samples give a wild speed.
+    let n = p.history.len()
+    p.velocity = if n >= 3 && (p.history[n - 1].time - p.history[0].time).to_f32() > 0.01 { p.speed() } else { Vec2 {} }
+    if !p.velocity.is_zero() { p.last_move = time }
+    if gone { p.history.clear() }
+    p.direction = p.speed().normalized()
+}
+
+/// The pointer did something: egui draws one more frame then.
+priv fn pointer_wants_repaint(p: Pointer) -> bool { p.events.len() > 0 || !p.delta.is_zero() }
+
+/// The wheel. What it turned is handed out over several frames, so scrolling glides.
+priv struct Wheel {
+    /// Still to be handed out.
+    rest: Vec2 = Vec2 {}
+    rest_zoom: f32 = 0.0
+    last: f64 = std.f64.NEG_INFINITY
+}
+
+/// Part of the way to go in `dt` seconds, to have done 90 % after 0.1 s.
+priv fn smooth_factor(dt: f32) -> f32 {
+    let left: f32 = 1.0 - 0.9
+    1.0 - std.f32.pow(left, dt / 0.1)
+}
+
+/// Splits what is left of a wheel turn into (this frame's part, the rest).
+priv fn handed_out(rest: f32, t: f32) -> (f32, f32) {
+    if std.f32.abs(rest) < 1.0 { return (rest, 0.0) }
+    let part = t * rest
+    (part, rest - part)
+}
+
+/// Reads this frame's events: the clock, the pointer, the wheel and which keys are down.
+priv fn read_input(mut ui: Ui, mut input: Input) {
+    let elapsed = (input.time - ui.time).to_f32()
+    // After a pause the time since the last frame says nothing about the speed we draw at.
+    ui.dt = if ui.repaint.was_immediate { elapsed } else { input.frame_dt }
+    ui.time = input.time
+    ui.frame_dt = input.frame_dt
+    // egui works the first frame of a new zoom out of the last frame's window, which can round differently.
+    let old = ui.screen
+    ui.screen = if ui.rescale is .Some(k) { ltrb(k * old.min.x, k * old.min.y, k * old.max.x, k * old.max.y) } else { input.screen }
+    ui.rescale = .None
+    ui.ppp = input.ppp
+    ui.mods = input.mods
+    ui.focused = input.focused
+    ui.minimized = input.minimized
+    ui.maximized = input.maximized
+    std.mem.swap(mut ui.events, mut input.events)
+    input.events.clear()
+    pointer_begin(mut ui.pointer, ui.time, ui.events)
+
+    let raw = Vec2 {}
+    let smooth = Vec2 {}
+    for i in 0..ui.events.len() {
+        match ui.events[i] {
+            .Key { key, pressed, mods, .. } => {
+                let (k, m) = (key, mods)
+                if pressed {
+                    let held = ui.keys_down.contains(k)
+                    if !held { ui.keys_down.push(k) }
+                    ui.events[i] = .Key { key: k, pressed: true, repeat: held, mods: m }
+                } else { ui.keys_down.retain { d => d != k } }
+            }
+            .Wheel { unit, delta, mods } => {
+                let d = match unit { .Point => delta, .Line => delta.times(40.0), .Page => delta.times(ui.screen.height()) }
+                if mods.shift && !mods.alt { d = Vec2 { x: d.x + d.y, y: 0.0 } } else if mods.alt && !mods.shift { d = Vec2 { x: 0.0, y: d.x + d.y } }
+                raw = raw.plus(d)
+                // Small steps come from a touchpad, which glides by itself.
+                let fine = unit is .Point && delta.length() < 8.0
+                if mods.ctrl { if !fine { ui.wheel.rest_zoom += d.x + d.y } } else if fine { smooth = smooth.plus(d) } else { ui.wheel.rest = ui.wheel.rest.plus(d) }
+            }
+            .Focus(on) => { if !on { ui.keys_down.clear() } }
+            _ => {}
+        }
+    }
+    let t = smooth_factor(std.f32.min(ui.dt, 0.1))
+    let (x, rest_x) = handed_out(ui.wheel.rest.x, t)
+    let (y, rest_y) = handed_out(ui.wheel.rest.y, t)
+    smooth = Vec2 { x: smooth.x + x, y: smooth.y + y }
+    ui.wheel.rest = Vec2 { x: rest_x, y: rest_y }
+    let (_, rest_zoom) = handed_out(ui.wheel.rest_zoom, t)
+    ui.wheel.rest_zoom = rest_zoom
+    ui.raw_scroll = raw
+    ui.scroll = smooth
+    if !raw.is_zero() || !smooth.is_zero() { ui.wheel.last = ui.time }
+}
+
+priv fn input_wants_repaint(ui: Ui) -> bool {
+    let rest = ui.wheel.rest
+    pointer_wants_repaint(ui.pointer) || std.f32.max(std.f32.abs(rest.x), std.f32.abs(rest.y)) > 0.2 || std.f32.abs(ui.wheel.rest_zoom) > 0.2 || ui.events.len() > 0
+}
+
+// ------------------------------------------------------------------ keys
+
+/// `mods` holds what `want` asks for. Alt and Shift may be down as well, Ctrl may not.
+priv fn mods_match(mods: Mods, want: Mods) -> bool { (!want.alt || mods.alt) && (!want.shift || mods.shift) && mods.ctrl == want.ctrl }
+
+/// The key went down, or repeats while it is held.
+pub fn Ui.key_pressed(ui: Ui, k: Key) -> bool { ui.events.any { e => match e { .Key { key, pressed, .. } => pressed && key == k, _ => false } } }
+/// The key went down just now: holding it doesn't count.
+pub fn Ui.key_first_pressed(ui: Ui, k: Key) -> bool { ui.events.any { e => match e { .Key { key, pressed, repeat, .. } => pressed && !repeat && key == k, _ => false } } }
+pub fn Ui.key_down(ui: Ui, k: Key) -> bool { ui.keys_down.contains(k) }
+
+/// Like `key_pressed`, but nobody after this sees the key.
+pub fn Ui.consume_key(mut ui: Ui, want: Mods, k: Key) -> bool {
+    let before = ui.events.len()
+    ui.events.retain { e => match e { .Key { key, pressed, mods, .. } => !(pressed && key == k && mods_match(mods, want)), _ => true } }
+    ui.events.len() < before
+}

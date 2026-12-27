@@ -1,0 +1,242 @@
+/// What stands behind the pages in `app.lab`: the made-up PC in place of the hubs, and the lab's clock in place of
+/// the real one. Port of the `lab::on()` branches of the Rust reference.
+namespace demo
+
+/// Where the lab's clock is, three words: its time in ns, the seconds since 1970, and `own_allocs`. An address that
+/// nothing else uses.
+priv const CLOCK: u64 = 0x1000_0000_0000
+
+/// The made-up PC as the window and its pages meet it. A copy is a handle to the same PC.
+@derive(Copy)
+pub struct World {
+    pub words: Words
+    pub is_admin: bool
+    /// The lab's second 0.
+    pub zero: os.Instant
+    priv net: os.Global
+    priv stor: os.Global
+    priv procs: os.Global
+}
+
+priv struct NetLab { sim: NetSim, made: Option<(u64, i64)> = .None, view: net.NetView = net.NetView {}, gen: u64 = 0 }
+priv struct StorLab { sim: StorSim, made: Option<(u64, i64)> = .None, gen: u64 = 0, loan: storage.TreeLoan, lent: u64 = 0 }
+priv struct ProcLab {
+    feed: Feed
+    /// Samples that nobody has taken yet, oldest first.
+    waiting: Vec<collector.Snapshot> = []
+    icons: Vec<collector.Icon> = []
+    started: bool = false
+    interval_ms: u32 = 1000
+    asked: bool = false
+    /// The eight programs with the most memory in the sample taken last, most first.
+    big: Vec<u32> = []
+}
+
+/// `data` is GLASSBOX_LAB_DATA: the words of `Words`, and `admin`.
+pub fn World.new(data: str) -> World needs { os.Host } {
+    let words = Words.parse(data)
+    let is_admin = false
+    for w in data.split(",") { if w.trim() == "admin" { is_admin = true } }
+    // Far enough from the start of the clock for ages of days.
+    let zero = os.Instant { ns: 30 * 86_400 * 1_000_000_000 }
+    // (0x3000, 4: reserve and commit, to read and write. A second PC in the same program uses the same clock.)
+    let _ = os.Kernel.virtual_alloc(CLOCK, std.ffi.CSize.from_u64(24), 0x3000, 4)
+    os.store_u64(CLOCK + 16, 0)
+    let w = World {
+        words, is_admin, zero
+        net: os.Global.new<NetLab>(NetLab { sim: NetSim { words } })
+        stor: os.Global.new<StorLab>(StorLab { sim: StorSim.new(words), loan: storage.TreeLoan.new(storage.SpaceTree { root_path: "", nodes: [] }) })
+        procs: os.Global.new<ProcLab>(ProcLab { feed: Feed.new(words) })
+    }
+    w.set_time(0.0)
+    w
+}
+
+priv fn World.set_time(w: World, t: f64) needs { os.Host } {
+    os.store_u64(CLOCK, at(w.zero, t).ns)
+    os.store_u64(CLOCK + 8, unix(t))
+}
+
+/// Seconds on the lab's clock.
+priv fn World.time(w: World) -> f64 needs { os.Host } { (os.load_u64(CLOCK) - w.zero.ns).to_f64() / 1.0e9 }
+
+/// How often making up data for a page has allocated so far. The real hubs do that on their own threads.
+pub fn World.own_allocs(w: World) -> u64 needs { os.Host } { os.load_u64(CLOCK + 16) }
+
+/// Counts what was allocated since `before` as the lab's own.
+priv fn World.own(w: World, before: u64) needs { os.Host } { os.store_u64(CLOCK + 16, w.own_allocs() + std.perf.heap_allocs() - before) }
+
+/// A frame at `t` begins: the clock moves on, and the samples that are due are there.
+pub fn World.begin_frame(w: World, t: f64) needs { os.Host } {
+    w.set_time(t)
+    w.procs.with<ProcLab, ()> { mut p =>
+        if !p.started && !p.feed.words.empty { p.icons = icons() }
+        p.started = true
+        let asked = p.asked
+        p.asked = false
+        for s in move p.feed.due(t, p.interval_ms, asked) { p.waiting.push(move s) }
+    }
+}
+
+/// The clock of a lab run, set by `World`. It stands still within a frame. It holds nothing itself: a layer that does
+/// can't come along to other threads, and the AI hub starts some.
+pub layer LabClock: std.sys.Clock needs { os.Kernel } {
+    fn now() -> u64 { os.load_u64(CLOCK) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: os.load_u64(CLOCK + 8).to_i64() * 1_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+pub layer NetLabDesk(w: World): desk.Net needs { os.Host } {
+    fn sync(mut v: net.NetView) {
+        let before = std.perf.heap_allocs()
+        let t = w.time()
+        w.net.with<NetLab, ()> { mut n =>
+            n.sim.visit(t)
+            let version = n.sim.version(t)
+            if n.made != .Some(version) || n.gen != v.gens[0] {
+                n.made = .Some(version)
+                n.gen += 1
+                v = n.sim.view_at(t, w.zero)
+                v.gens = [n.gen; 4]
+            }
+        }
+        w.own(before)
+    }
+    fn set_visible(page: Option<net.Page>) {}
+    fn is_scanning() -> bool { let t = w.time(); w.net.with<NetLab, bool> { mut n => n.sim.is_scanning(t) } }
+    fn scan() { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.start_scan(t) } }
+    fn cancel_scan() { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.cancel_scan(t) } }
+    fn scan_ports(ip: std.sys.Ipv4Addr) { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.scan_ports(ip, t) } }
+    fn cancel_ports() { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.cancel_ports(t) } }
+    fn ports_scanning(ip: std.sys.Ipv4Addr) -> bool { let t = w.time(); w.net.with<NetLab, bool> { mut n => n.sim.ports_scanning(ip, t) } }
+    fn watch(key: str, ip: Option<std.sys.Ipv4Addr>) {
+        let t = w.time()
+        w.net.with<NetLab, ()> { mut n => n.sim.watch(if key.is_empty() { .None } else { .Some(key.clone()) }, t) }
+    }
+    fn wake(mac: [u8; 6]) -> Result<(), str> { .Ok(()) }
+    fn rename(key: str, name: Option<str>) { w.net.with<NetLab, ()> { mut n => n.sim.rename(key, name) } }
+    fn fetch_public_ip() { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.fetch_public_ip(t) } }
+    fn wifi_scan() { let t = w.time(); w.net.with<NetLab, ()> { mut n => n.sim.wifi_scan(t) } }
+    fn close_conn(c: net.Conn) -> Result<(), str> { .Ok(()) }
+}
+
+pub layer StorLabDesk(w: World): desk.Stor needs { os.Host } {
+    fn sync(mut v: storage.StorView) {
+        let before = std.perf.heap_allocs()
+        let t = w.time()
+        w.stor.with<StorLab, ()> { mut s =>
+            s.sim.advance(t)
+            let version = s.sim.version(t)
+            if s.made != .Some(version) || s.gen != v.gens[0] {
+                s.made = .Some(version)
+                s.gen += 1
+                v = s.sim.view_at(t, w.zero)
+                v.gens = [s.gen; 3]
+            }
+        }
+        w.own(before)
+    }
+    fn set_visible(page: Option<storage.Page>, focused: bool) {
+        let t = w.time()
+        if page == .Some(.Cleanup) { w.stor.with<StorLab, ()> { mut s => s.sim.visit_cleanup(t) } }
+    }
+    fn take_notices() -> Vec<storage.Notice> {
+        let t = w.time()
+        w.stor.with<StorLab, Vec<storage.Notice>> { mut s => [storage.Notice { text: n.text.clone(), error: n.bad } for n in s.sim.take_notices(t)] }
+    }
+    fn refresh_disks() { let t = w.time(); w.stor.with<StorLab, ()> { mut s => s.sim.refresh_disks(t) } }
+    fn is_analyzing() -> bool { let t = w.time(); w.stor.with<StorLab, bool> { mut s => s.sim.is_analyzing(t) } }
+    fn analyze(root: str) { let t = w.time(); w.stor.with<StorLab, ()> { mut s => s.sim.analyze(root, t) } }
+    fn cancel_analyze() { let t = w.time(); w.stor.with<StorLab, ()> { mut s => s.sim.cancel_analyze(t) } }
+    fn tree() -> storage.TreeLoan {
+        w.stor.with<StorLab, storage.TreeLoan> { mut s =>
+            // The view's tree moves over to the one that is lent out.
+            if s.lent != s.sim.trees && s.sim.tree is .Some(t) { s.loan = storage.TreeLoan.new(t.clone()); s.lent = s.sim.trees }
+            s.loan
+        }
+    }
+    fn recycle_node(seen: u64, id: u32) {
+        w.stor.with<StorLab, ()> { mut s =>
+            let name = ""
+            if s.sim.tree is .Some(t) && t.node(id) is .Some(n) { name = n.name.clone() }
+            s.sim.recycle_node(name)
+        }
+    }
+    fn scan_cleanup() { let t = w.time(); w.stor.with<StorLab, ()> { mut s => s.sim.scan_cleanup(t) } }
+    fn run_cleanup(id: str) { let t = w.time(); w.stor.with<StorLab, ()> { mut s => s.sim.run_cleanup(id, t) } }
+    fn set_sense(new: storage.StorageSense) { w.stor.with<StorLab, ()> { mut s => s.sim.set_sense(new.clone()) } }
+    fn set_label(root: str, label: str) { w.stor.with<StorLab, ()> { mut s => s.sim.set_label(root, label) } }
+    fn eject(letter: u8) { w.stor.with<StorLab, ()> { mut s => s.sim.eject(letter) } }
+    fn format_dialog(hwnd: u64, letter: u8) {}
+}
+
+/// The PIDs of the `n` programs that use the most memory (Rust's `busiest_pids`).
+priv fn biggest(s: collector.Snapshot, n: u64) -> Vec<u32> {
+    let all: Vec<(u64, u32)> = [(p.mem, p.pid) for p in s.procs if p.pid > 4 && p.exe is .Some(_)]
+    all.sort_by { a, b => b.0.cmp(a.0).then(b.1.cmp(a.1)) }
+    [all[i].1 for i in 0..std.num.min(n, all.len())]
+}
+
+/// GLASSBOX_GPU_SCENARIO reshapes the graphics cards. `adopts` (GLASSBOX_GPU_PIDS): their processes get PIDs from the
+/// process list.
+pub layer GpuLabDesk(w: World, move scenario: str, adopts: bool): desk.Gpu needs { os.Host } {
+    fn sync(mut v: gpu.GpuView) {
+        let before = std.perf.heap_allocs()
+        v = gpu.demo_view(w.time().to_f32(), scenario, os.Instant { ns: os.load_u64(CLOCK) })
+        if adopts { gpu.adopt_pids(mut v, w.procs.with<ProcLab, Vec<u32>> { mut p => p.big.clone() }) }
+        w.own(before)
+    }
+    fn set_visible(card: bool, page: Option<gpu.Page>) {}
+    fn set_interval_ms(ms: u32) {}
+}
+
+pub layer ProcsLabDesk(w: World): desk.Procs needs { os.Host } {
+    fn take() -> collector.News {
+        w.procs.with<ProcLab, collector.News> { mut p =>
+            let n = collector.News { icons: std.mem.take(mut p.icons) }
+            n.snapshot = p.waiting.try_remove(0)
+            if n.snapshot is .Some(s) { p.big = biggest(s, 8) }
+            n
+        }
+    }
+    fn give_back(move old: collector.Snapshot) {}
+    fn set_interval_ms(ms: u32) { w.procs.with<ProcLab, ()> { mut p => p.interval_ms = ms } }
+    fn refresh_now() { w.procs.with<ProcLab, ()> { mut p => p.asked = true } }
+    /// As `tasks.end` answers when every process ends. None does.
+    fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> { pretend_end(snap, pid, create, tree) }
+}
+
+priv fn pretend_end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> {
+    let .Some(at) = snap.procs.find_index({ p => p.pid == pid && p.create == create }) else { return .Err("That process has already exited.") }
+    let p = snap.procs[at]
+    if tasks.is_protected(p) { return .Err("${p.name} is critical to Windows. ${brand.NAME} won't end it.") }
+    let extra: u64 = 0
+    if tree {
+        for i in tasks.descendants(snap, pid) {
+            let c = snap.procs[i]
+            if tasks.is_protected(c) { return .Err("${p.name} started ${c.name}, which is critical to Windows. ${brand.NAME} won't end that tree.") }
+            extra += 1
+        }
+    }
+    .Ok(if extra == 0 { "Ended ${p.name}" } else if extra == 1 { "Ended ${p.name} and 1 child process" } else { "Ended ${p.name} and $extra child processes" })
+}
+
+pub layer PcLabDesk(w: World): desk.Pc needs { os.Host } {
+    fn is_admin() -> bool { w.is_admin }
+    fn double_click_secs() -> f32 { 0.5 }
+    fn format_start(unix: u64) -> str { win.format_start_utc(unix, os.load_u64(CLOCK + 8)) }
+    fn relaunch_as_admin() -> bool { false }
+    fn set_backdrop(hwnd: u64, frosted: bool) {}
+    fn bring_up(hwnd: u64) {}
+    fn open(what: str) {}
+    fn open_folder(path: str) {}
+    fn reveal(path: str) {}
+    fn properties(hwnd: u64, path: str) {}
+    fn optimize_drives() {}
+    fn disk_management() {}
+    fn storage_settings() {}
+    fn location_settings() {}
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { true }
+    fn picked() -> desk.Picked { .Nothing }
+}

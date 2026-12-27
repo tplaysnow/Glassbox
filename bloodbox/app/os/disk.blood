@@ -1,0 +1,134 @@
+/// Small files of our own: read whole, replaced whole, or a line longer. And random bytes.
+///
+/// `std.sys.Fs` and `std.sys.Random` do the same, but a program that calls one of them pays for it in every thread: 1 MB of
+/// scratch memory, set aside when the thread starts. Here nothing needs any. Their writes also wait until the disk
+/// has the file, which takes seconds on a busy one; Rust's `fs::write` doesn't, and neither do these.
+///
+/// Reading and writing an open file are in `Secrets`, deleting one in `Connect`.
+namespace os
+
+pub shareable extern service Disk {
+    fn make_folder(@ptr path: [u16], security: Option<Ptr>) -> i32 = "CreateDirectoryW"
+    fn seek(h: u64, to: i64, now: Option<Ptr>, from: u32) -> i32 = "SetFilePointerEx"
+    /// `RtlGenRandom`: the system's generator, seeded by Windows for this process.
+    fn random(@ptr mut out: [u8], n: u32) -> u8 = "SystemFunction036"
+}
+
+priv const SHARE_ALL: u32 = 7
+priv const CREATE_ALWAYS: u32 = 2
+priv const OPEN_ALWAYS: u32 = 4
+/// Writes always go to the end.
+priv const FILE_APPEND_DATA: u32 = 4
+priv const MOVEFILE_REPLACE_EXISTING: u32 = 1
+/// Longer paths need the `\\?\` form.
+priv const LEGACY_MAX_PATH: u64 = 248
+
+/// `path` as Windows takes it, however long it is.
+priv fn disk_path(path: str) -> Vec<u16> {
+    let units = wide(path)
+    if units.len() < LEGACY_MAX_PATH || path.byte(1) != ':' { units } else { wide("\\\\?\\${path.replace("/", "\\")}") }
+}
+
+/// An open file, or `.None`. The caller closes it.
+priv fn open_file(path: str, access: u32, how: u32) -> Option<u64> needs { Kernel } {
+    // FILE_ATTRIBUTE_NORMAL
+    let h = Kernel.create_file(disk_path(path), access, SHARE_ALL, .None, how, 0x80, 0)
+    if h == INVALID_HANDLE { .None } else { .Some(h) }
+}
+
+/// Up to `want` bytes of an open file, from where it stands. Fewer only at its end; `.None` if it can't be read.
+priv fn read_from(h: u64, want: u64, mut into: Vec<u8>) -> bool needs { Secrets } {
+    let start = into.len()
+    into.resize_u8(start + want, 0)
+    let at = start
+    while at < start + want {
+        let got: u32 = 0
+        if Secrets.read(ptr(h), mut into.slice_mut(at, start + want), (start + want - at).to_u32(), mut got, .None) == 0 { return false }
+        if got == 0 { break }
+        at += got.to_u64()
+    }
+    into.truncate(at)
+    true
+}
+
+/// How long an open file is. More than 256 MB is no file of ours: 0.
+priv fn length(h: u64) -> u64 needs { Kernel } {
+    let i = FileInfo {}
+    if Kernel.file_info(h, mut i) == 0 || i.size_high != 0 || i.size_low > 0x1000_0000 { 0 } else { i.size_low.to_u64() }
+}
+
+/// All of the file at `path`, or `.None` if it can't be read.
+pub fn read_file(path: str) -> Option<Vec<u8>> needs { Kernel, Secrets } {
+    let .Some(h) = open_file(path, GENERIC_READ, OPEN_EXISTING) else { return .None }
+    defer { let _ = Kernel.close(h) }
+    let out: Vec<u8> = []
+    if read_from(h, length(h), mut out) { .Some(out) } else { .None }
+}
+
+/// The text in the file at `path`, with marks where it isn't text.
+pub fn read_text(path: str) -> Option<str> needs { Kernel, Secrets } {
+    if read_file(path) is .Some(bytes) { .Some(std.text.from_utf8_lossy(bytes)) } else { .None }
+}
+
+/// Parts of a big file, read one by one.
+@derive(Copy)
+pub struct Parts { priv h: u64, pub len: u64 }
+
+pub fn Parts.open(path: str) -> Option<Parts> needs { Kernel } {
+    if open_file(path, GENERIC_READ, OPEN_EXISTING) is .Some(h) { .Some(Parts { h, len: length(h) }) } else { .None }
+}
+
+/// Adds the `n` bytes at `at` to `out`. False, and nothing added, if they aren't all there.
+pub fn Parts.read(p: Parts, at: u64, n: u64, mut out: Vec<u8>) -> bool needs { Disk, Secrets } {
+    if at > p.len || n > p.len - at || Disk.seek(p.h, at.to_i64(), .None, 0) == 0 { return false }
+    let before = out.len()
+    if read_from(p.h, n, mut out) && out.len() == before + n { return true }
+    out.truncate(before)
+    false
+}
+
+pub fn Parts.close(p: Parts) needs { Kernel } { let _ = Kernel.close(p.h) }
+
+priv fn write_to(path: str, bytes: [u8], access: u32, how: u32) -> bool needs { Kernel, Secrets } {
+    let .Some(h) = open_file(path, access, how) else { return false }
+    defer { let _ = Kernel.close(h) }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let done: u32 = 0
+        if Secrets.write(ptr(h), bytes[at..], (bytes.len() - at).to_u32(), mut done, .None) == 0 { return false }
+        at += done.to_u64()
+    }
+    true
+}
+
+/// Makes the file at `path` hold `bytes`. False if that didn't work out.
+pub fn write_file(path: str, bytes: [u8]) -> bool needs { Kernel, Secrets } { write_to(path, bytes, GENERIC_WRITE, CREATE_ALWAYS) }
+
+/// The same, whole or not at all: whoever reads it meanwhile gets the old one.
+pub fn replace_file(path: str, bytes: [u8]) -> bool needs { Kernel, Secrets, Connect } {
+    let fresh = "$path.tmp"
+    if !write_file(fresh, bytes) { return false }
+    if Kernel.move_file(disk_path(fresh), disk_path(path), MOVEFILE_REPLACE_EXISTING) != 0 { return true }
+    let _ = Connect.delete(disk_path(fresh))
+    false
+}
+
+/// Adds a line to a log.
+pub fn append_line(path: str, line: str) needs { Kernel, Secrets } { let _ = write_to(path, "$line\n", FILE_APPEND_DATA, OPEN_ALWAYS) }
+
+/// Makes the folder at `path`, and those it is in.
+pub fn make_folders(path: str) needs { Kernel, Disk } {
+    if Kernel.file_attributes(disk_path(path)) != INVALID_FILE_ATTRIBUTES { return }
+    let cut = std.num.max(std.text.rfind(path, "\\") ?? 0, std.text.rfind(path, "/") ?? 0)
+    // Not above "C:\".
+    if cut > 2 { make_folders(path[0..cut].clone()) }
+    let _ = Disk.make_folder(disk_path(path), .None)
+}
+
+/// `n` bytes nobody can guess.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { Disk } {
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    // It doesn't fail; a key that could be guessed would be worse than ending here.
+    assert Disk.random(mut out, n.to_u32()) != 0
+    out
+}

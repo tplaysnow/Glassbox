@@ -1,0 +1,210 @@
+/// What the window is asked to do, what may be opened outside it, and what is refused. Nothing is opened: every request here
+/// is answered with no.
+namespace mcp.tools.app
+
+/// What the window was asked to do since the last look.
+priv fn asked(h: mcp.McpHub) -> str needs { os.Host } {
+    let out: Vec<str> = []
+    for c in h.take_ui() {
+        out.push(match c { .Show(p) => "$p", .Speed(ms) => "speed $ms", .Look(l) => "$l", .Window(w) => "$w", .Shot(_) => "shot" })
+    }
+    std.text.join(out, "; ")
+}
+
+test "what the activity list says" {
+    assert mcp.tools.line("show_in_${brand.ID}", "{\"page\":\"gpu_processes\"}") == "Opened GPU › Processes in ${brand.NAME}"
+    assert mcp.tools.line("show_in_${brand.ID}", "{\"pid\":5}") == "Showed something in ${brand.NAME}"
+    assert mcp.tools.line("open_in_windows", "{\"what\":\"folder\",\"reason\":\"r\"}") == "Asked to open a folder"
+    assert mcp.tools.line("open_in_windows", "{\"what\":\"device_page\",\"reason\":\"r\"}") == "Asked to open a device's web page"
+    assert mcp.tools.line("stop_task", "{\"what\":\"network_scan\"}") == "Stopped the network scan"
+    assert mcp.tools.line("restart_as_admin", "{\"reason\":\"r\"}") == "Asked to restart ${brand.NAME} as administrator"
+    assert mcp.tools.line("check_request", "{\"request\":1}") == "Waited for your answer"
+}
+
+test "speeds" {
+    assert speed_word(500) == "0.5s" && speed_word(1000) == "1s" && speed_word(2000) == "2s" && speed_word(0) == "paused"
+    assert speed_word(1234) == "1s"
+}
+
+test "every page has its place" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        let pages: Vec<(str, mcp.Place, str)> = [
+            ("processes", mcp.Place { tab: .Some("processes") }, "Processes")
+            ("network", mcp.Place { tab: .Some("network"), net: .Some(.Overview) }, "Network")
+            ("devices", mcp.Place { tab: .Some("network"), net: .Some(.Devices) }, "Network › Devices")
+            ("connections", mcp.Place { tab: .Some("network"), net: .Some(.Connections) }, "Network › Connections")
+            ("interfaces", mcp.Place { tab: .Some("network"), net: .Some(.Interfaces) }, "Network › Interfaces")
+            ("storage", mcp.Place { tab: .Some("storage"), stor: .Some(.Overview) }, "Storage")
+            ("disks", mcp.Place { tab: .Some("storage"), stor: .Some(.Disks) }, "Storage › Disks")
+            ("space", mcp.Place { tab: .Some("storage"), stor: .Some(.Space) }, "Storage › Space")
+            ("cleanup", mcp.Place { tab: .Some("storage"), stor: .Some(.Cleanup) }, "Storage › Cleanup")
+            ("gpu", mcp.Place { tab: .Some("gpu"), gpu: .Some(.Overview) }, "GPU")
+            ("gpu_processes", mcp.Place { tab: .Some("gpu"), gpu: .Some(.Processes) }, "GPU › Processes")
+            ("ai", mcp.Place { tab: .Some("ai") }, "AI")
+        ]
+        for p in pages {
+            assert mcp.tools.answer(h, "show_in_${brand.ID}", "{\"page\":\"${p.0}\"}").str_at("done") == .Some("${brand.NAME} shows ${p.2}")
+            assert asked(h) == "${p.1}"
+        }
+    } }
+}
+
+test "what is picked says where it is" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        h.back.ctl.publish(tasks.sample([(20, 0, "alpha.exe", 9)]))
+        let show = "show_in_${brand.ID}"
+        assert mcp.tools.answer(h, show, "{\"pid\":20,\"search\":\"al\",\"view\":\"tree\"}").str_at("done") == .Some("${brand.NAME} shows alpha.exe (PID 20) on Processes")
+        assert asked(h) == "${mcp.Place { tab: .Some("processes"), pid: .Some(20), search: .Some("al"), tree: .Some(true) }}"
+        assert mcp.tools.answer(h, show, "{\"drive\":\"c:\"}").str_at("done") == .Some("${brand.NAME} shows C: on Storage")
+        assert asked(h) == "${mcp.Place { tab: .Some("storage"), stor: .Some(.Overview), drive: .Some('C') }}"
+        assert mcp.tools.answer(h, show, "{\"disk\":2,\"view\":\"list\"}").str_at("done") == .Some("${brand.NAME} shows disk 2 on Storage › Disks")
+        assert asked(h) == "${mcp.Place { tab: .Some("storage"), stor: .Some(.Disks), disk: .Some(2), tree: .Some(false) }}"
+        // What isn't there isn't shown.
+        assert mcp.tools.call(h, show, "{\"pid\":21}") == "! No process has PID 21 (any more)."
+        assert mcp.tools.call(h, show, "{\"drive\":\"CD\"}").contains("isn't a drive letter")
+        assert mcp.tools.call(h, show, "{\"folder\":\"\\\\\\\\server\\\\x\"}").contains("isn't a full path on a drive")
+        assert mcp.tools.call(h, show, "{\"disk\":256}").starts_with("? ")
+        assert asked(h) == ""
+    } }
+}
+
+test "changing the program itself" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        let change = "change_${brand.ID}"
+        assert mcp.tools.call(h, change, "{}") == "! Say what to change: refresh, transparency, glow, shine, ambient, backdrop, appearance or window."
+        assert mcp.tools.answer(h, change, "{\"refresh\":\"0.5s\"}").str_at("done") == .Some("readings refresh every 0.5s") && asked(h) == "speed 500"
+        assert mcp.tools.answer(h, change, "{\"refresh\":\"paused\"}").str_at("done") == .Some("paused the refresh") && asked(h) == "speed 0"
+        assert mcp.tools.answer(h, change, "{\"glow\":0,\"shine\":200,\"backdrop\":\"clear\"}").str_at("done") == .Some("changed the look")
+        assert asked(h) == "${mcp.LookChange { glow: .Some(0.0), shine: .Some(2.0), frosted: .Some(false) }}"
+        assert mcp.tools.answer(h, change, "{\"appearance\":\"reset\",\"transparency\":45,\"ambient\":7,\"backdrop\":\"frosted\"}").str_at("done") == .Some("put the look back")
+        assert asked(h) == "${mcp.LookChange { reset: true, transparency: .Some(0.45), ambient: .Some(0.07), frosted: .Some(true) }}"
+        assert mcp.tools.answer(h, change, "{\"window\":\"close\",\"refresh\":\"2s\",\"glow\":100}").str_at("done") == .Some("readings refresh every 2s, changed the look, window: close")
+        assert asked(h) == "speed 2000; ${mcp.LookChange { glow: .Some(1.0) }}; ${mcp.WindowCmd.Close}"
+        for w in ["minimize", "restore", "maximize"] { assert mcp.tools.answer(h, change, "{\"window\":\"$w\"}").str_at("done") == .Some("window: $w") }
+        assert asked(h) == "${mcp.WindowCmd.Minimize}; ${mcp.WindowCmd.Restore}; ${mcp.WindowCmd.Maximize}"
+    } }
+}
+
+/// A window that answers the next request for a picture.
+priv fn camera(h: mcp.McpHub, good: bool) -> std.sys.Thread<()> needs { os.Host } {
+    mcp.must((std.sys.Thread.spawn((h, good), os.named("camera")) { move j =>
+        for _ in 0..400 {
+            for c in j.0.take_ui() { if c is .Shot(id) { j.0.deliver(id, if j.1 { .Ok([137, 80, 78, 71]) } else { .Err("The window couldn't be captured.") }); return } }
+            os.sleep_ms(5)
+        }
+    }).ok())
+}
+
+test "pictures" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        h.frame(false, mcp.WindowState { tab: "gpu", minimized: true })
+        assert mcp.tools.call(h, "take_screenshot", "{}") == "! The ${brand.NAME} window is minimized, so there is nothing to take a picture of. change_${brand.ID} can restore it."
+        assert asked(h) == ""
+        h.frame(false, mcp.WindowState { tab: "gpu", page: "overview", selected: .Some("Card") })
+        let eye = camera(h, true)
+        let t = mcp.must(mcp.tools.find("take_screenshot"))
+        let args = mcp.must(t.check(.None).ok())
+        let from = mcp.Caller { name: "App", program: .None, wire: mcp.Wire { off: os.Flag.new(), streaming: os.Flag.new() } }
+        match h.call(move from, move t, args) {
+            .Ok(o) => { assert o.data.text() == "{\"showing\":\"gpu > overview\",\"selected\":\"Card\"}" && o.image == .Some([137, 80, 78, 71]) }
+            .Err(_) => { assert false }
+        }
+        eye.join()
+        let blind = camera(h, false)
+        assert mcp.tools.call(h, "take_screenshot", "{}") == "! The window couldn't be captured."
+        blind.join()
+    } }
+}
+
+test "what is there" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let folder = storage.actions.windows_dir()
+        assert ((attributes(folder) ?? 0) & os.FILE_ATTRIBUTE_DIRECTORY) != 0
+        let file = attributes("$folder\\System32\\kernel32.dll")
+        assert file is .Some(_) && ((file ?? 0) & os.FILE_ATTRIBUTE_DIRECTORY) == 0
+        assert attributes("$folder\\no such thing") is .None && attributes("$folder\\none\\such") is .None
+        // Another program keeps this one to itself.
+        let own = "$folder\\System32\\config\\SAM"
+        let _ = attributes(own)
+        // A link leads to what it stands for: Windows' own "Documents and Settings" is one.
+        let link = attributes("${folder[0..3]}Documents and Settings")
+        assert link is .None || ((link ?? 0) & os.FILE_ATTRIBUTE_DIRECTORY) != 0
+    } }
+}
+
+/// Asks to open something and says no: what the user was asked.
+priv fn wish(h: mcp.McpHub, args: str) -> mcp.Request needs { os.Host } {
+    assert mcp.tools.answer(h, "open_in_windows", args).get("request") is .Some(_)
+    mcp.tools.asked_and_denied(h)
+}
+
+test "opening something outside is asked first" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        let windows = storage.actions.windows_dir()
+        let path = mcp.json.quote(windows)
+        let r = wish(h, "{\"what\":\"folder\",\"path\":$path,\"reason\":\"To see it.\"}")
+        assert r.title == "Open a folder in Explorer" && r.detail == windows && r.cost == .Free && r.always && r.reason == .Some("To see it.")
+        assert wish(h, "{\"what\":\"file_location\",\"path\":$path,\"reason\":\"r\"}").title == "Show a file in Explorer"
+        assert wish(h, "{\"what\":\"optimize_drives\",\"reason\":\"r\"}").title == "Open Windows' Optimize Drives"
+        assert wish(h, "{\"what\":\"disk_management\",\"reason\":\"r\"}").title == "Open Windows' Disk Management"
+        assert wish(h, "{\"what\":\"storage_settings\",\"reason\":\"r\"}").title == "Open Windows' Storage settings"
+        let l = wish(h, "{\"what\":\"location_settings\",\"reason\":\"r\"}")
+        assert l.title == "Open Windows' Location settings" && l.detail == "Wi-Fi names need location access"
+    } }
+}
+
+test "what can't be opened" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        let file = mcp.json.quote("${storage.actions.windows_dir()}\\System32\\kernel32.dll")
+        for (args, why) in [
+            ("\"what\":\"file_location\"", "file_location needs a path or a pid.")
+            ("\"what\":\"folder\"", "folder needs a path.")
+            ("\"what\":\"drive_properties\"", "drive_properties needs a drive.")
+            ("\"what\":\"format_drive\"", "format_drive needs a drive.")
+            ("\"what\":\"device_page\"", "device_page needs a device.")
+            ("\"what\":\"file_location\",\"path\":\"C:\\\\no such\\\\thing\"", "There is nothing at C:\\no such\\thing.")
+            ("\"what\":\"folder\",\"path\":\"C:\\\\no such\\\\thing\"", "C:\\no such\\thing isn't a folder.")
+        ] { assert mcp.tools.call(h, "open_in_windows", "{$args,\"reason\":\"r\"}") == "! $why" }
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"folder\",\"path\":$file,\"reason\":\"r\"}").ends_with("isn't a folder.")
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"folder\",\"path\":\"\\\\\\\\server\\\\share\",\"reason\":\"r\"}").contains("isn't a full path on a drive")
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"cmd.exe\",\"reason\":\"r\"}").starts_with("? ")
+        assert mcp.tools.call(h, "open_in_windows", "{\"reason\":\"r\"}").starts_with("? ")
+        assert h.view().requests.is_empty()
+        // A folder that has gone by the time it was allowed isn't opened.
+        match perform(.Open { what: "folder", target: .Folder("C:\\no such\\thing") }, h) { .Ok(_) => { assert false }, .Err(e) => { assert e == "“C:\\no such\\thing” isn't a folder (any more)." } }
+    } }
+}
+
+test "restarting as administrator" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        let _ = mcp.tools.call(h, "restart_as_admin", "{\"reason\":\"To close a connection.\"}")
+        let r = mcp.tools.asked_and_denied(h)
+        assert r.title == "Restart ${brand.NAME} as administrator" && r.detail == "Windows asks you to confirm it" && r.cost == .Free && !r.always
+        let w = os.Waker.none()
+        let admin = mcp.McpHub.quietly(w, mcp.Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor: storage.StorHub.new(w), gpu: gpu.GpuHub.new(w), admin: true }, true)
+        assert mcp.tools.call(admin, "restart_as_admin", "{\"reason\":\"r\"}") == "! ${brand.NAME} already runs as administrator."
+        assert admin.view().requests.is_empty()
+    } }
+}
+
+test "stopping what runs" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = mcp.test_hub()
+        assert mcp.tools.answer(h, "stop_task", "{\"what\":\"network_scan\"}").str_at("done") == .Some("No network scan was running")
+        assert mcp.tools.answer(h, "stop_task", "{\"what\":\"space_analysis\"}").str_at("done") == .Some("No space analysis was running")
+        assert mcp.tools.answer(h, "stop_task", "{\"what\":\"port_scans\"}").str_at("done") == .Some("Stopping the port scans")
+        let w = os.Waker.none()
+        let busy = mcp.Backend { ctl: collector.Sampler.idle(w), net: net.made_up(net.NetView {}, true), stor: storage.made_up(storage.StorView { space: storage.SpaceState { scanning: true } }, .None), gpu: gpu.GpuHub.new(w) }
+        let b = mcp.McpHub.quietly(w, busy, true)
+        assert mcp.tools.answer(b, "stop_task", "{\"what\":\"network_scan\"}").str_at("done") == .Some("Stopping the network scan")
+        assert mcp.tools.answer(b, "stop_task", "{\"what\":\"space_analysis\"}").str_at("done") == .Some("Stopping the space analysis")
+        assert mcp.tools.call(b, "check_request", "{\"request\":77}") == "! There is no such request (any more). Its outcome may already have been collected."
+    } }
+}

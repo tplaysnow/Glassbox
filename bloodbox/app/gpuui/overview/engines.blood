@@ -1,0 +1,72 @@
+/// GPU ▸ Overview: a small live graph per engine. Port of the part "engines" of src/gpuui/overview.rs.
+namespace gpuui.overview
+
+/// Columns and rows of the engine tiles for a content width.
+priv fn tile_grid(w: f32, n: u64) -> (u64, u64) {
+    if n == 0 { return (1, 1) }
+    let cols = std.num.clamp(std.f32.floor((w + TILE_GAP) / (TILE_MIN_W + TILE_GAP)).to_u64(), 1, std.num.min(n, 4))
+    // Even out the rows: 5 engines in 3 columns read better as 3 + 2 than as 4 + 1.
+    let rows = div_up(n, cols)
+    (div_up(n, rows), rows)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Tiles { cols: u64, rows: u64, h: f32 }
+
+/// Engine tiles filling a `w` x `h` panel. Of the layouts that keep tiles at least
+/// TILE_MIN_W wide and TILE_H tall, the one that fills the most height wins, then the one whose tiles are closest
+/// to a 2.5 : 1 graph shape. None when none fits (the panel then scrolls at the natural size).
+priv fn tile_fill(w: f32, h: f32, n: u64) -> Option<Tiles> {
+    let best: Option<Tiles> = .None
+    let (best_fill, best_shape) = (0.0f32, 0.0f32)
+    for cols in 1..=std.num.min(n, 4) {
+        let rows = div_up(n, cols)
+        let tw = (w - TILE_GAP * (cols - 1).to_f32()) / cols.to_f32()
+        let th = std.f32.min((h - TILE_GAP * (rows - 1).to_f32()) / rows.to_f32(), TILE_FILL_MAX)
+        if cols > 1 && tw < TILE_MIN_W || th < TILE_H { continue }
+        // Filled height in 2% steps, so near-equal fills fall through to the shape.
+        let fill = std.f32.round(stack_h(rows, th, TILE_GAP) / h * 50.0)
+        let shape = -std.f32.abs(std.f32.ln(tw / th / 2.5))
+        if best is .None || fill > best_fill || fill == best_fill && shape > best_shape {
+            best = .Some(Tiles { cols, rows, h: th })
+            best_fill = fill
+            best_shape = shape
+        }
+    }
+    best
+}
+
+/// Tile `i` of `n` in a `cols`-column grid of tiles `th` high; the last row's tiles share its full width.
+priv fn tile_rect(content: gui.Rect, i: u64, n: u64, cols: u64, th: f32) -> gui.Rect {
+    let (row, col) = (i / cols, i % cols)
+    let in_row = if (row + 1) * cols > n { n - row * cols } else { cols }
+    let tw = (content.width() - TILE_GAP * (in_row - 1).to_f32()) / in_row.to_f32()
+    gui.rect_at(gui.pos2(content.min.x + col.to_f32() * (tw + TILE_GAP), content.min.y + row.to_f32() * (th + TILE_GAP)), tw, th)
+}
+
+/// `s` is for the text that is put together here.
+priv fn engines_panel(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu, grid: (u64, u64), mut s: str) {
+    s.clear()
+    if gpuui.busiest(g) is .Some(e) {
+        if e.util >= 1.0 { s.push("Busiest: "); s.push(e.name); s.push(" "); s.push(gpuui.pct(e.util)) } else { s.push("All idle") }
+    }
+    let content = panel_frame(mut ui, r, "Engines", s)
+    if g.engines.is_empty() { netui.widgets.empty_state(mut ui, content, "No engine data", "Windows didn’t report this GPU’s engines."); return }
+    let n = g.engines.len()
+    let tiles = Tiles { cols: grid.0, rows: grid.1, h: TILE_H }
+    // With spare height the tiles regroup and grow to fill the panel rather than leaving it half empty.
+    if content.height() > stack_h(tiles.rows, TILE_H, TILE_GAP) { tiles = tile_fill(content.width(), content.height(), n) ?? tiles }
+    let (at, scrolls) = begin_content(mut ui, content, "gpu-ov-engines", stack_h(tiles.rows, tiles.h, TILE_GAP))
+    for i in 0..n {
+        let e = g.engines[i]
+        let t = tile_rect(at, i, n, tiles.cols, tiles.h)
+        let color = gpuui.engine_color(e.name)
+        gpuui.graph_well(mut ui, t, 12.0)
+        let name = glass.elided(mut ui, e.name, t.width() - 64.0, gui.font_sb(12.5), glass.TEXT)
+        ui.galley(gui.pos2(t.min.x + 11.0, t.min.y + 8.0), name)
+        let ink = if std.f32.is_finite(e.util) && e.util >= 1.0 { glass.lerp_color(color, gui.WHITE, 0.4) } else { glass.text2() }
+        let _ = ui.text(gui.pos2(t.max.x - 11.0, t.min.y + 8.0), .RightTop, gpuui.pct(e.util), gui.font_sb(12.5), ink)
+        gpuui.spark(mut ui, gui.ltrb(t.min.x + 8.0, t.min.y + 30.0, t.max.x - 8.0, t.max.y - 6.0), e.hist, 100.0, color)
+    }
+    end_content(mut ui, scrolls)
+}

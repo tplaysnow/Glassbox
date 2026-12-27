@@ -1,0 +1,43 @@
+/// The GPU tab: the switch between its pages, and the page on screen. Port of src/gpuui/mod.rs.
+///
+/// Each page has `State`, `toolbar` for the right side of the row with the switch, and `body` for the rest.
+namespace gpuui
+
+pub struct State {
+    pub page: gpu.Page = .Overview
+    pub overview: gpuui.overview.State
+    pub processes: gpuui.processes.State
+}
+
+/// GLASSBOX_GPUPAGE opens a page directly.
+pub fn State.new() -> State needs { os.Host } {
+    let page: gpu.Page = .Overview
+    if os.env("GLASSBOX_GPUPAGE") is .Some(v) {
+        for p in gpu.PAGES { if p.label().lower() == v.trim().lower() { page = p } }
+    }
+    State { page, overview: gpuui.overview.State.new(), processes: gpuui.processes.State.new() }
+}
+
+/// This page shows processes: fill `cx.procs` first.
+pub fn State.needs_procs(st: State) -> bool { st.page == .Processes }
+
+/// Paints the tab into `area`: everything below the title bar, inside the window's padding.
+pub fn show(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: gpu.GpuView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let at = pages.places(area, 220.0)
+    let i = st.page.index()
+    if glass.segmented(mut ui, gui.id("gpu-page"), at.seg, ["Overview", "Processes"], mut i) { st.page = gpu.PAGES[i] }
+    match st.page {
+        .Overview => {
+            gpuui.overview.toolbar(mut ui, at.right, mut st.overview, v, mut cx)
+            gpuui.overview.body(mut ui, at.body, mut st.overview, v, mut cx)
+        }
+        .Processes => {
+            gpuui.processes.toolbar(mut ui, at.right, mut st.processes, v, mut cx)
+            gpuui.processes.body(mut ui, at.body, mut st.processes, v, mut cx)
+        }
+    }
+    if std.mem.take(mut cx.to_gpu) is .Some(p) {
+        st.page = p
+        ui.request_repaint()
+    }
+}

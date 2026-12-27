@@ -1,0 +1,32 @@
+/// Text between UTF-8 and Windows' UTF-16, and environment variables.
+namespace os
+
+/// `s` as NUL-terminated UTF-16, for the `@ptr [u16]` parameters.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// The text in a buffer Windows filled, up to its first NUL. Broken surrogates become U+FFFD.
+pub fn from_wide(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+/// An environment variable, or `.None` when it isn't set or is empty. Works on any thread,
+/// unlike `std.sys.Env`.
+pub fn env(name: str) -> Option<str> needs { Kernel } {
+    let key = wide(name)
+    let none: [u16; 1] = [0]
+    let n = Kernel.get_env(key, mut none, 0).to_u64()
+    if n == 0 { return .None }
+    let out: Vec<u16> = Vec.filled(n, 0u16)
+    let got = Kernel.get_env(key, mut out, n.to_u32()).to_u64()
+    if got == 0 || got >= n { return .None }
+    .Some(from_wide(out))
+}
+
+/// The full path of the running program.
+pub fn exe_path() -> str needs { Kernel } {
+    let out: Vec<u16> = Vec.filled(32768, 0u16)
+    let n = Kernel.module_file_name(0, mut out, 32768).to_u64()
+    from_wide(out.view_of()[0..n])
+}

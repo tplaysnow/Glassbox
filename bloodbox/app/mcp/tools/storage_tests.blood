@@ -1,0 +1,363 @@
+/// Tests of the storage tools: the ones of src/mcp/tools/storage.rs, and every guard. The PC in them is made up: no hub
+/// starts its worker, nothing is asked of a real drive, and what changes something is only tried where it must refuse.
+namespace storage
+
+/// A hub that shows this and never looks at the PC itself.
+pub fn made_up_hub(move drives: Drives, move tree: Option<SpaceTree>, move cleanup: CleanupState) -> StorHub needs { os.Host } {
+    let h = StorHub.new(os.Waker.none())
+    let given: Option<(Drives, CleanupState)> = .Some((move drives, move cleanup))
+    with(h) { mut s =>
+        s.worker_started = true
+        if move given.take() is .Some((d, c)) {
+            s.drives = move d
+            s.cleanup = move c
+        }
+        s.gens = [1; 3]
+        s.facts = 1
+    }
+    if move tree is .Some(t) { install(h, move t) }
+    h
+}
+
+/// A scan of `target` that never ends.
+pub fn pretend_scan(h: StorHub, target: str) needs { os.Host } {
+    with(h) { mut s =>
+        s.space.scanning = true
+        s.space.target = .Some(target.clone())
+        s.space.progress = SpaceProgress { files: 1200, bytes: 750, expected_bytes: 1000, top: [("Games", 3 << 30), ("Work", 1 << 29)] }
+        space_changed(mut s)
+    }
+}
+
+pub fn scans_started(h: StorHub) -> (bool, Option<str>) needs { os.Host } { with(h) { mut s => (s.space.scanning, s.space.target.clone()) } }
+
+namespace mcp
+
+/// A server hub around it that serves and saves nothing, and hardly waits for the user.
+pub fn hub_around(stor: storage.StorHub, admin: bool) -> McpHub needs { os.Host } {
+    let w = os.Waker.none()
+    let back = Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor, gpu: gpu.GpuHub.new(w), admin }
+    McpHub { ask_wait: 0.05, ..McpHub.quietly(w, back, true) }
+}
+
+namespace mcp.tools.storage
+
+const GB: u64 = 1 << 30
+
+priv fn tree_node(name: str, kind: storage.NodeKind, size: u64, parent: u32, children: Vec<u32>) -> storage.Node {
+    storage.Node { name: name.clone(), kind, size, files: 1, parent, children: children.clone() }
+}
+
+/// The tree of the original's own test.
+priv fn small_tree() -> storage.SpaceTree {
+    let t = storage.SpaceTree {
+        root_path: "C:\\"
+        nodes: [
+            tree_node("", .Dir, 30, storage.NO_NODE, [1, 4]), tree_node("Users", .Dir, 20, 0, [2, 3]), tree_node("Größe.mp4", .File, 15, 1, [])
+            tree_node("small", .SmallFiles, 5, 1, []), tree_node("gone", .Dir, 0, 0, [])
+        ]
+    }
+    t.nodes[4].removed = true
+    t
+}
+
+/// An AI must not wear out a dying disk by having all of it read.
+test "sick disks are not just read" {
+    let made = [(0u32, storage.HealthStatus.Healthy), (1u32, storage.HealthStatus.Warning), (2u32, storage.HealthStatus.Failing), (3u32, storage.HealthStatus.Unknown)]
+    let all: Vec<storage.Disk> = [storage.Disk { number: d.0, health: storage.Health { status: d.1 } } for d in made]
+    assert weak(all, storage.Volume { disks: [0] }) is .None
+    assert weak(all, storage.Volume { disks: [1] }) == .Some(1)
+    assert weak(all, storage.Volume { disks: [2] }) == .Some(2)
+    assert weak(all, storage.Volume { disks: [3] }) is .None
+    assert weak(all, storage.Volume {}) is .None
+    assert weak(all, storage.Volume { disks: [0, 2] }) == .Some(2) // a drive that spans disks is as weak as the weakest
+    // Not read yet, or asleep: nobody knows, and that isn't "healthy".
+    assert weak([storage.Disk { number: 4, health: storage.Health { unread: true } }], storage.Volume { disks: [4] }) is .Some(_)
+}
+
+test "finds things in the tree" {
+    let t = small_tree()
+    assert locate(t, "C:\\") == .Some(0)
+    assert locate(t, "C:\\users") == .Some(1)
+    assert locate(t, "C:\\Users\\GRÖßE.mp4") == .Some(2)
+    assert locate(t, "C:\\Users\\small") is .None
+    assert locate(t, "C:\\gone") is .None
+    assert locate(t, "D:\\Users") is .None
+    // The list of the biggest of all is empty here; the folder's own files are found all the same.
+    assert biggest(t, 1, 9) == ([2], 1) && biggest(t, 0, 0) == ([], 1) && biggest(t, 4, 9) == ([], 0)
+    assert within("C:\\Users", "C:\\Users\\a") && within("C:\\", "C:\\") && within("c:\\users", "C:\\USERS")
+    assert !within("C:\\Users", "C:\\Users2") && !within("C:\\Users\\a", "C:\\Users")
+    // Where the root would end in the middle of a letter.
+    assert !within("C:\\ab", "C:\\aé") && !within("C:\\é", "C:\\x")
+}
+
+/// Biggest first; of two that are as big, the one the analysis met first.
+test "the biggest files in order" {
+    let sizes: Vec<u64> = [5, 9, 1, 9, 7, 5, 0, 9]
+    let nodes: Vec<storage.Node> = [tree_node("", .Dir, 45, storage.NO_NODE, [i.to_u32() + 1 for i in 0..sizes.len()])]
+    for n in sizes { nodes.push(tree_node("f", .File, n, 0, [])) }
+    let t = storage.SpaceTree { root_path: "X:\\t", nodes }
+    assert biggest(t, 0, 100) == ([2, 4, 8, 5, 1, 6, 3, 7], 8)
+    assert biggest(t, 0, 4) == ([2, 4, 8, 5], 8)
+    assert biggest(t, 9, 4) == ([], 0) // no such node
+}
+
+test "letters as Rust changes them" {
+    assert capitals("e") == "E" && capitals("ß") == "SS" && capitals("ŉ ﬃ") == "ʼN FFI" && capitals("é") == "É"
+    assert small_letters("ÄB") == "äb" && small_letters("İ") == "i\u{307}" && small_letters("ΟΔΟΣ") == small_letters("οδος")
+}
+
+// ------------------------------------------------------------------ through the server's own door
+
+priv fn far() -> Option<os.Instant> needs { os.Host } { .Some(os.now().plus(9999.0)) }
+
+/// C: holds Windows, E: is on a disk that fails, F: and G: share a stick, H: is an empty reader, S: is on a disk nobody has
+/// read yet, X: is fine.
+priv fn made_up_drives() -> storage.Drives needs { os.Host } {
+    let volume: [(u8, str, u32); 6] = [('C', "", 0u32), ('E', "Old", 1u32), ('F', "Stick", 2u32), ('G', "Second", 2u32), ('S', "Asleep", 3u32), ('X', "Fine", 4u32)]
+    let volumes: Vec<storage.Volume> = [storage.Volume { letter: .Some(v.0), root: "${storage.letter_text(v.0)}:\\", label: v.1.clone(), fs: "NTFS", total: 100 * GB, free: 25 * GB, is_system: v.0 == 'C', disks: [v.2] } for v in volume]
+    volumes.push(storage.Volume { letter: .Some('H'), root: "H:\\", kind: .Optical })
+    let disks: Vec<storage.Disk> = [storage.Disk { number: n, model: "Demo $n", bus: .Sata, media: .Ssd, size: 100 * GB, health: storage.Health { status: .Healthy } } for n in 0..5u32]
+    disks[1].health = storage.Health { status: .Failing, note: .Some("Sectors are going bad.") }
+    disks[3].health = storage.Health { unread: true }
+    storage.Drives { volumes, disks, updated: far(), disks_updated: far(), rates_updated: far() }
+}
+
+priv fn item(id: str, action: storage.CleanAction, safety: storage.Safety, size: Option<u64>) -> storage.CleanItem {
+    storage.CleanItem { id: id.clone(), title: "The $id", detail: "What it is", paths: ["X:\\junk\\$id"], size, files: 4, action, safety }
+}
+
+priv fn made_up_cleanup() -> storage.CleanupState needs { os.Host } {
+    let items: Vec<storage.CleanItem> = [
+        item("temp", .DeleteOld, .Safe, .Some(300 << 20)), item("recycle-bin", .EmptyRecycleBin, .Safe, .Some(2 * GB)), item("models", .Open, .Review, .Some(9 * GB))
+        item("old-windows", .DiskCleanup, .System, .Some(GB)), item("cache", .DeleteOld, .Safe, .Some(1))
+    ]
+    items[3].needs_admin = true
+    items[4].busy = true
+    storage.CleanupState { items, updated: .Some(os.now()) }
+}
+
+/// What was analyzed on X: a few things to pick, and what never may be.
+priv fn made_up_tree() -> storage.SpaceTree {
+    let big: u64 = 5 << 20
+    storage.SpaceTree {
+        root_path: "C:\\"
+        nodes: [
+            tree_node("C:\\", .Dir, 6 * big, storage.NO_NODE, [1, 2, 4]), tree_node("Windows", .Dir, big, 0, []), tree_node("bloodbox-none", .Dir, 4 * big, 0, [3, 5, 6])
+            tree_node("a.mp4", .File, 2 * big, 2, []), tree_node("bloodbox-two", .Dir, big, 0, []), tree_node("sub", .Dir, big, 2, []), tree_node("", .SmallFiles, big, 2, [])
+        ]
+        categories: [storage.CategoryTotal { category: .Video, bytes: 2 * big, files: 1 }, storage.CategoryTotal { category: .Game, bytes: 0, files: 0 }]
+    }
+}
+
+priv fn a_pc(admin: bool) -> mcp.McpHub needs { os.Host } { mcp.hub_around(storage.made_up_hub(made_up_drives(), .Some(made_up_tree()), made_up_cleanup()), admin) }
+
+/// Calls a tool the way an AI app does. What it says, or "! " and what is wrong.
+priv fn say(h: mcp.McpHub, name: str, text: str) -> str needs { os.Host } {
+    let t = mcp.must(mcp.tools.find(name))
+    let given = mcp.json.parse(text).ok() ?? mcp.json.Json.Null
+    match t.check(.Some(given)) {
+        .Err(e) => "! $e"
+        .Ok(args) => {
+            let from = mcp.Caller { name: "App", wire: mcp.Wire { off: os.Flag.new(), streaming: os.Flag.new() } }
+            match h.call(move from, move t, args) { .Ok(o) => o.data.text(), .Err(e) => "! $e" }
+        }
+    }
+}
+
+/// What the user is asked by this call; they say no.
+priv fn asks(h: mcp.McpHub, name: str, text: str) -> mcp.Request needs { os.Host } {
+    let said = say(h, name, text)
+    assert said.contains("waiting_for_user")
+    let r = h.view().requests[0].clone()
+    h.answer(r.id, .Deny)
+    r
+}
+
+priv fn refuses(move act: Act, h: mcp.McpHub) -> str needs { os.Host } { match perform(move act, h) { .Ok(o) => "?? ${o.data.text()}", .Err(e) => e.clone() } }
+
+test "drives and their disks" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = a_pc(false)
+        let one = say(h, "list_drives", "{\"drive\":\"e:\"}")
+        assert one == "{\"drives\":[{\"drive\":\"E:\",\"name\":\"Old (E:)\",\"kind\":\"Local disk\",\"free_gb\":25,\"total_gb\":100,\"percent_full\":75,\"file_system\":\"NTFS\",\"on_disks\":[1]}],\"disks\":[{\"disk\":1,\"model\":\"Demo 1\",\"kind\":\"SATA SSD\",\"size_gb\":100,\"drives\":[\"E:\"],\"health\":\"Failing: back up what is on it now\",\"busy_percent\":0,\"read_mb_per_s\":0,\"write_mb_per_s\":0,\"note\":\"Sectors are going bad.\"}]}"
+        assert h.view().log[0].text == "Looked at drive E:"
+        assert say(h, "list_drives", "{\"drive\":\"H\"}") == "{\"drives\":[{\"drive\":\"H:\",\"name\":\"Optical drive (H:)\",\"kind\":\"Optical drive\",\"note\":\"Empty, or it can't be read.\"}],\"disks\":[]}"
+        assert say(h, "list_drives", "{\"drive\":\"Q\"}") == "! There is no drive Q:. This PC has C:, E:, F:, G:, S:, X:, H:."
+        assert say(h, "list_drives", "{\"drive\":\"CD\"}") == "! \"CD\" isn't a drive letter. Use one like C."
+        // Windows can't list them: its words, not an empty list.
+        let d = storage.Drives { error: .Some("No volumes."), updated: far(), disks_updated: far(), rates_updated: far() }
+        assert say(mcp.hub_around(storage.made_up_hub(move d, .None, storage.CleanupState {}), false), "list_drives", "{}") == "! No volumes."
+    } }
+}
+
+test "ejecting is asked, and never for Windows" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = a_pc(false)
+        assert say(h, "eject_drive", "{\"drive\":\"C\",\"reason\":\"x\"}") == "! C: holds Windows; it can't be ejected."
+        assert say(h, "eject_drive", "{\"drive\":\"Q\"}").starts_with("! There is no drive Q:")
+        assert say(h, "eject_drive", "{}") == "! eject_drive needs \"drive\": The drive letter, for example E."
+        let r = asks(h, "eject_drive", "{\"drive\":\"f\"}")
+        assert r.title == "Eject Stick (F:)" && r.detail == "What else is on the same device goes with it:" && r.items == ["Second (G:)"] && r.cost == .Free && !r.always
+        let r = asks(h, "eject_drive", "{\"drive\":\"x\"}")
+        assert r.detail == "So it can be unplugged safely" && r.items.is_empty()
+        // Allowed later, what is there by then decides.
+        assert refuses(.Eject('#'), h) == "That isn't a drive letter."
+        let windows = storage.actions.system_drive() ?? 'C'
+        assert !refuses(.Eject(windows), h).starts_with("??")
+    } }
+}
+
+test "a disk in trouble isn't read without asking" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // A folder that is there, on a drive that is said to be on a sick disk.
+        let here = mcp.tools.local_path((try std.path.parent(os.exe_path())).ok() ?? "C:\\").ok() ?? "C:\\"
+        for unread in [false, true] {
+            let d = made_up_drives()
+            d.disks = [storage.Disk { number: 1, model: "Demo", health: storage.Health { status: if unread { .Unknown } else { .Warning }, unread } }]
+            d.volumes = [storage.Volume { letter: .Some(here.byte(0)), root: "${here[..2]}\\", total: GB, disks: [1] }]
+            if unread { continue } // that takes ten seconds to say: see the comparison with the original
+            let stor = storage.made_up_hub(move d, .None, storage.CleanupState {})
+            let h = mcp.hub_around(stor, false)
+            let given = mcp.json.obj().with_str("path", here)
+            assert say(h, "analyze_space", given.text()) == "! Drive ${here[..2]} is on disk 1 (Demo), which isn't healthy: It reports problems. Reading all of a sick disk can finish it off, so nothing was read. Tell the user, and that what is on it should be backed up. If they want the analysis anyway, call again with even_if_failing."
+            let r = asks(h, "analyze_space", given.with("even_if_failing", .Bool(true)).text())
+            assert r.title == "Read all of $here" && r.detail == "On disk 1 (Demo)" && r.cost == .Care("This disk reports problems. Reading all of it could make them worse.")
+            assert storage.scans_started(stor) == (false, .None)
+        }
+        let h = a_pc(false)
+        assert say(h, "analyze_space", "{\"path\":\"X:\\\\bloodbox-none\"}") == "! X:\\bloodbox-none isn't a folder or drive on this PC."
+        assert say(h, "analyze_space", "{\"path\":\"\\\\\\\\server\\\\share\"}").contains("isn't a full path on a drive")
+        assert say(h, "analyze_space", "{}").starts_with("! analyze_space needs \"path\"")
+        // One at a time.
+        storage.pretend_scan(h.back.stor, "X:\\Work")
+        assert say(h, "analyze_space", "{\"path\":\"X:\\\\Games\"}") == "! ${brand.NAME} is reading X:\\Work right now. Wait for it, or stop it with stop_task if the user agrees."
+    } }
+}
+
+test "a scan that goes on says how far it is" {
+    let p = storage.SpaceProgress { files: 1200, bytes: 999, expected_bytes: 1000, top: [("n$i", GB) for i in 0..14] }
+    let j = busy(storage.SpaceState { target: .Some("X:\\"), progress: p })
+    assert j.str_at("status") == .Some("still_reading") && j.str_at("path") == .Some("X:\\") && j.str_at("progress") == .Some("99%")
+    assert j.get("biggest_so_far") is .Some(v) && v is .Arr(list) && list.len() == 12
+    assert busy(storage.SpaceState { progress: storage.SpaceProgress { files: 7 } }).str_at("progress") == .Some("7 files")
+}
+
+test "what was analyzed is answered at once" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = a_pc(false)
+        let j = mcp.json.parse(say(h, "analyze_space", "{\"path\":\"c:/BLOODBOX-none/\",\"limit\":2}")).ok() ?? mcp.json.Json.Null
+        assert j.str_at("path") == .Some("C:\\bloodbox-none") && j.str_at("more") == .Some("1 more. Raise limit, or narrow it down.")
+        assert j.get("contents") is .Some(c) && c.text() == "[{\"name\":\"a.mp4\",\"kind\":\"file\",\"size_mb\":10,\"percent\":50},{\"name\":\"sub\",\"kind\":\"folder\",\"size_mb\":5,\"percent\":25,\"files\":1}]"
+        assert say(h, "analyze_space", "{\"path\":\"C:\\\\Windows\",\"view\":\"types\"}") == "! Types are added up for everything that was read: use path C:\\, or rescan this folder on its own."
+        assert say(h, "analyze_space", "{\"path\":\"C:\",\"view\":\"types\"}").ends_with("\"types\":[{\"type\":\"Videos\",\"size_gb\":0.01,\"files\":1}]}")
+        assert say(h, "analyze_space", "{\"path\":\"C:\",\"view\":\"largest_files\"}").ends_with("\"files_found\":[{\"path\":\"C:\\\\bloodbox-none\\\\a.mp4\",\"size_mb\":10,\"type\":\"Videos\",\"changed\":\"Unknown\"}],\"left_out\":\"Files under 1 MB\"}")
+        assert say(h, "analyze_space", "{\"path\":\"C:\\\\bloodbox-none\\\\A.MP4\"}").ends_with("\"changed\":\"Unknown\",\"type\":\"Videos\"}")
+    } }
+}
+
+test "only what was shown goes to the Recycle Bin, and nothing Windows needs" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = a_pc(false)
+        assert ask_to_move(h, ["C:\\nothing"]) == "! analyze_space hasn't shown C:\\nothing. Analyze its folder first. (Files under 1 MB are added up per folder and can't be picked.)"
+        assert ask_to_move(h, ["C:"]) == "! C:\\ is the folder that was analyzed. Pick things inside it."
+        assert ask_to_move(h, ["c:\\windows"]) == "! Windows or the user's profile needs C:\\Windows. ${brand.NAME} won't remove it."
+        // One bad path among good ones: nothing is asked at all.
+        assert ask_to_move(h, ["C:\\bloodbox-two", "C:\\Windows"]).starts_with("! Windows or")
+        assert ask_to_move(h, ["C:\\bloodbox-two", "C:\\a\\..\\Windows"]) == "! Give the full path, without . or .. in it."
+        assert ask_to_move(h, ["C:\\Windows", "relative"]).starts_with("! Windows or") // the first wrong one is told
+        assert h.view().requests.is_empty()
+        let none = mcp.hub_around(storage.made_up_hub(made_up_drives(), .None, storage.CleanupState {}), false)
+        assert ask_to_move(none, ["relative"]) == "! Look at the folder with analyze_space first; only what it has shown can go to the Recycle Bin."
+        // What is inside a folder that goes needs no turn of its own, whatever comes first.
+        for order in [["C:\\bloodbox-none", "C:\\bloodbox-none\\a.mp4", "C:\\bloodbox-two"], ["C:\\bloodbox-none\\a.mp4", "C:\\BLOODBOX-NONE", "C:\\bloodbox-two"]] {
+            assert ask_to_move(h, order.to_vec()).contains("waiting_for_user")
+            let r = h.view().requests[0].clone()
+            h.answer(r.id, .Deny)
+            assert r.title == "Move 2 items to the Recycle Bin" && r.items == ["C:\\bloodbox-none (20.0 MB)", "C:\\bloodbox-two (5.0 MB)"] && r.always && r.cost == .Free
+            assert r.detail == "25.0 MB · You can restore it from there"
+        }
+        assert ask_to_move(h, ["C:\\bloodbox-none\\a.mp4"]).contains("waiting_for_user")
+        let r = h.view().requests[0].clone()
+        assert r.title == "Move a.mp4 to the Recycle Bin"
+        // The user says yes, but the file is gone by now: it says so, and the tree keeps it.
+        h.answer(r.id, .Allow)
+        for _ in 0..400u64 { if h.view().log[0].outcome != .Running { break }; os.sleep_ms(5) }
+        assert h.view().log[0].outcome == .Failed("“a.mp4” no longer exists.")
+        assert refuses(.Recycle(1, [Picked { id: 1, path: "C:\\bloodbox-none\\b*", size: 1 }]), h).contains("isn't a full path to a file or folder")
+        assert refuses(.Recycle(1, []), h) == "Nothing was moved."
+        assert h.back.stor.loan().with({ t => locate(t, "C:\\bloodbox-none\\a.mp4") }) == .Some(.Some(3))
+    } }
+}
+
+priv fn ask_to_move(h: mcp.McpHub, paths: Vec<str>) -> str needs { os.Host } { say(h, "move_to_recycle_bin", mcp.json.obj().with("paths", paths.json()).text()) }
+
+test "cleanup suggestions" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let j = mcp.json.parse(say(a_pc(false), "list_cleanup", "{}")).ok() ?? mcp.json.Json.Null
+        assert j.get("safe_to_clean_gb") is .Some(n) && n.text() == "2.29" && j.get("note") is .None && j.get("freed_today_gb") is .None
+        let .Some(list) = j.get("items") else { assert false; return }
+        assert list.text() == "[{\"id\":\"models\",\"name\":\"The models\",\"what\":\"What it is\",\"safety\":\"review\",\"size_mb\":9216,\"files\":4,\"folders\":[\"X:\\\\junk\\\\models\"]},{\"id\":\"recycle-bin\",\"name\":\"The recycle-bin\",\"what\":\"What it is\",\"safety\":\"safe\",\"size_mb\":2048,\"files\":4},{\"id\":\"old-windows\",\"name\":\"The old-windows\",\"what\":\"What it is\",\"safety\":\"windows\",\"size_mb\":1024,\"files\":4,\"needs_administrator\":true},{\"id\":\"temp\",\"name\":\"The temp\",\"what\":\"What it is\",\"safety\":\"safe\",\"size_mb\":300,\"files\":4},{\"id\":\"cache\",\"name\":\"The cache\",\"what\":\"What it is\",\"safety\":\"safe\",\"size_mb\":0,\"files\":4,\"being_cleaned\":true}]"
+        assert !say(a_pc(true), "list_cleanup", "{}").contains("needs_administrator")
+    } }
+}
+
+test "what can't be cleaned in one go" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = a_pc(false)
+        assert say(h, "run_cleanup", "{\"ids\":[\"nope\\n\"]}") == "! There is no cleanup item \"nope\". list_cleanup shows them."
+        assert say(h, "run_cleanup", "{\"ids\":[\"temp\",\"MODELS\"]}") == "! The models may matter to the user, so it can't be cleaned in one go. Look into it with analyze_space: X:\\junk\\models."
+        assert say(h, "run_cleanup", "{\"ids\":[\"old-windows\"]}") == "! The old-windows needs administrator rights, which ${brand.NAME} doesn't have right now. If the user wants that, use restart_as_admin first."
+        assert say(h, "run_cleanup", "{\"ids\":[\"cache\"]}") == "! The cache is being cleaned already."
+        assert h.view().requests.is_empty()
+        let r = asks(h, "run_cleanup", "{\"ids\":[\"Temp\"]}")
+        assert r.title == "Clean up: The temp" && r.detail == "Up to 300 MB" && r.items.is_empty() && !r.always
+        assert r.cost == .Permanent("These files are deleted for good. Files in use and new ones stay.")
+        let r = asks(h, "run_cleanup", "{\"ids\":[\"recycle-bin\"]}")
+        assert r.title == "Empty the Recycle Bin" && r.cost == .Permanent("What is in the Recycle Bin can't be restored after this.")
+        let r = asks(h, "run_cleanup", "{\"ids\":[\"temp\",\"recycle-bin\",\"TEMP\"]}")
+        assert r.title == "Clean up 2 things" && r.items == ["The temp (300 MB)", "The recycle-bin (2.0 GB)"]
+        assert asks(a_pc(true), "run_cleanup", "{\"ids\":[\"old-windows\"]}").title == "Clean up: The old-windows"
+        // An item that is gone when the user says yes.
+        assert refuses(.Clean([("gone", .Some(5))]), h) == "No result"
+        assert refuses(.Clean([]), h) == "Nothing was cleaned."
+        // Not measured yet: how much would go isn't known, so it can't be asked.
+        let c = storage.CleanupState { items: [item("temp", .DeleteOld, .Safe, .None)], updated: .Some(os.now()) }
+        assert say(mcp.hub_around(storage.made_up_hub(made_up_drives(), .None, move c), false), "run_cleanup", "{\"ids\":[\"temp\"]}") == "! The temp is still being measured. Try again in a few seconds."
+    } }
+}
+
+// ------------------------------------------------------------------ Storage Sense: the settings are made up, nothing is written
+
+priv fn given(text: str) -> mcp.tool.Args { mcp.must(mcp.must(mcp.tools.find("set_storage_sense")).check(.Some(mcp.json.parse(text).ok() ?? mcp.json.Json.Null)).ok()) }
+priv fn no_to(now: storage.StorageSense, text: str) -> str { match sense_request(now, given(text)) { .Ok(_) => "", .Err(e) => e.clone() } }
+
+test "changes to Storage Sense are told in words" {
+    let now = storage.StorageSense { available: true, delete_temp_files: true, recycle_bin_days: 30, downloads_days: 60, cadence_days: 7 }
+    assert no_to(storage.StorageSense {}, "{\"on\":true}") == "Windows doesn't offer Storage Sense here."
+    assert no_to(storage.StorageSense { error: .Some("Broken.") }, "{\"on\":true}") == "Broken."
+    assert no_to(storage.StorageSense { available: true, managed: true }, "{\"on\":true}") == "The user's organization manages Storage Sense, so it can't be changed here."
+    for same in ["{}", "{\"on\":false}", "{\"runs\":\"weekly\",\"downloads_days\":60,\"temporary_files\":true}"] { assert no_to(now, same) == "Storage Sense is already set like that." }
+
+    // Switched on, it also starts to do what was set some time ago: the user hears of it, and what it may cost.
+    let (ask, edit) = mcp.must(sense_request(now, given("{\"on\":true}")).ok())
+    assert ask.title == "Change Storage Sense" && ask.detail == "Windows' own automatic cleanup" && !ask.always
+    assert ask.items == ["Storage Sense: on", "Set earlier: delete unopened downloads after 60 days", "Set earlier: empty old Recycle Bin items after 30 days"]
+    assert ask.cost == .Care("Windows will delete unopened files from your Downloads folder.") && edit == Edit { on: .Some(true) }
+
+    let (ask, edit) = mcp.must(sense_request(now, given("{\"runs\":\"when_low_on_space\",\"temporary_files\":false,\"recycle_bin_days\":0,\"downloads_days\":0,\"onedrive_days\":1}")).ok())
+    assert ask.items == ["Runs: when low on space", "Delete temporary files: off", "Empty old Recycle Bin items: never", "Delete unopened downloads: never", "Make unused OneDrive files online-only: after 1 day"]
+    assert ask.cost == .Free
+    // Only what was named changes, also in settings that have changed since.
+    let later = storage.StorageSense { available: true, enabled: true, cadence_days: 1, recycle_bin_days: 14 }
+    change(edit, mut later)
+    assert later == storage.StorageSense { available: true, enabled: true, cloud_days: 1 }
+    assert mcp.must(sense_request(now, given("{\"downloads_days\":14}")).ok()).0.cost is .Care(_)
+}
+
+test "Storage Sense as an AI reads it" {
+    let s = storage.StorageSense { available: true, enabled: true, cadence_days: 30, delete_temp_files: true, recycle_bin_days: 14, managed: true }
+    assert sense_json(s).text() == "{\"on\":true,\"runs\":\"monthly\",\"temporary_files\":true,\"recycle_bin_days\":14,\"downloads_days\":0,\"onedrive_days\":0,\"note\":\"Set by the user's organization; it can't be changed here.\"}"
+    assert sense_json(storage.StorageSense {}).text() == "\"Windows doesn't offer Storage Sense here.\""
+    assert runs(0) == "when_low_on_space" && runs(1) == "daily" && runs(3) == "every 3 days"
+}

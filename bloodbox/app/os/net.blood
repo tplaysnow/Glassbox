@@ -1,0 +1,120 @@
+/// Network calls: adapters, addresses, tables of connections and neighbors, ping and ARP (`iphlpapi`),
+/// Wi‑Fi (`wlanapi`) and names (`dnsapi`).
+///
+/// Lists that Windows allocates come back as an address: read them with `os.bytes_at` and friends, then give
+/// them to `free_table`, `wlan_free` or `dns_free`.
+namespace os
+
+pub const AF_UNSPEC: u32 = 0
+pub const AF_INET: u32 = 2
+pub const AF_INET6: u32 = 23
+
+pub const ERROR_INVALID_DATA: u32 = 13
+pub const ERROR_NOT_SUPPORTED: u32 = 50
+pub const ERROR_INVALID_PARAMETER: u32 = 87
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111
+pub const ERROR_NO_DATA: u32 = 232
+pub const ERROR_NOT_FOUND: u32 = 1168
+
+/// `SOCKADDR_INET`: big enough for IPv4 and IPv6, and accepted wherever Windows takes a `SOCKADDR`.
+@derive(Copy)
+@repr(C)
+pub struct SockAddr {
+    pub family: u16 = 0
+    /// Network byte order.
+    pub port: u16 = 0
+    /// IPv4: the address. IPv6: flow info, address, zone.
+    pub body: [u32; 6] = [0; 6]
+}
+
+/// Bytes Windows reads of a `SockAddr`: `sizeof(SOCKADDR_IN)` or `sizeof(SOCKADDR_IN6)`.
+pub fn SockAddr.len(a: SockAddr) -> i32 { if a.family == AF_INET { 16 } else { 28 } }
+
+/// `ip` and `port` for Windows. `zone` is the interface of a link-local IPv6 address, 0 otherwise.
+pub fn sock_addr(ip: std.sys.IpAddr, port: u16, zone: u32) -> SockAddr {
+    let a = SockAddr { port: port.swap_bytes() }
+    match ip {
+        .V4(v) => {
+            a.family = AF_INET.to_u16()
+            a.body[0] = v.bits().swap_bytes()
+        }
+        .V6(v) => {
+            a.family = AF_INET6.to_u16()
+            let o = v.octets()
+            for i in 0..4u64 { a.body[i + 1] = std.bytes.load_u32_le(o, i * 4) }
+            a.body[5] = zone
+        }
+    }
+    a
+}
+
+/// The address in the `SOCKADDR` at the start of `b`.
+pub fn sock_ip(b: [u8]) -> Option<std.sys.IpAddr> {
+    if b.len() < 8 { return .None }
+    let family = std.bytes.load_u16_le(b, 0)
+    if family == AF_INET { return .Some(.V4(ipv4_in(b, 4))) }
+    if family == AF_INET6 && b.len() >= 24 { return .Some(.V6(ipv6_in(b, 8))) }
+    .None
+}
+
+/// The IPv4 address in the four bytes at `at`, which are in network order.
+pub fn ipv4_in(b: [u8], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, at)) }
+
+pub fn ipv6_in(b: [u8], at: u64) -> std.sys.Ipv6Addr {
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = b[at + i] }
+    std.sys.Ipv6Addr.from_octets(o)
+}
+
+/// `MIB_TCPROW`, addresses and ports in network byte order.
+@derive(Copy)
+@repr(C)
+pub struct TcpRow { pub state: u32 = 0, pub local: u32 = 0, pub local_port: u32 = 0, pub remote: u32 = 0, pub remote_port: u32 = 0 }
+
+pub shareable extern service Net {
+    fn free_table(at: u64) = "FreeMibTable"
+
+    // Adapters
+    fn adapters(family: u32, flags: u32, reserved: Option<Ptr>, out: Option<Ptr>, mut bytes: u32) -> u32 = "GetAdaptersAddresses"
+    fn adapters_info(out: Option<Ptr>, mut bytes: u32) -> u32 = "GetAdaptersInfo"
+    fn if_entry(@ptr mut row: [u8]) -> u32 = "GetIfEntry2"
+    fn best_interface(to: SockAddr, mut index: u32) -> u32 = "GetBestInterfaceEx"
+    fn unicast_table(family: u32, mut table: u64) -> u32 = "GetUnicastIpAddressTable"
+    fn computer_name(kind: i32, @ptr mut out: [u16], mut n: u32) -> i32 = "GetComputerNameExW"
+
+    // Changes: `changed` is called on a thread of Windows' own with `context`, a row and what happened to it.
+    fn on_interface_change(family: u32, changed: Option<Ptr>, context: u64, initial: u8, mut handle: u64) -> u32 = "NotifyIpInterfaceChange"
+    fn on_address_change(family: u32, changed: Option<Ptr>, context: u64, initial: u8, mut handle: u64) -> u32 = "NotifyUnicastIpAddressChange"
+    fn on_route_change(family: u32, changed: Option<Ptr>, context: u64, initial: u8, mut handle: u64) -> u32 = "NotifyRouteChange2"
+
+    // Connections
+    fn tcp_table(@ptr mut out: [u8], mut bytes: u32, sorted: i32, family: u32, class: i32, reserved: u32) -> u32 = "GetExtendedTcpTable"
+    fn udp_table(@ptr mut out: [u8], mut bytes: u32, sorted: i32, family: u32, class: i32, reserved: u32) -> u32 = "GetExtendedUdpTable"
+    fn set_tcp_entry(row: TcpRow) -> u32 = "SetTcpEntry"
+
+    // Ping (see also `Lan.icmp_start`), ARP and the neighbor cache
+    fn icmp_open() -> u64 = "IcmpCreateFile"
+    fn icmp6_open() -> u64 = "Icmp6CreateFile"
+    fn icmp_close(h: u64) -> i32 = "IcmpCloseHandle"
+    fn send_arp(to: u32, from: u32, @ptr mut mac: [u32], mut bytes: u32) -> u32 = "SendARP"
+    fn neighbor_table(family: u32, mut table: u64) -> u32 = "GetIpNetTable2"
+    fn resolve_neighbor(@ptr mut row: [u64], from: Option<Ptr>) -> u32 = "ResolveIpNetEntry2"
+
+    // Wi‑Fi
+    fn wlan_open(version: u32, reserved: Option<Ptr>, mut negotiated: u32, mut h: u64) -> u32 = "WlanOpenHandle"
+    fn wlan_close(h: u64, reserved: Option<Ptr>) -> u32 = "WlanCloseHandle"
+    fn wlan_free(at: u64) = "WlanFreeMemory"
+    fn wlan_interfaces(h: u64, reserved: Option<Ptr>, mut list: u64) -> u32 = "WlanEnumInterfaces"
+    fn wlan_query(h: u64, card: Guid, what: u32, reserved: Option<Ptr>, mut bytes: u32, mut data: u64, kind: Option<Ptr>) -> u32 = "WlanQueryInterface"
+    fn wlan_bss_list(h: u64, card: Guid, ssid: Option<Ptr>, kind: u32, secured: i32, reserved: Option<Ptr>, mut list: u64) -> u32 = "WlanGetNetworkBssList"
+    fn wlan_networks(h: u64, card: Guid, flags: u32, reserved: Option<Ptr>, mut list: u64) -> u32 = "WlanGetAvailableNetworkList"
+    /// `happened` is a C function that gets a `WLAN_NOTIFICATION_DATA` and `context`, or 0.
+    fn wlan_notify(h: u64, source: u32, no_repeats: i32, happened: u64, context: u64, reserved: Option<Ptr>, before: Option<Ptr>) -> u32 = "WlanRegisterNotification"
+    /// The address of the function in `net/info/wifi.blood` that hears about finished scans.
+    @c_symbol("bloodbox_wlan_event") fn wlan_event() -> std.ffi.CFn<u64>;
+    fn wlan_scan(h: u64, card: Guid, ssid: Option<Ptr>, extra: Option<Ptr>, reserved: Option<Ptr>) -> u32 = "WlanScan"
+
+    // Names
+    fn dns_query(@ptr name: [u16], kind: u16, options: u32, extra: Option<Ptr>, mut records: u64, reserved: Option<Ptr>) -> i32 = "DnsQuery_W"
+    fn dns_free(at: u64, kind: i32) = "DnsFree"
+}

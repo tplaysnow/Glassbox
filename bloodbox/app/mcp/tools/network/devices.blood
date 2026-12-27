@@ -1,0 +1,189 @@
+/// The devices on the network: list_devices, scan_ports, wake_device. Port of the middle part of
+/// src/mcp/tools/network.rs.
+namespace mcp.tools.network
+
+/// Brings `v` up to date with the device table, after the first scan (or a new one). The flag says whether the scan
+/// has finished.
+priv fn table(cx: mcp.Ctx, rescan: bool, mut v: net.NetView) -> Result<bool, str> needs { os.Host } {
+    let hub = cx.back.net
+    hub.want(.Devices, 40.0)
+    hub.sync(mut v)
+    let first = v.devices.finished is .None
+    if (rescan || first) && !hub.is_scanning() { hub.scan() }
+    if rescan || first {
+        let said: f32 = 0.0
+        let at = os.now()
+        let end = at.plus(28.0)
+        loop {
+            hub.sync(mut v)
+            if v.devices.progress > said && at.elapsed() > 2.0 {
+                said = v.devices.progress
+                at = os.now()
+                cx.progress(said.to_f64(), .Some(1.0), "Scanning the network")
+            }
+            if !hub.is_scanning() || !pause(cx, end) { break }
+        }
+    }
+    hub.sync(mut v)
+    if v.devices.devices.is_empty() && v.devices.error is .Some(e) { return .Err(e.clone()) }
+    .Ok(v.devices.phase == .Done || (v.devices.finished is .Some(_) && !hub.is_scanning()))
+}
+
+/// The one device `q` means: its address, MAC, or name.
+pub fn find_device(cx: mcp.Ctx, q: str) -> Result<net.Device, str> needs { os.Host } {
+    let v = net.NetView {}
+    match table(cx, false, mut v) { .Ok(_) => pick(v.devices.devices, q), .Err(e) => .Err(e.clone()) }
+}
+
+priv fn pick(list: Vec<net.Device>, q: str) -> Result<net.Device, str> {
+    let ql = std.text.lower(mcp.trim(q))
+    let mac = ql.replace("-", ":")
+    for d in list {
+        let same_mac = d.mac is .Some(m) && std.text.eq_ignore_ascii_case(net.mac_str(m), mac)
+        if d.ip.text() == ql || d.key == ql || same_mac { return .Ok(d.clone()) }
+    }
+    // Those called exactly that, else those with it in their name.
+    let (same, part): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..list.len() {
+        let name = std.text.lower(list[i].display_name())
+        if name == ql { same.push(i) }
+        if name.contains(ql) { part.push(i) }
+    }
+    let hits = if same.is_empty() { move part } else { move same }
+    if hits.len() == 1 { return .Ok(list[hits[0]].clone()) }
+    if hits.is_empty() { return .Err("No device on the network is called \"${mcp.plain(q, 60)}\". list_devices shows them all; with rescan it looks again.") }
+    hits.truncate(8)
+    let names = ["${list[i].display_name()} (${list[i].ip})" for i in hits]
+    .Err("Several devices match \"${mcp.plain(q, 60)}\": ${std.text.join(names, ", ")}. Use the IP address.")
+}
+
+priv fn brief(d: net.Device) -> mcp.json.Json needs { os.Host } {
+    let kind = if d.is_self { "This PC" } else if d.is_gateway { "Router" } else { d.kind.label() }
+    let j: mcp.json.Json = .Obj([("name", .Str(d.display_name())), ("ip", .Str(d.ip.text())), ("kind", .Str(kind)), ("online", .Bool(d.online))])
+    j = j.with_some("maker", d.vendor).with_some("mac", mac_text(d.mac))
+    if d.online { set_ms(mut j, "ping_ms", d.rtt_ms) } else if d.last_seen > 0 { j.set("last_seen", .Str(fmt.ago(d.last_seen))) }
+    if d.is_new { j.set("new", .Str("Never seen on this network before")) }
+    if d.randomized_mac { j.set("private_address", .Bool(true)) }
+    if !d.ports.is_empty() { j.set("open_ports", .Arr([p.port.json() for p in d.ports])) }
+    j
+}
+
+priv fn port_row(p: net.OpenPort) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([("port", p.port.json())])
+    let service = if p.service.is_empty() { net.ports.name(p.port) ?? "" } else { p.service.clone() }
+    if !service.is_empty() { j.set("service", .Str(move service)) }
+    if p.banner is .Some(b) { j.set("says", .Str(mcp.plain(b, 120))) }
+    j
+}
+
+priv fn devices(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let v = net.NetView {}
+    if a.text("device") is .Some(q) {
+        if a.flag("rescan") && table(cx, true, mut v) is .Err(e) { return .Err(e.clone()) }
+        return match find_device(cx, q) { .Ok(d) => mcp.tool.ok(whole(d)), .Err(e) => .Err(e.clone()) }
+    }
+    match table(cx, a.flag("rescan"), mut v) { .Ok(done) => mcp.tool.ok(listed(v.devices, done, a)), .Err(e) => .Err(e.clone()) }
+}
+
+priv fn listed(t: net.DeviceTable, done: bool, a: mcp.tool.Args) -> mcp.json.Json needs { os.Host } {
+    let q: Option<str> = if a.text("search") is .Some(s) { .Some(std.text.lower(s)) } else { .None }
+    // This PC and the router first, then what is online, then by name.
+    let found: Vec<(u32, str, u64)> = []
+    for i in 0..t.devices.len() {
+        let d = t.devices[i]
+        if a.flag("online_only") && !d.online { continue }
+        let name = std.text.lower(d.display_name())
+        if q is .Some(q) && !netui.devices.matches(d, name, q) { continue }
+        let rank: u32 = (if d.is_self { 0 } else { 4 }) + (if d.is_gateway { 0 } else { 2 }) + (if d.online { 0 } else { 1 })
+        found.push((rank, move name, i))
+    }
+    found.sort()
+    let total = found.len()
+    found.truncate((a.int("limit") ?? 60).to_u64())
+    let j: mcp.json.Json = .Obj([("known", t.devices.len().json()), ("online", t.online().json())])
+    if t.subnet is .Some(s) { j.set("network", .Str("${s.0}/${s.1}")) }
+    if t.finished is .Some(at) { j.set("scanned", .Str(fmt.ago(at))) }
+    j = j.with_some("note", t.note)
+    if !done { j.set("still_scanning", .Str("${fmt.f0(t.progress * 100.0)}% done. Call again in a few seconds for the rest.")) }
+    if t.error is .Some(e) { j.set("problem", .Str(e.clone())) }
+    j.with_some("more", mcp.tools.more(total, found.len())).with("devices", .Arr([brief(t.devices[f.2]) for f in found]))
+}
+
+/// Everything about one device, with a fresh ping.
+priv fn whole(d: net.Device) -> mcp.json.Json needs { os.Host } {
+    let j = known(d)
+    if !d.is_self {
+        let (sum, n): (f32, u64) = (0.0, 0)
+        for _ in 0..4u64 { if net.probe.ping(.V4(d.ip), 700) is .Some(r) { sum += r.rtt_ms; n += 1 } }
+        j.set("ping_now", if n == 0 { .Str("No answer to 4 pings. Many devices ignore pings, or it is asleep.") } else {
+            .Obj([("answered", n.json()), ("of", .Int(4)), ("average_ms", mcp.json.round((sum / n.to_f32()).to_f64(), 1))])
+        })
+    }
+    j.with_some("web_page", netui.devices.web_url(d))
+}
+
+/// What is known about a device without asking it.
+priv fn known(d: net.Device) -> mcp.json.Json needs { os.Host } {
+    let j = brief(d)
+    let names = mcp.json.obj().with_some("given_by_user", d.custom_name).with_some("bonjour", d.mdns).with_some("windows", d.netbios).with_some("dns", d.hostname)
+    if d.upnp is .Some(u) { names = names.with_some("upnp", u.friendly_name) }
+    if names != mcp.json.obj() { j.set("names", move names) }
+    if d.upnp is .Some(u) { j = j.with_some("model", u.model).with_some("manufacturer", u.manufacturer) }
+    let services = netui.devices.service_names(d.services)
+    if !services.is_empty() { j.set("offers", services.json()) }
+    j = j.with_some("system", d.os_hint)
+    if d.first_seen > 0 { j.set("first_seen", .Str(win.format_start(d.first_seen))) }
+    j.set("ports_scanned", .Str(match d.port_scan {
+        .Done { at } => fmt.ago(at)
+        .Running { done, total } => "$done of $total so far"
+        .NotScanned => "Only a quick check of common ports. scan_ports looks at more."
+    }))
+    if !d.ports.is_empty() { j.set("open_ports", .Arr([port_row(p) for p in d.ports])) }
+    j
+}
+
+// ------------------------------------------------------------------ scanning and waking one
+
+priv fn ask_scan(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match find_device(cx, a.text_or("device", "")) {
+        .Ok(d) => {
+            let name = d.display_name()
+            if d.is_self { return .Err("That is this PC. list_connections with show \"listening\" tells which ports its apps have open.") }
+            cx.ask(mcp.Ask { title: "Scan the ports of $name", detail: "${d.ip} · 127 common services", always: true }, .Network(.ScanPorts { key: d.key.clone(), ip: d.ip, name }))
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Once allowed: scans the ports, and waits for that without a call to report to (it may have returned).
+priv fn scan_now(hub: net.NetHub, key: str, ip: std.sys.Ipv4Addr, name: str) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    hub.want(.Devices, 30.0)
+    hub.scan_ports(ip)
+    let start = os.now()
+    while hub.ports_scanning(ip) && start.elapsed() < 40.0 { os.sleep_ms(50) }
+    let v = hub.view()
+    let .Some(d) = entry(v, key) else { return .Err("The device left the list while it was being scanned.") }
+    if !(d.port_scan is .Done { .. }) { return .Err("$name couldn't be scanned: it isn't on this PC's own network, or the scan was stopped.") }
+    let n = d.ports.len()
+    let what = if n == 0 { "Scanned $name: no open ports among the common ones" } else { "Scanned $name: $n open port${util.s(n)}" }
+    mcp.tool.ok(mcp.json.obj().with("done", .Str(what)).with("open_ports", .Arr([port_row(p) for p in d.ports])).with_some("web_page", netui.devices.web_url(d)))
+}
+
+/// The device with this key as the table has it now.
+priv fn entry(v: net.NetView, key: str) -> Option<view net.Device> {
+    for i in 0..v.devices.devices.len() { if v.devices.devices[i].key == key { return v.devices.devices.get_view(i) } }
+    .None
+}
+
+priv fn ask_wake(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match find_device(cx, a.text_or("device", "")) {
+        .Ok(d) => {
+            let name = d.display_name()
+            if d.is_self { return .Err("That is this PC; it is awake.") }
+            let .Some(mac) = d.mac else { return .Err("${brand.NAME} doesn't know $name's hardware address, which waking it takes. It learns it when the device is online.") }
+            if d.online { return .Err("$name is online already.") }
+            cx.ask(mcp.Ask { title: "Wake $name", detail: "${d.ip} · ${net.mac_str(mac)}", always: true }, .Network(.Wake { mac, name }))
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}

@@ -1,0 +1,50 @@
+/// The Storage tab: the switch between its pages, and the page on screen. Port of src/storui/mod.rs.
+///
+/// Each page has `State`, `toolbar` for the right side of the row with the switch, and `body` for the rest.
+namespace storui
+
+pub struct State {
+    pub page: storage.Page = .Overview
+    pub overview: storui.overview.State
+    pub disks: storui.disks.State
+    pub space: storui.space.State
+    pub cleanup: storui.cleanup.State
+}
+
+/// GLASSBOX_STORPAGE opens a page directly.
+pub fn State.new() -> State needs { os.Host } {
+    let page: storage.Page = .Overview
+    if os.env("GLASSBOX_STORPAGE") is .Some(v) {
+        for p in storage.PAGES { if p.label().lower() == v.trim().lower() { page = p } }
+    }
+    State { page, overview: storui.overview.State.new(), disks: storui.disks.State.new(), space: storui.space.State.new(), cleanup: storui.cleanup.State.new() }
+}
+
+/// Paints the tab into `area`: everything below the title bar, inside the window's padding.
+pub fn show(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let at = pages.places(area, std.f32.clamp(area.width() * 0.36, 320.0, 400.0))
+    let i = st.page.index()
+    if glass.segmented(mut ui, gui.id("stor-page"), at.seg, ["Overview", "Disks", "Space", "Cleanup"], mut i) { st.page = storage.PAGES[i] }
+    match st.page {
+        .Overview => {
+            storui.overview.toolbar(mut ui, at.right, mut st.overview, v, mut cx)
+            storui.overview.body(mut ui, at.body, mut st.overview, v, mut cx)
+        }
+        .Disks => {
+            storui.disks.toolbar(mut ui, at.right, mut st.disks, v, mut cx)
+            storui.disks.body(mut ui, at.body, mut st.disks, v, mut cx)
+        }
+        .Space => {
+            storui.space.toolbar(mut ui, at.right, mut st.space, v, mut cx)
+            storui.space.body(mut ui, at.body, mut st.space, v, mut cx)
+        }
+        .Cleanup => {
+            storui.cleanup.toolbar(mut ui, at.right, mut st.cleanup, v, mut cx)
+            storui.cleanup.body(mut ui, at.body, mut st.cleanup, v, mut cx)
+        }
+    }
+    if std.mem.take(mut cx.to_stor) is .Some(p) {
+        st.page = p
+        ui.request_repaint()
+    }
+}

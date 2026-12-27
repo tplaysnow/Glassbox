@@ -1,0 +1,508 @@
+/// Signs of the Storage tab (drives, folders, kinds of files) and their colours. Port of src/storui/glyphs.rs.
+///
+/// Every sign is line art on a grid of 24 units around `c`, drawn `size` points large, with round corners and
+/// round ends. Lines get a little thicker with the size; fine details only appear where there is room for them.
+namespace storui.glyphs
+
+/// A drive: NVMe stick, SSD, hard disk, USB stick, network drive, disc …
+pub fn drive(mut ui: gui.Ui, c: gui.Pos2, size: f32, kind: storage.DriveKind, media: storage.Media, bus: storage.Bus, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    match form_of(kind, media, bus) {
+        .M2 => m2_stick(mut ui, pen)
+        .Ssd => ssd(mut ui, pen)
+        .Hdd => hdd(mut ui, pen)
+        .Usb => usb_stick(mut ui, pen)
+        .Sd => sd_card(mut ui, pen)
+        .Net => net_drive(mut ui, pen)
+        .Optical => optical(mut ui, pen)
+        .Ram => ram(mut ui, pen)
+    }
+}
+
+pub fn folder(mut ui: gui.Ui, c: gui.Pos2, size: f32, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    poly(mut ui, pen, [(-11.0, -8.5), (-4.2, -8.5), (-2.0, -6.0), (11.0, -6.0), (11.0, 8.5), (-11.0, 8.5)], 2.0)
+    line(mut ui, pen, [(-11.0, -2.2), (11.0, -2.2)])
+}
+
+/// A kind of file: film strip, photo, note, page, archive box, window, code brackets, stars …
+pub fn category(mut ui: gui.Ui, c: gui.Pos2, size: f32, cat: storage.Category, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    let fine = pen.fine
+    match cat {
+        .Video => {
+            rrect(mut ui, pen, -11.0, -8.5, 11.0, 8.5, 2.4)
+            line(mut ui, pen, [(-6.2, -8.5), (-6.2, 8.5)])
+            line(mut ui, pen, [(6.2, -8.5), (6.2, 8.5)])
+            for y in [-4.2f32, 0.0, 4.2] {
+                if !fine && y != 0.0 { continue }
+                line(mut ui, pen, [(-11.0, y), (-6.2, y)])
+                line(mut ui, pen, [(6.2, y), (11.0, y)])
+            }
+            ui.polygon([pen.at(-1.9, -3.2), pen.at(3.0, 0.0), pen.at(-1.9, 3.2)], pen.color, gui.NO_STROKE)
+        }
+        .Image => {
+            rrect(mut ui, pen, -11.0, -8.5, 11.0, 8.5, 2.6)
+            line(mut ui, pen, [(-10.0, 6.6), (-3.6, -0.6), (1.4, 4.6), (4.4, 1.6), (10.0, 6.6)])
+            dot(mut ui, pen, 4.6, -3.6, 1.9)
+        }
+        .Audio => {
+            line(mut ui, pen, [(-4.6, 5.6), (-4.6, -7.4), (8.0, -10.0), (8.0, 3.2)])
+            if fine { line(mut ui, pen, [(-4.6, -3.4), (8.0, -6.0)]) }
+            dot(mut ui, pen, -7.2, 5.8, 2.9)
+            dot(mut ui, pen, 5.4, 3.4, 2.9)
+        }
+        .Document => {
+            poly(mut ui, pen, [(-8.0, -11.0), (3.2, -11.0), (8.5, -5.7), (8.5, 11.0), (-8.0, 11.0)], 2.0)
+            line(mut ui, pen, [(3.2, -10.6), (3.2, -5.7), (8.1, -5.7)])
+            line(mut ui, pen, [(-4.2, 0.0), (4.6, 0.0)])
+            line(mut ui, pen, [(-4.2, 4.2), (4.6, 4.2)])
+            if fine { line(mut ui, pen, [(-4.2, -4.2), (-0.6, -4.2)]) }
+        }
+        .Archive => {
+            rrect(mut ui, pen, -11.0, -9.5, 11.0, -4.0, 1.6)
+            poly(mut ui, pen, [(-9.3, -4.0), (9.3, -4.0), (9.3, 9.5), (-9.3, 9.5)], 1.8)
+            line(mut ui, pen, [(-3.2, 0.6), (3.2, 0.6)])
+        }
+        .DiskImage => {
+            rrect(mut ui, pen, -10.5, -10.5, 10.5, 10.5, 3.2)
+            circle(mut ui, pen, 0.0, 0.0, 6.4)
+            circle(mut ui, pen, 0.0, 0.0, 1.7)
+        }
+        .App => {
+            rrect(mut ui, pen, -11.0, -9.0, 11.0, 9.0, 2.6)
+            line(mut ui, pen, [(-11.0, -4.2), (11.0, -4.2)])
+            for x in [-7.8f32, -5.2, -2.6] { dot(mut ui, pen, x, -6.6, 0.95) }
+            if fine {
+                rrect(mut ui, pen, -7.6, -0.6, -1.0, 5.6, 1.0)
+                line(mut ui, pen, [(1.6, -0.2), (7.6, -0.2)])
+                line(mut ui, pen, [(1.6, 2.6), (7.6, 2.6)])
+                line(mut ui, pen, [(1.6, 5.4), (5.2, 5.4)])
+            }
+        }
+        .Code => {
+            line(mut ui, pen, [(-4.5, -7.0), (-11.0, 0.0), (-4.5, 7.0)])
+            line(mut ui, pen, [(4.5, -7.0), (11.0, 0.0), (4.5, 7.0)])
+            line(mut ui, pen, [(2.2, -9.4), (-2.2, 9.4)])
+        }
+        .Model => {
+            star(mut ui, pen, -1.4, 1.4, 9.6)
+            star(mut ui, pen, 7.6, -7.6, 3.6)
+        }
+        .Game => {
+            poly(mut ui, pen, [(-6.4, -6.6), (6.4, -6.6), (10.4, -2.4), (11.4, 6.0), (8.2, 8.6), (4.6, 4.6), (-4.6, 4.6), (-8.2, 8.6), (-11.4, 6.0), (-10.4, -2.4)], 3.0)
+            line(mut ui, pen, [(-8.4, -0.6), (-3.4, -0.6)])
+            line(mut ui, pen, [(-5.9, -3.1), (-5.9, 1.9)])
+            dot(mut ui, pen, 4.4, 0.4, 1.25)
+            dot(mut ui, pen, 7.4, -2.4, 1.25)
+        }
+        .System => {
+            poly(mut ui, pen, GEAR, 0.9)
+            circle(mut ui, pen, 0.0, 0.0, 3.3)
+        }
+        .Other => {
+            circle(mut ui, pen, 0.0, 0.0, 10.6)
+            for x in [-5.0f32, 0.0, 5.0] { dot(mut ui, pen, x, 0.0, 1.5) }
+        }
+    }
+}
+
+/// The colour of a kind of file, in the space analyzer and in Cleanup.
+pub fn category_color(cat: storage.Category) -> gui.Color {
+    match cat {
+        .Video => gui.rgb(191, 90, 242)
+        .Image => gui.rgb(255, 204, 0)
+        .Audio => gui.rgb(255, 55, 95)
+        .Document => gui.rgb(10, 132, 255)
+        .Archive => gui.rgb(196, 156, 108)
+        .DiskImage => gui.rgb(99, 230, 226)
+        .App => gui.rgb(48, 209, 88)
+        .Code => gui.rgb(110, 108, 240)
+        .Model => gui.rgb(255, 110, 210)
+        .Game => gui.rgb(255, 128, 64)
+        .System => gui.rgb(152, 152, 160)
+        .Other => gui.rgb(110, 110, 120)
+    }
+}
+
+/// How full a drive is as a colour: calm blue with plenty of room, orange when it gets tight, red when it is nearly full.
+pub fn fill_color(fill: f32) -> gui.Color {
+    let f: f32 = if std.f32.is_finite(fill) { std.f32.clamp(fill, 0.0, 1.0) } else { 0.0 }
+    if f >= 0.9 { glass.RED } else if f >= 0.75 {
+        glass.lerp_color(gui.rgb(255, 184, 48), gui.rgb(255, 146, 24), (f - 0.75) / 0.15)
+    } else { glass.lerp_color(gui.rgb(90, 200, 250), glass.BLUE, f / 0.75) }
+}
+
+/// The colour of a kind of drive, for its badge: NVMe indigo, SSD blue, hard disk slate, USB green …
+pub fn drive_color(kind: storage.DriveKind, media: storage.Media, bus: storage.Bus) -> gui.Color {
+    match form_of(kind, media, bus) {
+        .M2 => gui.rgb(110, 108, 240)
+        .Ssd => glass.BLUE
+        .Hdd => gui.rgb(118, 134, 160)
+        .Usb | .Sd => glass.GREEN
+        .Net => glass.TEAL
+        .Optical => gui.rgb(172, 142, 104)
+        .Ram => glass.PURPLE
+    }
+}
+
+/// The drive on a small glass tile in its colour: cards, rows, the top of the details.
+pub fn drive_badge(mut ui: gui.Ui, r: gui.Rect, kind: storage.DriveKind, media: storage.Media, bus: storage.Bus) {
+    let color = drive_color(kind, media, bus)
+    let radius = r.width() * 0.3
+    glass.glow(mut ui, r.shrink(2.0), radius, glass.rgba(color, 46), 14.0)
+    glass.gradient_rrect(mut ui, r, radius, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.18), 120), glass.rgba(glass.lerp_color(color, gui.BLACK, 0.25), 120))
+    glass.gradient_rrect(mut ui, r.with_max_y(r.min.y + r.height() * 0.5), radius, glass.white(34), glass.white(0))
+    glass.rim_tinted(mut ui, r, radius, 1.0, .Some((color, 0.3)))
+    drive(mut ui, r.center(), r.width() * 0.66, kind, media, bus, glass.TEXT)
+}
+
+pub fn thermometer(mut ui: gui.Ui, c: gui.Pos2, size: f32, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    let (stem, top, neck, by, bulb) = (2.6f32, -8.0f32, 3.6f32, 7.0f32, 4.8f32)
+    let v = ui.take_points()
+    // Up the left side of the stem, over its round top, down the right side …
+    v.push(pen.at(-stem, neck))
+    for i in 0..11 {
+        let a = std.f32.PI + i.to_f32() / 10.0 * std.f32.PI
+        v.push(pen.at(stem * cos(a), top + stem * sin(a)))
+    }
+    v.push(pen.at(stem, neck))
+    // … and around the bulb back to the left side.
+    let start = std.f32.asin(stem / bulb)
+    let a0 = -std.f32.HALF_PI + start
+    let a1 = std.f32.TAU - std.f32.HALF_PI - start
+    for i in 0..25 {
+        let a = a0 + (a1 - a0) * i.to_f32() / 24.0
+        v.push(pen.at(bulb * cos(a), by + bulb * sin(a)))
+    }
+    ui.closed_line(v, pen.ink())
+    ui.give_points(move v)
+    dot(mut ui, pen, 0.0, by, 2.4)
+    line(mut ui, pen, [(0.0, by - 1.0), (0.0, -3.0)])
+}
+
+/// "Rename".
+pub fn pencil(mut ui: gui.Ui, c: gui.Pos2, size: f32, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    poly(mut ui, pen, [(-9.0, 9.0), (-8.0, 4.2), (4.6, -8.4), (8.4, -4.6), (-4.2, 8.0)], 0.8)
+    line(mut ui, pen, [(1.8, -5.6), (5.6, -1.8)])
+}
+
+/// For health and administrator rights: with a tick when `ok`, else with an exclamation mark.
+pub fn shield(mut ui: gui.Ui, c: gui.Pos2, size: f32, ok: bool, color: gui.Color) {
+    let pen = pen_at(c, size, color)
+    poly(mut ui, pen, [(0.0, -11.0), (9.0, -7.6), (8.4, 1.6), (0.0, 11.0), (-8.4, 1.6), (-9.0, -7.6)], 2.6)
+    if ok { line(mut ui, pen, [(-4.2, -0.4), (-1.0, 3.2), (4.6, -3.6)]) } else {
+        line(mut ui, pen, [(0.0, -5.4), (0.0, 1.2)])
+        dot(mut ui, pen, 0.0, 4.8, 1.2)
+    }
+}
+
+priv struct Sample { label: str, kind: storage.DriveKind, media: storage.Media, bus: storage.Bus }
+
+/// Every sign in four sizes, to look at them: GLASSBOX_GLYPHS=1 shows it on the Overview page.
+pub fn contact_sheet(mut ui: gui.Ui, r: gui.Rect) {
+    let drives = [
+        Sample { label: "NVMe", kind: .Fixed, media: .Ssd, bus: .Nvme }
+        Sample { label: "SSD", kind: .Fixed, media: .Ssd, bus: .Sata }
+        Sample { label: "HDD", kind: .Fixed, media: .Hdd, bus: .Sata }
+        Sample { label: "USB", kind: .Removable, media: .Unknown, bus: .Usb }
+        Sample { label: "SD", kind: .Removable, media: .Unknown, bus: .SdCard }
+        Sample { label: "Network", kind: .Network, media: .Unknown, bus: .Unknown }
+        Sample { label: "Optical", kind: .Optical, media: .Unknown, bus: .Unknown }
+        Sample { label: "RAM", kind: .RamDisk, media: .Unknown, bus: .Unknown }
+    ]
+    let sizes = [14.0f32, 20.0, 32.0, 64.0]
+    // The drives, a folder, the kinds of files.
+    let n = drives.len() + 1 + storage.CATEGORIES.len()
+    let cols: u64 = 11
+    let cell_w = r.width() / cols.to_f32()
+    let block_h: f32 = 14.0 + 20.0 + 32.0 + 64.0 + 4.0 * 10.0 + 18.0
+    for i in 0..n {
+        let x = r.min.x + (i % cols).to_f32() * cell_w + cell_w / 2.0
+        let y = r.min.y + (i / cols).to_f32() * block_h
+        let cat = if i > drives.len() { storage.CATEGORIES[i - drives.len() - 1] } else { storage.Category.Other }
+        let label = if i < drives.len() { drives[i].label.clone() } else if i == drives.len() { "Folder" } else { cat.label() }
+        let tint = if i < drives.len() { drive_color(drives[i].kind, drives[i].media, drives[i].bus) } else if i == drives.len() { gui.rgb(255, 204, 0) } else { category_color(cat) }
+        let _ = ui.text(gui.pos2(x, y), .CenterTop, label, gui.font(11.0), glass.text2())
+        y += 18.0
+        for k in 0..4u64 {
+            let s = sizes[k]
+            let c = gui.pos2(x, y + s / 2.0)
+            let color = if k == 3 { tint } else { glass.TEXT }
+            if i < drives.len() { drive(mut ui, c, s, drives[i].kind, drives[i].media, drives[i].bus, color) } else if i == drives.len() { folder(mut ui, c, s, color) } else { category(mut ui, c, s, cat, color) }
+            y += s + 10.0
+        }
+    }
+    // Badges, the small signs, and the colours from empty to full.
+    let y = r.min.y + 2.0 * block_h + 4.0
+    let x = r.min.x + 20.0
+    for d in drives {
+        drive_badge(mut ui, gui.rect_at(gui.pos2(x, y), 40.0, 40.0), d.kind, d.media, d.bus)
+        x += 54.0
+    }
+    thermometer(mut ui, gui.pos2(x + 10.0, y + 20.0), 20.0, glass.TEXT)
+    shield(mut ui, gui.pos2(x + 44.0, y + 20.0), 24.0, true, glass.GREEN)
+    shield(mut ui, gui.pos2(x + 78.0, y + 20.0), 24.0, false, glass.ORANGE)
+    pencil(mut ui, gui.pos2(x + 110.0, y + 20.0), 16.0, glass.text3())
+    let fx = x + 140.0
+    for f in [0.0f32, 0.3, 0.6, 0.74, 0.76, 0.85, 0.89, 0.95] {
+        ui.rect(gui.rect_at(gui.pos2(fx, y + 8.0), 30.0, 24.0), 6.0, fill_color(f))
+        fx += 36.0
+    }
+}
+
+// ------------------------------------------------------------------ drawing kit
+
+@derive(Copy, Eq)
+priv enum Form { M2, Ssd, Hdd, Usb, Sd, Net, Optical, Ram }
+
+priv fn form_of(kind: storage.DriveKind, media: storage.Media, bus: storage.Bus) -> Form {
+    match kind {
+        .Network => .Net
+        .Optical => .Optical
+        .RamDisk => .Ram
+        _ if bus == .SdCard => .Sd
+        .Removable => .Usb
+        _ if bus == .Nvme => .M2
+        _ if media == .Hdd => .Hdd
+        _ if bus == .Usb && media == .Unknown => .Usb
+        _ => .Ssd
+    }
+}
+
+/// In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+@inline
+priv fn cos(a: f32) -> f32 { std.f64.cos(a.to_f64()).to_f32() }
+@inline
+priv fn sin(a: f32) -> f32 { std.f64.sin(a.to_f64()).to_f32() }
+@inline
+priv fn radians(degrees: f32) -> f32 { degrees * 0.017453292519943295 }
+
+/// Draws in units of the grid around `c`.
+@derive(Copy)
+priv struct Pen {
+    c: gui.Pos2
+    unit: f32
+    width: f32
+    color: gui.Color
+    /// Cosine and sine of the angle that the sign is turned by.
+    turn: gui.Vec2 = gui.Vec2 { x: 1.0, y: 0.0 }
+    /// There is room for details.
+    fine: bool
+}
+
+priv fn pen_at(c: gui.Pos2, size: f32, color: gui.Color) -> Pen {
+    Pen { c, unit: size / 24.0, width: std.f32.clamp(1.05 + size * 0.024, 1.3, 2.6), color, fine: size >= 19.0 }
+}
+
+priv fn Pen.turned(p: Pen, degrees: f32) -> Pen {
+    let a = radians(degrees)
+    Pen { turn: gui.vec2(cos(a), sin(a)), ..p }
+}
+
+@inline
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> gui.Pos2 {
+    let t = p.turn
+    p.c.plus(gui.vec2(x * t.x - y * t.y, x * t.y + y * t.x).times(p.unit))
+}
+
+@inline
+priv fn Pen.ink(p: Pen) -> gui.Stroke { gui.stroke(p.width, p.color) }
+
+/// A line through `points`, with round ends.
+priv fn line(mut ui: gui.Ui, p: Pen, points: [(f32, f32)]) {
+    let v = ui.take_points()
+    for q in points { v.push(p.at(q.0, q.1)) }
+    trace(mut ui, p, move v)
+}
+
+/// The same through `v`, which is on the screen already and comes from `take_points`.
+priv fn trace(mut ui: gui.Ui, p: Pen, move v: Vec<gui.Pos2>) {
+    if v.len() >= 2 {
+        ui.disc(v[0], p.width * 0.5, p.color)
+        ui.disc(v[v.len() - 1], p.width * 0.5, p.color)
+        ui.line(v, p.ink())
+    }
+    ui.give_points(move v)
+}
+
+/// A closed shape whose corners are rounded, `r` units wide.
+priv fn poly(mut ui: gui.Ui, p: Pen, points: [(f32, f32)], r: f32) {
+    let v = ui.take_points()
+    fillet(mut v, p, points, r)
+    ui.closed_line(v, p.ink())
+    ui.give_points(move v)
+}
+
+priv fn rrect(mut ui: gui.Ui, p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) { poly(mut ui, p, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], r) }
+
+priv fn circle(mut ui: gui.Ui, p: Pen, x: f32, y: f32, r: f32) { ui.ring(p.at(x, y), r * p.unit, p.ink()) }
+
+priv fn dot(mut ui: gui.Ui, p: Pen, x: f32, y: f32, r: f32) { ui.disc(p.at(x, y), std.f32.max(r * p.unit, p.width * 0.55), p.color) }
+
+/// Part of a circle, in degrees: 0 is right, and it goes on clockwise.
+priv fn arc(mut ui: gui.Ui, p: Pen, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    let n = std.num.max(std.f32.ceil(std.f32.abs(to - from) / 10.0).to_u64(), 2)
+    let v = ui.take_points()
+    for i in 0..n + 1 {
+        let a = radians(from + (to - from) * i.to_f32() / n.to_f32())
+        v.push(p.at(x + r * cos(a), y + r * sin(a)))
+    }
+    trace(mut ui, p, move v)
+}
+
+/// Adds the closed shape through `points` to `out`, every corner rounded with (nearly) a quarter circle of radius `r`.
+priv fn fillet(mut out: Vec<gui.Pos2>, pen: Pen, points: [(f32, f32)], r: f32) {
+    let n = points.len()
+    if n < 3 || r <= 0.0 {
+        for q in points { out.push(pen.at(q.0, q.1)) }
+        return
+    }
+    for i in 0..n {
+        let p = points[i]
+        let (a, b) = (points[(i + n - 1) % n], points[(i + 1) % n])
+        let (da, db) = ((a.0 - p.0, a.1 - p.1), (b.0 - p.0, b.1 - p.1))
+        let (la, lb) = (std.f32.sqrt(da.0 * da.0 + da.1 * da.1), std.f32.sqrt(db.0 * db.0 + db.1 * db.1))
+        if la < 1.0e-4 || lb < 1.0e-4 { out.push(pen.at(p.0, p.1)); continue }
+        let (ua, ub) = ((da.0 / la, da.1 / la), (db.0 / lb, db.1 / lb))
+        let half = std.f32.acos(std.f32.clamp(ua.0 * ub.0 + ua.1 * ub.1, -1.0, 1.0)) / 2.0
+        let slope = std.f32.tan(half)
+        let t: f32 = if std.f32.abs(slope) > 1.0e-4 { r / slope } else { 0.0 }
+        t = std.f32.min(std.f32.min(t, la * 0.5), lb * 0.5)
+        let from = (p.0 + ua.0 * t, p.1 + ua.1 * t)
+        let to = (p.0 + ub.0 * t, p.1 + ub.1 * t)
+        for s in 0..7 {
+            let k = s.to_f32() / 6.0
+            let (m0, m1, m2) = ((1.0 - k) * (1.0 - k), 2.0 * (1.0 - k) * k, k * k)
+            out.push(pen.at(m0 * from.0 + m1 * p.0 + m2 * to.0, m0 * from.1 + m1 * p.1 + m2 * to.1))
+        }
+    }
+}
+
+/// A star with four points and sides that bend in.
+priv fn star(mut ui: gui.Ui, p: Pen, cx: f32, cy: f32, r: f32) {
+    let tips = [(0.0f32, -r), (r, 0.0f32), (0.0f32, r), (-r, 0.0f32)]
+    let v = ui.take_points()
+    for i in 0..4u64 {
+        let (a, b) = (tips[i], tips[(i + 1) % 4])
+        // Pulled towards the centre: that bends the side.
+        let bend = ((a.0 + b.0) * 0.16, (a.1 + b.1) * 0.16)
+        for s in 0..8 {
+            let t = s.to_f32() / 8.0
+            let (m0, m1, m2) = ((1.0 - t) * (1.0 - t), 2.0 * (1.0 - t) * t, t * t)
+            v.push(p.at(cx + m0 * a.0 + m1 * bend.0 + m2 * b.0, cy + m0 * a.1 + m1 * bend.1 + m2 * b.1))
+        }
+    }
+    ui.closed_line(v, p.ink())
+    ui.give_points(move v)
+}
+
+/// A gear with eight teeth.
+priv const GEAR: [(f32, f32); 32] = gear()
+
+priv fn gear() -> [(f32, f32); 32] {
+    let out: [(f32, f32); 32] = [(0.0, 0.0); 32]
+    let steps = [(-0.30f32, 7.6f32), (-0.16, 10.6), (0.16, 10.6), (0.30, 7.6)]
+    for i in 0..8u64 {
+        let a = i.to_f32() / 8.0 * std.f32.TAU
+        for k in 0..4u64 {
+            let (by, r) = steps[k]
+            out[i * 4 + k] = (cos(a + by) * r, sin(a + by) * r)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ drives
+
+priv fn m2_stick(mut ui: gui.Ui, upright: Pen) {
+    let pen = upright.turned(-32.0)
+    // The board, with the notch for its screw on the left and the edge that is plugged in on the right.
+    poly(mut ui, pen, [(-12.0, -5.0), (12.0, -5.0), (12.0, -1.2), (10.8, -1.2), (10.8, 0.4), (12.0, 0.4), (12.0, 5.0), (-12.0, 5.0)], 0.9)
+    arc(mut ui, pen, -12.0, 0.0, 1.8, -90.0, 90.0)
+    if pen.fine {
+        rrect(mut ui, pen, -7.6, -2.6, -1.8, 2.6, 0.8)
+        rrect(mut ui, pen, 0.0, -2.6, 6.0, 2.6, 0.8)
+        for y in [-3.3f32, 2.1] { line(mut ui, pen, [(8.6, y), (10.0, y)]) }
+    } else { rrect(mut ui, pen, -5.0, -2.4, 5.0, 2.4, 0.8) }
+}
+
+priv fn ssd(mut ui: gui.Ui, pen: Pen) {
+    rrect(mut ui, pen, -11.0, -7.6, 11.0, 7.6, 2.8)
+    line(mut ui, pen, [(-11.0, 2.4), (11.0, 2.4)])
+    dot(mut ui, pen, 7.4, 5.0, 1.05)
+    if pen.fine {
+        line(mut ui, pen, [(-7.6, 5.0), (-3.0, 5.0)])
+        rrect(mut ui, pen, -7.6, -4.4, -2.2, -0.8, 0.7)
+        rrect(mut ui, pen, 0.0, -4.4, 5.4, -0.8, 0.7)
+    }
+}
+
+priv fn hdd(mut ui: gui.Ui, pen: Pen) {
+    rrect(mut ui, pen, -8.8, -11.2, 8.8, 11.2, 2.6)
+    circle(mut ui, pen, 0.0, -2.2, 6.0)
+    dot(mut ui, pen, 0.0, -2.2, 1.15)
+    // The arm: it turns at the lower right, and its head rests over the platter.
+    circle(mut ui, pen, 5.0, 7.4, 1.5)
+    line(mut ui, pen, [(4.0, 6.3), (1.6, 0.6)])
+    if pen.fine { for q in [(-6.4f32, -8.8f32), (6.4, -8.8), (-6.4, 8.8)] { dot(mut ui, pen, q.0, q.1, 0.55) } }
+}
+
+priv fn usb_stick(mut ui: gui.Ui, upright: Pen) {
+    let pen = upright.turned(-45.0)
+    rrect(mut ui, pen, -11.0, -5.2, 3.6, 5.2, 2.6)
+    poly(mut ui, pen, [(3.6, -3.6), (11.2, -3.6), (11.2, 3.6), (3.6, 3.6)], 0.8)
+    if pen.fine {
+        rrect(mut ui, pen, 6.0, -1.9, 7.8, -0.5, 0.3)
+        rrect(mut ui, pen, 6.0, 0.5, 7.8, 1.9, 0.3)
+        circle(mut ui, pen, -7.6, 0.0, 1.2)
+    }
+}
+
+priv fn sd_card(mut ui: gui.Ui, pen: Pen) {
+    poly(mut ui, pen, [(-8.0, -11.0), (3.4, -11.0), (8.0, -6.4), (8.0, 11.0), (-8.0, 11.0)], 1.8)
+    if pen.fine { for x in [-4.6f32, -2.0, 0.6, 3.2] { line(mut ui, pen, [(x, -7.8), (x, -4.0)]) } } else { for x in [-3.6f32, 0.4] { line(mut ui, pen, [(x, -7.8), (x, -4.0)]) } }
+}
+
+priv fn net_drive(mut ui: gui.Ui, pen: Pen) {
+    rrect(mut ui, pen, -11.4, -11.0, 5.0, -2.2, 2.0)
+    dot(mut ui, pen, 1.6, -6.6, 0.95)
+    // The globe, with a meridian on either side.
+    let (gx, gy, r) = (4.8f32, 5.4f32, 6.2f32)
+    circle(mut ui, pen, gx, gy, r)
+    line(mut ui, pen, [(gx - r, gy), (gx + r, gy)])
+    for mirrored in [false, true] {
+        let v = ui.take_points()
+        for i in 0..17 {
+            let a = -std.f32.HALF_PI + i.to_f32() / 16.0 * std.f32.PI
+            let x = gx + 2.6 * cos(a)
+            v.push(pen.at(if mirrored { 2.0 * gx - x } else { x }, gy + r * sin(a)))
+        }
+        trace(mut ui, pen, move v)
+    }
+    // From the drive to the globe.
+    line(mut ui, pen, [(-6.0, -2.2), (-6.0, 5.4), (gx - r - 0.2, 5.4)])
+}
+
+priv fn optical(mut ui: gui.Ui, pen: Pen) {
+    circle(mut ui, pen, 0.0, 0.0, 10.8)
+    circle(mut ui, pen, 0.0, 0.0, 2.6)
+    if pen.fine { arc(mut ui, pen, 0.0, 0.0, 6.6, 200.0, 250.0) }
+}
+
+priv fn ram(mut ui: gui.Ui, pen: Pen) {
+    poly(mut ui, pen, [(-11.6, -6.6), (11.6, -6.6), (11.6, 4.0), (1.6, 4.0), (1.6, 2.6), (0.0, 2.6), (0.0, 4.0), (-11.6, 4.0)], 1.0)
+    if !pen.fine {
+        for x in [-8.4f32, 1.6] { rrect(mut ui, pen, x, -4.4, x + 6.8, -4.4 + 5.0, 0.6) }
+        return
+    }
+    for x in [-9.4f32, -3.0, 3.4] { rrect(mut ui, pen, x, -4.4, x + 4.8, -4.4 + 5.0, 0.6) }
+    let x: f32 = -10.0
+    while x < 10.5 {
+        // Not across the key in the middle.
+        if !(-0.6 <= x && x <= 2.2) { line(mut ui, pen, [(x, 4.0), (x, 6.6)]) }
+        x += 2.4
+    }
+}

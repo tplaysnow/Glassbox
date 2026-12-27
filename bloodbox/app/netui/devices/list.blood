@@ -1,0 +1,220 @@
+/// The list of devices. Part of `netui.devices` (src/netui/devices.rs).
+namespace netui.devices
+
+/// Where the columns begin and end at this width. The ones that aren't needed go as it gets narrow.
+@derive(Copy)
+priv struct Cols {
+    dev: (f32, f32)
+    ip: (f32, f32)
+    mac: Option<(f32, f32)> = .None
+    lat: Option<(f32, f32)> = .None
+    ports: Option<(f32, f32)> = .None
+    status: Option<(f32, f32)> = .None
+}
+
+/// Takes a column off the right side.
+priv fn take(mut right: f32, width: f32, gap: f32) -> (f32, f32) {
+    let c = (right - width, right)
+    right -= width + gap
+    c
+}
+
+priv fn columns(r: gui.Rect) -> Cols {
+    let w = r.width()
+    let right = r.right() - 18.0
+    let c = Cols { dev: (r.left() + 14.0, 0.0), ip: (0.0, 0.0) }
+    if w >= 470.0 { c.status = .Some(take(mut right, 112.0, 18.0)) }
+    if w >= 900.0 { c.ports = .Some(take(mut right, 136.0, 18.0)) }
+    if w >= 600.0 { c.lat = .Some(take(mut right, 64.0, 26.0)) }
+    if w >= 740.0 { c.mac = .Some(take(mut right, 128.0, 18.0)) }
+    c.ip = take(mut right, 100.0, 18.0)
+    c.dev.1 = right + 8.0
+    c
+}
+
+priv fn list(mut ui: gui.Ui, rect: gui.Rect, mut st: State, t: net.DeviceTable, sel: Option<u64>) needs { os.Host } {
+    let cols = columns(rect)
+    let header = gui.rect_at(rect.min.add(0.0, 6.0), rect.width(), 28.0)
+    list_header(mut ui, header, cols, mut st)
+    netui.widgets.hline(mut ui, rect.left() + 12.0, rect.right() - 12.0, header.bottom() + 3.0)
+    let body = gui.ltrb(rect.left(), header.bottom() + 6.0, rect.right(), rect.bottom() - 6.0)
+    if st.order.is_empty() {
+        no_match(mut st)
+        netui.widgets.empty_state(mut ui, body, st.text, "Search by name, IP or MAC address, vendor or kind.")
+        return
+    }
+
+    let sel_pos: Option<u64> = if sel is .Some(i) { place_of(st.order, i) } else { .None }
+    let to: Option<f32> = .None
+    if std.mem.take(mut st.scroll_to) is .Some(target) {
+        let (offset, view_h) = (st.offset, st.view_h)
+        let top = target.to_f32() * ROW
+        if top < offset { to = .Some(top) } else if view_h > ROW && top + ROW > offset + view_h { to = .Some(top + ROW - view_h) }
+    }
+    let spring_id = gui.id("dev-sel-spring")
+    if sel_pos is .None { glass.forget_spring(mut ui, spring_id) }
+    let clicked: Option<u64> = .None
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, until) = ui.begin_scroll_rows(gui.id("dev-list"), ROW, st.order.len(), offset: to)
+    let content_top = ui.cursor_rect().top() - from.to_f32() * ROW
+    let full_w = ui.available_width()
+    let left = ui.max_rect().left()
+    if sel_pos is .Some(p) {
+        let (y, vel) = glass.spring(mut ui, spring_id, p.to_f32())
+        netui.widgets.selection_pill(mut ui, left, full_w, content_top + y * ROW, ROW, std.f32.min(std.f32.abs(vel) * 0.9, 10.0))
+    }
+    for k in from..until {
+        let i = st.order[k]
+        describe(mut st.texts[i], t.devices[i])
+        let (r, resp) = ui.allocate(full_w, ROW, .Click)
+        let is_sel = sel_pos == .Some(k)
+        if resp.hovered && !is_sel { netui.widgets.row_hover(mut ui, r) }
+        paint_row(mut ui, r, t.devices[i], st.texts[i], cols, is_sel)
+        if resp.clicked { clicked = .Some(i) }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.offset = out.offset
+    st.view_h = out.inside.height()
+    if clicked is .Some(i) { st.selected = .Some(t.devices[i].key.clone()) }
+}
+
+/// Puts "No devices match “…”" in `st.text`.
+priv fn no_match(mut st: State) {
+    st.text.clear()
+    st.text.push("No devices match “")
+    st.text.push(util.trim(st.search))
+    st.text.push("”")
+}
+
+priv fn list_header(mut ui: gui.Ui, r: gui.Rect, cols: Cols, mut st: State) {
+    column(mut ui, r, mut st, .Name, "Device", .Some(cols.dev), false)
+    column(mut ui, r, mut st, .Ip, "IP address", .Some(cols.ip), false)
+    column(mut ui, r, mut st, .Mac, "MAC address", cols.mac, false)
+    column(mut ui, r, mut st, .Latency, "Latency", cols.lat, true)
+    column(mut ui, r, mut st, .Ports, "Open ports", cols.ports, false)
+    column(mut ui, r, mut st, .Status, "Status", cols.status, false)
+}
+
+/// A column's title. A click sorts by it, or the other way round.
+priv fn column(mut ui: gui.Ui, r: gui.Rect, mut st: State, key: SortKey, label: str, span: Option<(f32, f32)>, right: bool) {
+    let .Some(x) = span else { return }
+    let active = st.sort == key
+    if !netui.widgets.header_cell(mut ui, gui.id("dev-hdr").with(label), gui.ltrb(x.0, r.top(), x.1, r.bottom()), label, right, active, st.desc) { return }
+    if active { st.desc = !st.desc } else {
+        st.sort = key
+        st.desc = key == .Ports
+    }
+}
+
+priv fn paint_row(mut ui: gui.Ui, r: gui.Rect, d: net.Device, texts: Texts, cols: Cols, selected: bool) needs { os.Host } {
+    let cy = r.center().y
+    let on = d.online
+    let main = if on || selected { glass.TEXT } else { glass.text2() }
+    let sub = if on || selected { glass.text2() } else { glass.text3() }
+
+    // Badge, name and tags, and a quiet "vendor · kind" line.
+    let bc = gui.pos2(cols.dev.0 + 15.0, cy)
+    netui.glyphs.device_badge(mut ui, bc, 30.0, d.kind, on)
+    if cols.status is .None {
+        // Without a status column the badge has a dot.
+        let dc = bc.add(10.5, 10.5)
+        ui.disc(dc, 4.6, gui.rgb(28, 30, 44))
+        netui.widgets.status_dot(mut ui, dc, glass.GREEN, on)
+    }
+    let x = cols.dev.0 + 42.0
+    let avail = cols.dev.1 - x
+    let (tags, count) = row_tags(d)
+    let widths: [f32; 3] = [0.0; 3]
+    let tags_w: f32 = 0.0
+    for i in 0..count { widths[i] = tag_width(mut ui, tag_label(tags[i])); tags_w += widths[i] + 5.0 }
+    let show_tags = count > 0 && avail - tags_w >= 90.0
+    let g = glass.elided(mut ui, texts.name, if show_tags { avail - tags_w - 4.0 } else { avail }, gui.font(13.5), main)
+    ui.galley(gui.pos2(x, cy - 17.0), g)
+    if show_tags {
+        let tx = x + g.size().x + 8.0
+        for i in 0..count {
+            tag(mut ui, tx, cy - 8.0, tag_label(tags[i]), .Some(tag_tint(tags[i])), tags[i] == .New)
+            tx += widths[i] + 5.0
+        }
+    }
+    let g = glass.elided(mut ui, texts.line, avail, gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(x, cy + 2.0), g)
+
+    let _ = ui.text(gui.pos2(cols.ip.0, cy), .LeftCenter, texts.ip, gui.font(12.5), main)
+
+    if cols.mac is .Some(m) {
+        if d.mac is .None { let _ = ui.text(gui.pos2(m.0, cy), .LeftCenter, "—", gui.font(12.5), glass.text3()) } else if d.randomized_mac {
+            let g = glass.elided(mut ui, "Private address", m.1 - m.0, gui.font(12.0), glass.text3())
+            ui.galley(gui.pos2(m.0, cy - g.size().y / 2.0), g)
+        } else { let _ = ui.text(gui.pos2(m.0, cy), .LeftCenter, texts.mac, gui.mono(11.5), sub) }
+    }
+
+    if cols.lat is .Some(l) {
+        if latency(d) is .Some(ms) {
+            // Slow ones glow like the heat pills of the CPU column.
+            if ms >= 30.0 {
+                let col = if ms >= 150.0 { glass.RED } else { glass.ORANGE }
+                let k = std.f32.clamp((ms - 30.0) / 200.0, 0.0, 1.0)
+                let a = (40.0 + 70.0 * k).to_u8()
+                let pill = gui.ltrb(l.0 - 2.0, cy - 11.0, l.1 + 9.0, cy + 11.0)
+                glass.glow(mut ui, pill.shrink(1.0), 10.0, glass.rgba(col, (a.to_f32() * 0.8).to_u8()), 16.0)
+                glass.gradient_rrect(mut ui, pill, 11.0, glass.rgba(col, a), glass.rgba(col, (a.to_f32() * 0.55).to_u8()))
+            }
+            let _ = ui.text(gui.pos2(l.1, cy), .RightCenter, fmt.ms(.Some(ms)), gui.font(12.5), main)
+        } else { let _ = ui.text(gui.pos2(l.1, cy), .RightCenter, "—", gui.font(12.5), glass.text3()) }
+    }
+
+    if cols.ports is .Some(c) { ports_cell(mut ui, c.0, c.1, cy, d, texts.ports) }
+
+    if cols.status is .Some(s) {
+        netui.widgets.status_dot(mut ui, gui.pos2(s.0 + 4.0, cy), glass.GREEN, on)
+        let col = if on { glass.text2() } else { glass.text3() }
+        let g = glass.elided(mut ui, if on { "Online" } else { seen_text(d) }, s.1 - s.0 - 14.0, gui.font(12.5), col)
+        ui.galley(gui.pos2(s.0 + 14.0, cy - g.size().y / 2.0), g)
+    }
+}
+
+/// A few services that fit, then "+N"; or how far the port scan is.
+priv fn ports_cell(mut ui: gui.Ui, x0: f32, x1: f32, cy: f32, d: net.Device, labels: [str]) {
+    if d.port_scan is .Running { done, total } {
+        let pct: f32 = if total > 0 { done.to_f32() / total.to_f32() * 100.0 } else { 0.0 }
+        let _ = ui.text(gui.pos2(x0, cy), .LeftCenter, "Scanning ${fmt.f0(pct)}%", gui.font(12.0), glass.rgba(glass.TEAL, 230))
+        return
+    }
+    if d.ports.is_empty() {
+        let _ = ui.text(gui.pos2(x0, cy), .LeftCenter, if d.port_scan is .Done { .. } { "None open" } else { "—" }, gui.font(12.5), glass.text3())
+        return
+    }
+    let x = x0
+    let n = labels.len()
+    for i in 0..n {
+        let w = tag_width(mut ui, labels[i])
+        let more: f32 = if i + 1 < n { 30.0 } else { 0.0 }
+        if x + w + more > x1 && i > 0 {
+            let _ = ui.text(gui.pos2(x, cy), .LeftCenter, "+${n - i}", gui.font_sb(11.5), glass.text2())
+            return
+        }
+        tag(mut ui, x, cy, labels[i], .None, false)
+        x += w + 5.0
+    }
+}
+
+priv fn tag_width(mut ui: gui.Ui, text: str) -> f32 { ui.line_of(text, gui.font_sb(10.5), glass.TEXT).size().x + 14.0 }
+
+/// A small glass tag, 17 points high: tinted for a state, neutral for a service. Its text is white in both, as in Rust,
+/// where the colour given with a finished layout has no effect.
+priv fn tag(mut ui: gui.Ui, left: f32, cy: f32, text: str, tint: Option<gui.Color>, glow: bool) {
+    let g = ui.line_of(text, gui.font_sb(10.5), glass.TEXT)
+    let r = gui.rect_at(gui.pos2(left, cy - 8.5), g.size().x + 14.0, 17.0)
+    if tint is .Some(c) {
+        if glow { glass.glow(mut ui, r, 8.5, glass.rgba(c, 80), 12.0) }
+        glass.gradient_rrect(mut ui, r, 8.5, glass.rgba(c, 78), glass.rgba(c, 44))
+        glass.rim_tinted(mut ui, r, 8.5, 0.75, .Some((c, 0.45)))
+    } else {
+        glass.gradient_rrect(mut ui, r, 8.5, glass.white(24), glass.white(10))
+        glass.rim(mut ui, r, 8.5, 0.5)
+    }
+    ui.galley(gui.pos2(r.left() + 7.0, r.center().y - g.size().y / 2.0), g)
+}

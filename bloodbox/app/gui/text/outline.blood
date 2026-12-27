@@ -1,0 +1,272 @@
+/// The curves of a glyph. Port of ttf-parser 0.25's `glyf` reader and of ab_glyph 0.2.33's outline
+/// builder (both MIT/Apache-2.0).
+///
+/// The curves come out in the same order, because the rasterizer adds them up in floating point.
+///
+/// Cascadia Mono is a variable font. egui uses it as it is stored (Regular, 400), and at the stored
+/// weight every variation is zero, so its variation tables need no reading.
+namespace gui
+
+/// A straight line from `a` to `c`, or a curve that `b` pulls towards itself. In font units, y up.
+@derive(Copy)
+struct Curve { a: Pos2, b: Pos2, c: Pos2, quad: bool }
+
+/// The outline of one glyph. Its space is used again for the next one.
+struct Outline {
+    pub curves: Vec<Curve> = []
+    /// Around all points, also those that only pull. Whole font units.
+    pub min_x: f32 = 0.0
+    pub min_y: f32 = 0.0
+    pub max_x: f32 = 0.0
+    pub max_y: f32 = 0.0
+    priv last: Pos2 = Pos2 {}
+}
+
+/// Turns and moves the parts of a composite glyph.
+@derive(Copy, Eq)
+priv struct Transform { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 }
+
+priv fn Transform.combine(s: Transform, t: Transform) -> Transform {
+    Transform {
+        a: s.a * t.a + s.c * t.b
+        b: s.b * t.a + s.d * t.b
+        c: s.a * t.c + s.c * t.d
+        d: s.b * t.c + s.d * t.d
+        e: s.a * t.e + s.c * t.f + s.e
+        f: s.b * t.e + s.d * t.f + s.f
+    }
+}
+
+@inline
+priv fn Transform.apply(t: Transform, p: Pos2) -> Pos2 { Pos2 { x: t.a * p.x + t.c * p.y + t.e, y: t.b * p.x + t.d * p.y + t.f } }
+
+/// How deep composite glyphs may nest.
+priv const MAX_DEPTH: u32 = 32
+
+/// Reads the outline of `glyph` into `out`. `false` if there is nothing to draw.
+fn Face.outline(f: Face, glyph: u32, mut out: Outline) -> bool {
+    out.curves.clear()
+    out.min_x = std.f32.MAX
+    out.min_y = std.f32.MAX
+    out.max_x = -std.f32.MAX
+    out.max_y = -std.f32.MAX
+    if f.bytes is .BuiltIn { out.add_points(f.spare.points_of(glyph)) } else { f.add_glyph(glyph, Transform {}, 0, mut out) }
+    if out.min_x >= out.max_x || out.min_y >= out.max_y { return false }
+    // The bounds are kept as whole font units, cut off towards zero.
+    out.min_x = std.f32.trunc(out.min_x)
+    out.min_y = std.f32.trunc(out.min_y)
+    out.max_x = std.f32.trunc(out.max_x)
+    out.max_y = std.f32.trunc(out.max_y)
+    out.min_x < out.max_x && out.min_y < out.max_y
+}
+
+/// The points of a built-in glyph. Its parts are in place already.
+priv fn Outline.add_points(mut out: Outline, points: [u32]) {
+    let c = Contour { t: Transform {}, plain: true }
+    for p in points {
+        c.point(mut out, Pos2 { x: spare_x(p).to_f32(), y: spare_y(p).to_f32() }, (p & 1) != 0)
+        if (p & 2) != 0 { c.finish(mut out) }
+    }
+}
+
+fn Face.add_glyph(f: Face, glyph: u32, t: Transform, depth: u32, mut out: Outline) {
+    let (at, len) = f.glyph_range(glyph)
+    if len == 0 || depth >= MAX_DEPTH { return }
+    let contours = f.bytes.short(at)
+    if contours > 0 { f.add_simple(at + 10, contours.to_u64(), t, mut out) } else if contours < 0 { f.add_composite(at + 10, t, depth, mut out) }
+}
+
+/// A number from -2 up to 2 with 14 bits after the point.
+fn FontBytes.f2dot14(b: FontBytes, at: u64) -> f32 { b.short(at).to_f32() / 16384.0 }
+
+fn Face.add_composite(f: Face, start: u64, t: Transform, depth: u32, mut out: Outline) {
+    let b = f.bytes
+    let at = start
+    while true {
+        let flags = b.word(at)
+        let glyph = b.word(at + 2)
+        at += 4
+        let part = Transform {}
+        // Placing a part by matching two points isn't supported there either: it stays where it is.
+        if (flags & 2) != 0 {
+            if (flags & 1) != 0 {
+                part.e = b.short(at).to_f32()
+                part.f = b.short(at + 2).to_f32()
+                at += 4
+            } else {
+                part.e = b.byte(at).to_i8().to_f32()
+                part.f = b.byte(at + 1).to_i8().to_f32()
+                at += 2
+            }
+        }
+        if (flags & 0x80) != 0 {
+            part.a = b.f2dot14(at)
+            part.b = b.f2dot14(at + 2)
+            part.c = b.f2dot14(at + 4)
+            part.d = b.f2dot14(at + 6)
+            at += 8
+        } else if (flags & 0x40) != 0 {
+            part.a = b.f2dot14(at)
+            part.d = b.f2dot14(at + 2)
+            at += 4
+        } else if (flags & 8) != 0 {
+            part.a = b.f2dot14(at)
+            part.d = part.a
+            at += 2
+        }
+        f.add_glyph(glyph, t.combine(part), depth + 1, mut out)
+        if (flags & 0x20) == 0 { return }
+    }
+}
+
+/// The points of a simple glyph as they come out of the file, turned into lines and curves.
+priv struct Contour {
+    t: Transform
+    plain: bool
+    first_on: Option<Pos2> = .None
+    first_off: Option<Pos2> = .None
+    last_off: Option<Pos2> = .None
+}
+
+@inline
+priv fn halfway(a: Pos2, b: Pos2) -> Pos2 { Pos2 { x: a.x + 0.5 * (b.x - a.x), y: a.y + 0.5 * (b.y - a.y) } }
+
+@inline
+priv fn Outline.extend(mut o: Outline, p: Pos2) {
+    o.min_x = std.f32.min(o.min_x, p.x)
+    o.min_y = std.f32.min(o.min_y, p.y)
+    o.max_x = std.f32.max(o.max_x, p.x)
+    o.max_y = std.f32.max(o.max_y, p.y)
+}
+
+@inline
+priv fn Contour.start(mut c: Contour, mut o: Outline, p: Pos2) {
+    c.first_on = .Some(p)
+    let q = if c.plain { p } else { c.t.apply(p) }
+    o.extend(q)
+    o.last = q
+}
+
+@inline
+priv fn Contour.line(c: Contour, mut o: Outline, p: Pos2) {
+    let q = if c.plain { p } else { c.t.apply(p) }
+    o.extend(q)
+    o.curves.push(Curve { a: o.last, b: q, c: q, quad: false })
+    o.last = q
+}
+
+@inline
+priv fn Contour.quad(c: Contour, mut o: Outline, pull: Pos2, p: Pos2) {
+    let m = if c.plain { pull } else { c.t.apply(pull) }
+    let q = if c.plain { p } else { c.t.apply(p) }
+    o.extend(m)
+    o.extend(q)
+    o.curves.push(Curve { a: o.last, b: m, c: q, quad: true })
+    o.last = q
+}
+
+/// Two pulling points in a row have a point on the outline halfway between them.
+priv fn Contour.point(mut c: Contour, mut o: Outline, p: Pos2, on: bool) {
+    if c.first_on is .None {
+        if on { c.start(mut o, p) } else if c.first_off is .Some(off) {
+            c.last_off = .Some(p)
+            c.start(mut o, halfway(off, p))
+        } else { c.first_off = .Some(p) }
+        return
+    }
+    if c.last_off is .Some(off) {
+        if on {
+            c.last_off = .None
+            c.quad(mut o, off, p)
+        } else {
+            c.last_off = .Some(p)
+            c.quad(mut o, off, halfway(off, p))
+        }
+    } else if on { c.line(mut o, p) } else { c.last_off = .Some(p) }
+}
+
+/// Joins the end of the outline to its start.
+priv fn Contour.finish(mut c: Contour, mut o: Outline) {
+    if c.first_on is .Some(first) {
+        if c.first_off is .Some(off) {
+            if c.last_off is .Some(last) {
+                c.last_off = .None
+                c.quad(mut o, last, halfway(last, off))
+            }
+            c.quad(mut o, off, first)
+        } else if c.last_off is .Some(last) { c.quad(mut o, last, first) } else { c.line(mut o, first) }
+    }
+    c.first_on = .None
+    c.first_off = .None
+    c.last_off = .None
+}
+
+fn Face.add_simple(f: Face, ends: u64, contours: u64, t: Transform, mut out: Outline) {
+    let b = f.bytes
+    let points = b.word(ends + 2 * (contours - 1)) + 1
+    // A single point has no outline.
+    if points == 1 { return }
+    let flags_at = ends + 2 * contours + 2 + b.word(ends + 2 * contours).to_u64()
+
+    // The x coordinates start where the flags end, the y coordinates where those end.
+    let xs = flags_at
+    let x_len: u64 = 0
+    let left = points
+    while left > 0 {
+        let flag = b.byte(xs)
+        xs += 1
+        let times: u32 = 1
+        if (flag & 8) != 0 {
+            times += b.byte(xs).to_u32()
+            xs += 1
+        }
+        if times > left { return }
+        if (flag & 2) != 0 { x_len += times.to_u64() } else if (flag & 0x10) == 0 { x_len += 2 * times.to_u64() }
+        left -= times
+    }
+    let ys = xs + x_len
+
+    let c = Contour { t, plain: t == Transform {} }
+    let flags = flags_at
+    let flag: u8 = 0
+    let repeats: u8 = 0
+    let x: i32 = 0
+    let y: i32 = 0
+    let contour: u64 = 0
+    // Points left before the last one of this contour.
+    let more = b.word(ends)
+    for _ in 0..points {
+        if repeats == 0 {
+            flag = b.byte(flags)
+            flags += 1
+            if (flag & 8) != 0 {
+                repeats = b.byte(flags)
+                flags += 1
+            }
+        } else { repeats -= 1 }
+        x += b.delta(mut xs, (flag & 2) != 0, (flag & 0x10) != 0)
+        y += b.delta(mut ys, (flag & 4) != 0, (flag & 0x20) != 0)
+        c.point(mut out, Pos2 { x: x.to_f32(), y: y.to_f32() }, (flag & 1) != 0)
+        if more > 0 { more -= 1 } else {
+            c.finish(mut out)
+            contour += 1
+            if contour < contours {
+                let size = b.word(ends + 2 * contour).to_i32() - b.word(ends + 2 * contour - 2).to_i32()
+                more = if size > 1 { (size - 1).to_u32() } else { 0 }
+            }
+        }
+    }
+}
+
+/// The next step along one axis: a byte with its sign in the flags, "the same again", or two bytes.
+@inline
+fn FontBytes.delta(b: FontBytes, mut at: u64, short: bool, same_or_plus: bool) -> i32 {
+    if short {
+        let v = b.byte(at).to_i32()
+        at += 1
+        if same_or_plus { v } else { -v }
+    } else if same_or_plus { 0 } else {
+        at += 2
+        b.short(at - 2)
+    }
+}

@@ -1,0 +1,4 @@
+/// For tests: the hub of a program that says it runs as administrator. (It doesn't: Windows still refuses.)
+namespace mcp
+
+pub fn as_admin(h: McpHub) -> McpHub { McpHub { back: Backend { admin: true, ..h.back }, ..h } }

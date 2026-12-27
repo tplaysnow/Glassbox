@@ -1,0 +1,100 @@
+/// Sparklines for histories with gaps, and the well behind a graph. Port of the graph half of src/gpuui/mod.rs.
+namespace gpuui
+
+/// The next run of finite values in `vals` at or after `at`: its first index and the one after its last.
+priv fn next_run(vals: [f32], at: u64) -> Option<(u64, u64)> {
+    let from = at
+    while from < vals.len() && !std.f32.is_finite(vals[from]) { from += 1 }
+    if from >= vals.len() { return .None }
+    let to = from + 1
+    while to < vals.len() && std.f32.is_finite(vals[to]) { to += 1 }
+    .Some((from, to))
+}
+
+@derive(Copy)
+priv enum Tint {
+    Flat(gui.Color)
+    /// Each point has the colour of its value, as a temperature.
+    Heat
+}
+
+priv fn Tint.of(t: Tint, v: f32) -> gui.Color { match t { .Flat(c) => c, .Heat => temp_color(v) } }
+
+/// The value at the bottom of the graph, and how much higher its top is.
+@derive(Copy)
+priv struct Span { lo: f32, span: f32 }
+
+/// A sparkline for histories with gaps (NaN = no sample yet, or the sensor didn't answer): each run of samples is
+/// drawn on its own and the newest run gets the glowing head. Values map to 0..=`max`.
+pub fn spark(mut ui: gui.Ui, r: gui.Rect, vals: [f32], max: f32, color: gui.Color) { spark_with(mut ui, r, vals, Span { lo: 0.0, span: std.f32.max(max, 1.0e-6) }, .Flat(color)) }
+
+/// Like `spark`, but for temperatures between `lo` and `hi`: each point takes the colour of its value.
+pub fn spark_heat(mut ui: gui.Ui, r: gui.Rect, vals: [f32], lo: f32, hi: f32) { spark_with(mut ui, r, vals, Span { lo, span: std.f32.max(hi - lo, 1.0e-6) }, .Heat) }
+
+/// A line `width` wide through `points`. With `.Heat` its colour follows the value at each point, which it finds from the
+/// point's height.
+priv fn stroke(mut ui: gui.Ui, points: [gui.Pos2], r: gui.Rect, s: Span, tint: Tint, width: f32, alpha: u8, lighten: f32) {
+    match tint {
+        .Flat(c) => ui.line(points, gui.stroke(width, glass.rgba(glass.lerp_color(c, gui.WHITE, lighten), alpha)))
+        .Heat => {
+            let (bottom, h) = (r.max.y, std.f32.max(r.height(), 1.0e-6))
+            ui.shaded_line(points, width) { p => glass.rgba(glass.lerp_color(temp_color(s.lo + (bottom - p.y) / h * s.span), gui.WHITE, lighten), alpha) }
+        }
+    }
+}
+
+priv fn spark_with(mut ui: gui.Ui, r: gui.Rect, vals: [f32], s: Span, tint: Tint) {
+    let n = vals.len()
+    if n == 0 || !r.is_positive() { return }
+    let dx = r.width() / (std.num.max(gpu.HIST, n) - 1).to_f32()
+    let k = ui.glow
+    let points = ui.take_points()
+    let next: u64 = 0
+    while next_run(vals, next) is .Some(run) {
+        let (from, to) = run
+        next = to
+        points.clear()
+        for i in from..to { points.push(gui.pos2(r.max.x - (n - 1 - i).to_f32() * dx, r.max.y - std.f32.clamp((vals[i] - s.lo) / s.span, 0.0, 1.0) * r.height())) }
+        if points.len() == 1 {
+            ui.disc(points[0], 1.8, glass.rgba(glass.lerp_color(tint.of(vals[from]), gui.WHITE, 0.35), 255))
+        } else {
+            // Luminous fill under the line.
+            ui.begin_mesh()
+            for i in from..to {
+                let p = points[i - from]
+                let lift = (r.max.y - p.y) / r.height()
+                ui.vertex(p, glass.boost(glass.rgba(tint.of(vals[i]), (60.0 + 90.0 * lift).to_u8()), 0.55 + 0.45 * k))
+                ui.vertex(gui.pos2(p.x, r.max.y), gui.CLEAR)
+            }
+            for i in 0..points.len().to_u32() - 1 {
+                ui.triangle(2 * i, 2 * i + 1, 2 * i + 2)
+                ui.triangle(2 * i + 1, 2 * i + 3, 2 * i + 2)
+            }
+            ui.end_mesh()
+            // Bloom under the crisp line.
+            if k > 0.01 {
+                stroke(mut ui, points, r, s, tint, 10.0, std.f32.min(22.0 * k, 255.0).to_u8(), 0.0)
+                stroke(mut ui, points, r, s, tint, 5.0, std.f32.min(52.0 * k, 255.0).to_u8(), 0.0)
+            }
+            stroke(mut ui, points, r, s, tint, 1.8, 255, 0.35)
+        }
+        if to == n {
+            let head = points[points.len() - 1]
+            let c = tint.of(vals[n - 1])
+            glass.glow(mut ui, gui.rect_around(head, 12.0, 12.0), 6.0, glass.rgba(c, 150), 14.0)
+            ui.disc(head, 2.8, glass.lerp_color(c, gui.WHITE, 0.55))
+        }
+    }
+    ui.give_points(move points)
+}
+
+/// A recessed glass well behind a graph, with faint guide lines at 25 / 50 / 75 %.
+pub fn graph_well(mut ui: gui.Ui, r: gui.Rect, radius: f32) {
+    glass.gradient_rrect(mut ui, r, radius, gui.black(40), gui.black(16))
+    glass.gradient_rrect(mut ui, r, radius, glass.white(6), glass.white(2))
+    for k in [0.25f32, 0.5, 0.75] {
+        let y = r.max.y - r.height() * k
+        ui.segment(gui.pos2(r.min.x + 6.0, y), gui.pos2(r.max.x - 6.0, y), gui.stroke(1.0, glass.white(9)))
+    }
+    glass.rim(mut ui, r, radius, 0.55)
+}

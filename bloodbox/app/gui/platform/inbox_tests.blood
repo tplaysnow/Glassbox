@@ -1,0 +1,47 @@
+namespace gui.platform
+
+test "records survive packing" {
+    let text: [u16; 12] = [0; 12]
+    text[0] = 0xD83D
+    text[1] = 0xDE00
+    let r = Record { kind: .KeyDown, x: -0.5, y: 1234.25, mods: 7, code: 65, scan: 0xE04B, char: 97, units: 2, text }
+    assert unpack(pack(r), 0) == r
+    let kinds: [Kind; 15] = [.Moved, .Pressed, .Released, .Gone, .Wheel, .KeyDown, .KeyUp, .Text, .Focused, .Unfocused, .ImeOn, .ImeOff, .ImePart, .ImePreedit, .ImeCommit]
+    for k in kinds { assert unpack(pack(Record { kind: k }), 0).kind == k }
+}
+
+test "the list keeps its order, merges moves and grows" {
+    provide { os.Kernel } {
+        let b = Inbox.new()
+        let out: Vec<Record> = []
+        assert !b.take(mut out)
+        b.push(Record { kind: .Moved, x: 1.0 })
+        b.push(Record { kind: .Moved, x: 2.0 })
+        b.push(Record { kind: .Pressed, x: 2.0 })
+        b.push(Record { kind: .Moved, x: 3.0 })
+        assert b.take(mut out)
+        assert [r.x for r in out] == [2.0f32, 2.0, 3.0]
+        assert out[1].kind == .Pressed
+        assert !b.take(mut out)
+        out.clear()
+        for i in 0..1000u64 { b.push(Record { kind: .KeyDown, code: i.to_u32() }) }
+        assert b.take(mut out)
+        assert out.len() == 1000
+        for i in 0..1000u64 { assert out[i].code == i.to_u32() }
+        // A wake without an event is a frame too, once.
+        b.wake()
+        b.wake()
+        assert b.take(mut out)
+        assert !b.take(mut out)
+        // A worker's is told apart from the others.
+        assert !b.take_woken()
+        b.wake_for_worker()
+        assert b.take(mut out) && b.take_woken() && !b.take_woken()
+        b.close()
+    }
+}
+
+test "modifier keys" {
+    for bits in 0..8u32 { assert mods_bits(mods_of(bits)) == bits }
+    assert mods_of(3) == gui.Mods { shift: true, ctrl: true, alt: false }
+}

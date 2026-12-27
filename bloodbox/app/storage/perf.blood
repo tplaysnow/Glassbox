@@ -1,0 +1,222 @@
+/// Live disk activity from Windows performance counters (PhysicalDisk / LogicalDisk). Port of
+/// `src/storage/perf.rs`.
+///
+/// One query with wildcard instances; `Perf.sample` collects it once and reads every counter as an array.
+/// Rates are averages since the previous sample, so the first sample (and the first one after a long pause,
+/// e.g. when the Storage tab was hidden) reports zero rates instead of a stale average.
+///
+/// The arrays are read where Windows puts them: a sample allocates nothing.
+namespace storage.perf
+
+priv const PDH_MORE_DATA: u32 = 0x8000_07D2
+priv const PDH_FMT_DOUBLE: u32 = 0x200
+/// Don't clamp percentages to 100 (we clamp ourselves).
+priv const PDH_FMT_NOCAP100: u32 = 0x8000
+/// `PDH_FMT_COUNTERVALUE_ITEM_W`: a pointer to the name, the status, the value.
+priv const ITEM: u64 = 24
+
+/// A gap longer than this between samples makes the averages meaningless as "now", in seconds.
+priv const MAX_GAP: f64 = 5.0
+/// How often to retry opening the counters if they couldn't be opened.
+priv const RETRY: f64 = 30.0
+
+@derive(Copy, Eq, Show)
+pub struct DiskPerf {
+    /// PhysicalDriveN.
+    pub number: u32
+    /// Busy time 0..=100.
+    pub active: f32 = 0.0
+    pub read_ps: f64 = 0.0
+    pub write_ps: f64 = 0.0
+    pub queue: f32 = 0.0
+    pub latency_ms: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct VolPerf {
+    pub letter: u8
+    pub active: f32 = 0.0
+    pub read_ps: f64 = 0.0
+    pub write_ps: f64 = 0.0
+}
+
+/// What a counter measures.
+@derive(Copy, Eq)
+priv enum Slot { Idle, Read, Write, Queue, Latency }
+
+/// In the order they are read: what is listed first says which disks and volumes there are (the throughput
+/// counters are always there).
+priv const COUNTERS: [(Slot, bool, str); 8] = [
+    (.Read, false, "\\PhysicalDisk(*)\\Disk Read Bytes/sec")
+    (.Idle, false, "\\PhysicalDisk(*)\\% Idle Time")
+    (.Write, false, "\\PhysicalDisk(*)\\Disk Write Bytes/sec")
+    (.Queue, false, "\\PhysicalDisk(*)\\Current Disk Queue Length")
+    (.Latency, false, "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer")
+    (.Read, true, "\\LogicalDisk(*)\\Disk Read Bytes/sec")
+    (.Idle, true, "\\LogicalDisk(*)\\% Idle Time")
+    (.Write, true, "\\LogicalDisk(*)\\Disk Write Bytes/sec")
+]
+
+/// The disks by number and the volumes by letter.
+pub struct PerfSample {
+    pub disks: Vec<DiskPerf> = []
+    pub volumes: Vec<VolPerf> = []
+    /// The rates are real: there was a recent sample to compare with.
+    pub rates: bool = false
+}
+
+/// Holds the counter query between samples, and the latest sample.
+pub struct Perf {
+    priv query: u64 = 0
+    /// 0: Windows doesn't have that one.
+    priv counters: [u64; 8] = [0; 8]
+    /// Where Windows writes an array, and how much fits.
+    priv buf: u64 = 0
+    priv room: u32 = 0
+    priv last: Option<os.Instant> = .None
+    /// Last attempt to (re)open the query, when it couldn't be opened.
+    priv retried: Option<os.Instant> = .None
+    pub latest: PerfSample = PerfSample {}
+}
+
+pub fn Perf.new() -> Perf needs { os.Host } {
+    let p = Perf {}
+    p.open()
+    p
+}
+
+priv fn Perf.open(mut p: Perf) needs { os.Host } {
+    p.close()
+    if os.Storage.open_query(.None, 0, mut p.query) != 0 { p.query = 0 }
+    if p.query == 0 { return }
+    for i in 0..8u64 {
+        let c: u64 = 0
+        if os.Storage.add_counter(p.query, os.wide(COUNTERS[i].2), 0, mut c) == 0 { p.counters[i] = c }
+    }
+}
+
+/// Lets go of the query; `sample` opens it again. For a worker that ends.
+pub fn Perf.close(mut p: Perf) needs { os.Host } {
+    if p.query != 0 { let _ = os.Storage.close_query(p.query) }
+    os.free(p.buf)
+    p.query = 0
+    p.counters = [0; 8]
+    p.buf = 0
+    p.room = 0
+    p.last = .None
+}
+
+/// Measures again, into `latest`. Called once a second while the Overview or Disks page is visible. Must be cheap (< 2 ms).
+pub fn Perf.sample(mut p: Perf) needs { os.Host } {
+    p.latest.disks.clear()
+    p.latest.volumes.clear()
+    p.latest.rates = false
+    let now = os.now()
+    if p.query == 0 || p.counters == [0; 8] {
+        // Counters unavailable (e.g. damaged performance-counter registrations): retry now and then.
+        if p.retried is .Some(t) && now.since(t) < RETRY { return }
+        p.open()
+        p.retried = .Some(now)
+        if p.query == 0 { return }
+    }
+    let rates = if p.last is .Some(t) { now.since(t) <= MAX_GAP } else { false }
+    p.last = .Some(now)
+    if os.Storage.collect(p.query) != 0 { return }
+    p.latest.rates = rates
+    for i in 0..8u64 {
+        let (slot, logical, _) = COUNTERS[i]
+        let n = p.read_array(p.counters[i])
+        for k in 0..n {
+            // The names live in the same buffer, after the items.
+            let item: [u8; 24] = [0; 24]
+            let _ = os.Kernel.copy_out(mut item, os.ptr(p.buf + k * ITEM), std.ffi.CSize.from_u64(ITEM))
+            let at = std.bytes.load_u64_le(item, 0)
+            if at == 0 { continue }
+            let status = std.bytes.load_u32_le(item, 8)
+            let v = std.f64.from_bits(std.bytes.load_u64_le(item, 16))
+            // Valid, or valid and new since the last time. Only the queue means anything without a sample before.
+            let good = status <= 1 && std.f64.is_finite(v) && (rates || slot is .Queue)
+            let value: Option<f64> = if good { .Some(v) } else { .None }
+            let name: [u8; 16] = [0; 16]
+            let _ = os.Kernel.copy_out(mut name, os.ptr(at), std.ffi.CSize.from_u64(std.num.min(16, p.end_of_buf().saturating_sub(at))))
+            if logical { note_volume(mut p.latest, slot, name, value) } else { note_disk(mut p.latest, slot, name, value) }
+        }
+    }
+    p.latest.disks.sort_by { a, b => a.number.cmp(b.number) }
+    p.latest.volumes.sort_by { a, b => a.letter.cmp(b.letter) }
+}
+
+priv fn Perf.end_of_buf(p: Perf) -> u64 { p.buf + p.room.to_u64() }
+
+/// Fills `buf` with every instance of a wildcard counter and returns how many there are.
+priv fn Perf.read_array(mut p: Perf, counter: u64) -> u64 needs { os.Host } {
+    if counter == 0 { return 0 }
+    for _i in 0..4u64 {
+        let size = p.room
+        let count: u32 = 0
+        let r = os.Storage.counter_array(counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, mut size, mut count, os.ptr(p.buf))
+        if r == 0 { return std.num.min(count.to_u64(), p.room.to_u64() / ITEM) }
+        if r != PDH_MORE_DATA { return 0 }
+        // `size` is what it needs; leave headroom for instances that appear meanwhile.
+        p.room = std.num.min(std.num.max(size.saturating_add(512), p.room * 2), 1 << 23)
+        os.free(p.buf)
+        p.buf = os.alloc(p.room.to_u64())
+    }
+    0
+}
+
+priv fn busy(idle: Option<f64>) -> f32 { if idle is .Some(i) { std.f64.clamp(100.0 - i, 0.0, 100.0).to_f32() } else { 0.0 } }
+
+/// The number a disk's instance name starts with: "0 C:", "1 D: E:", "2" (no letter). None for "_Total". `name`
+/// is UTF-16 as bytes.
+priv fn number_in(name: [u8]) -> Option<u32> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    while digits * 2 + 1 < name.len() {
+        let c = std.bytes.load_u16_le(name, digits * 2)
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+        digits += 1
+    }
+    if digits == 0 || n > 0xFFFF_FFFF { .None } else { .Some(n.to_u32()) }
+}
+
+/// "C:" → 'C'. None for letterless volumes ("HarddiskVolume7") and "_Total".
+priv fn letter_in(name: [u8]) -> Option<u8> {
+    let c = std.bytes.load_u16_le(name, 0)
+    if c >= 128 || !std.text.is_ascii_alpha(c.to_u8()) || std.bytes.load_u16_le(name, 2) != ':' || std.bytes.load_u16_le(name, 4) != 0 { return .None }
+    .Some(std.text.ascii_upper(c.to_u8()))
+}
+
+/// Takes note of one value of a disk. The queue and latency counters don't make a disk appear.
+priv fn note_disk(mut p: PerfSample, slot: Slot, name: [u8], value: Option<f64>) {
+    let .Some(number) = number_in(name) else { return }
+    let i = p.disks.len()
+    if p.disks.find_index({ d => d.number == number }) is .Some(at) { i = at }
+    if i == p.disks.len() {
+        if slot is .Queue | .Latency { return }
+        p.disks.push(DiskPerf { number })
+    }
+    let v = std.f64.max(value ?? 0.0, 0.0)
+    match slot {
+        .Idle => { p.disks[i].active = busy(value) }
+        .Read => { p.disks[i].read_ps = v }
+        .Write => { p.disks[i].write_ps = v }
+        .Queue => { p.disks[i].queue = v.to_f32() }
+        .Latency => { p.disks[i].latency_ms = (v * 1000.0).to_f32() }
+    }
+}
+
+priv fn note_volume(mut p: PerfSample, slot: Slot, name: [u8], value: Option<f64>) {
+    let .Some(letter) = letter_in(name) else { return }
+    let i = p.volumes.len()
+    if p.volumes.find_index({ v => v.letter == letter }) is .Some(at) { i = at }
+    if i == p.volumes.len() { p.volumes.push(VolPerf { letter }) }
+    let v = std.f64.max(value ?? 0.0, 0.0)
+    match slot {
+        .Idle => { p.volumes[i].active = busy(value) }
+        .Read => { p.volumes[i].read_ps = v }
+        .Write => { p.volumes[i].write_ps = v }
+        .Queue | .Latency => {}
+    }
+}

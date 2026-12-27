@@ -1,0 +1,70 @@
+/// get_gpu, on the made-up graphics cards of the demo. Port of the test in src/mcp/tools/gpu.rs, and more.
+namespace mcp.tools.gpu
+
+const GIB: u64 = 1_073_741_824
+
+priv fn made_up(scenario: str) -> gpu.GpuView needs { os.Host } { gpu.demo_view(1.5, scenario, os.now()) }
+
+priv fn asked(name: str, text: str) -> mcp.tool.Args {
+    let j = mcp.json.parse(text).ok() ?? mcp.json.Json.Null
+    for t in tools() { if t.name == name { return mcp.must(t.check(.Some(j)).ok()) } }
+    assert "no tool is called $name" == ""
+    mcp.must(.None)
+}
+
+/// The apps part of an answer about `v`.
+priv fn apps_of(v: gpu.GpuView, snap: collector.Snapshot, text: str) -> str {
+    let j = mcp.json.obj()
+    add_apps(mut j, v, snap, asked("get_gpu", text))
+    j.text()
+}
+
+test "impossible memory is not passed on" {
+    assert believable(2 * GIB, .Some(3 * GIB))
+    // The counters are read at slightly different moments.
+    assert believable(3 * GIB + GIB / 16, .Some(3 * GIB))
+    assert !believable(12 * GIB, .Some(3 * GIB))
+    // Nothing to compare with.
+    assert believable(12 * GIB, .None)
+    // Whatever Windows says, nothing overflows.
+    let most = std.u64.MAX
+    assert believable(most, .Some(most)) && !believable(1, .Some(0)) && believable(0, .Some(0))
+}
+
+test "every made-up graphics card can be described" {
+    provide { std.Unsafe } { provide { os.Host } {
+        for s in ["", "one", "three", "long", "nan", "idle"] {
+            let v = made_up(s)
+            assert !v.gpus.is_empty()
+            for g in v.gpus {
+                let (all, short) = (full(g, v.run).text(), brief(g).text())
+                assert all.contains("\"name\":") && short.contains("\"name\":")
+                // JSON has no words for these.
+                assert !all.contains("NaN") && !all.contains("inf") && !short.contains("NaN")
+            }
+        }
+    } }
+}
+
+test "the apps on the graphics cards" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (v, snap) = (made_up(""), demo.snapshot(1.0))
+        let all = apps_of(v, snap, "{\"apps\":true}")
+        assert all.contains("\"apps\":[") && !all.contains("\"more\":")
+        // Nobody by that name, and one by number.
+        assert !apps_of(v, snap, "{\"search\":\"no such app\"}").contains("\"pid\":")
+        let pid = v.procs[0].pid
+        assert apps_of(v, snap, "{\"search\":\"$pid\"}").contains("\"pid\":$pid")
+        // The process is gone by the time the names are looked up.
+        assert apps_of(v, collector.Snapshot {}, "{\"apps\":true}").contains("(exited)")
+        // A driver that reports more than the card holds.
+        for p in mut v.procs { p.dedicated = 900 * GIB }
+        let odd = apps_of(v, snap, "{\"apps\":true}")
+        assert odd.contains("that number is left out") && !odd.contains("\"memory_mb\"")
+    } }
+}
+
+test "get_gpu fits the apps that use it" {
+    mcp.tools.network.fits(tools())
+    assert tools().len() == 1 && tools()[0].name == "get_gpu"
+}

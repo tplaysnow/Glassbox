@@ -1,0 +1,281 @@
+/// The card that asks the user when an AI app wants to change something. It slides down under the title bar, over any
+/// tab, one request at a time, oldest first; the rest of the window stays usable. Port of src/mcpui/card.rs. This file:
+/// which clicks count, and how the card comes and goes. `card/plan.blood`: what is on it.
+///
+/// It is a safety device: an answer has to be a click the user meant for it. `Guard` decides which clicks count. Keys
+/// never answer, and nothing under the card gets the pointer, also not for a moment after it has gone.
+namespace mcpui.card
+
+/// The buttons wait this long after a request came up, so a click that was meant for something else can't allow it.
+priv const WAIT: f32 = 0.6
+/// A press this soon after the window came to the front is the click that brought it there, on a card in plain view.
+priv const FRONT: f32 = 0.15
+
+priv const ACCENT: gui.Color = glass.PURPLE
+priv const W: f32 = 520.0
+/// From the top of the window: the title bar and a little air.
+priv const TOP: f32 = 48.0 + 10.0
+priv const PAD: f32 = 22.0
+priv const RADIUS: f32 = 26.0
+priv const TILE: f32 = 44.0
+/// The card's area is this much larger than the card on every side.
+priv const MARGIN: f32 = 8.0
+/// How far the next requests show below the front one.
+priv const STACK: f32 = 9.0
+/// Time for one request to take the place of another.
+priv const TURN: f64 = 0.30
+
+// ------------------------------------------------------------------ which clicks count
+
+/// Decides which clicks may answer a request: only presses that began at least `WAIT` after this very request came up,
+/// and never the second half of a double-click.
+///
+/// Time counts in painted frames of at most 0.1 s each. While the window hangs, or is minimized, nobody can read the
+/// card, so that time doesn't count.
+@derive(Copy)
+struct Guard {
+    /// The request on screen, and how long it has been there.
+    id: Option<u64> = .None
+    up: f32 = 0.0
+    focused: bool = false
+    /// The window came to the front this long ago; `.None` when that was before this request, or is long over.
+    front: Option<f32> = .None
+    /// The last press that may turn out to be the first half of a double-click.
+    first: Option<(f64, gui.Pos2)> = .None
+    /// The request that the press going on right now may answer.
+    press: Option<u64> = .None
+}
+
+/// The primary button went down. Comes before `Guard.frame`: what the user saw is the last frame.
+fn Guard.pressed(mut g: Guard, now: f64, at: gui.Pos2, double: f64) {
+    let second = if g.first is .Some((t, q)) { now - t < double && q.distance(at) < 12.0 } else { false }
+    g.first = if second { .None } else { .Some((now, at)) }
+    g.press = if g.id is .Some(id) && !second && g.ready(id) { .Some(id) } else { .None }
+}
+
+/// One frame with request `id` on screen (`.None`: there is none, or the window is minimized), `dt` after the last.
+fn Guard.frame(mut g: Guard, id: Option<u64>, dt: f32, focused: bool) {
+    let step = std.f32.clamp(dt, 0.0, 0.1)
+    if id == g.id {
+        g.up += step
+        if focused && !g.focused { g.front = .Some(0.0) } else if g.front is .Some(f) { g.front = if f + step < WAIT { .Some(f + step) } else { .None } }
+    } else {
+        g.id = id
+        g.up = 0.0
+        g.front = .None
+        g.press = .None
+    }
+    g.focused = focused
+}
+
+/// A press on a button of request `id` would count now.
+fn Guard.ready(g: Guard, id: u64) -> bool {
+    let settled = if g.front is .Some(f) { f < FRONT } else { true }
+    g.id == .Some(id) && g.up >= WAIT && settled
+}
+
+/// The buttons react: they are ready, or in the middle of a press that counts.
+fn Guard.reacts(g: Guard, id: u64) -> bool { g.ready(id) || g.press == .Some(id) }
+
+/// A click on a button of request `id` is complete. True once, if its press counted.
+fn Guard.takes(mut g: Guard, id: u64) -> bool {
+    let press = g.press
+    g.press = .None
+    press == .Some(id) && g.id == .Some(id)
+}
+
+// ------------------------------------------------------------------ the card
+
+pub struct CardUi {
+    priv guard: Guard = Guard {}
+    /// Time of the last frame.
+    priv last: f64 = 0.0
+    /// The request on the card, kept until the card has faded out.
+    priv shown: Option<Asked> = .None
+    priv waiting: u64 = 0
+    /// The one before it, and when they changed places.
+    priv before: Option<Asked> = .None
+    priv turned: f64 = 0.0
+    /// Goes up each time the card comes up, so its height starts fresh.
+    priv round: u64 = 0
+    /// Where the card was, and until when that place keeps the pointer to itself: the rest of a double-click on "Allow"
+    /// must not reach what was under it.
+    priv shield: Option<(gui.Rect, f64)> = .None
+}
+
+pub fn CardUi.new() -> CardUi { CardUi {} }
+
+/// The card for the oldest request, over whatever tab is on screen. `name` is what the window calls the program.
+pub fn request_card(mut ui: gui.Ui, full: gui.Rect, mut st: CardUi, hub: mcp.McpHub, v: mcp.McpView, name: str) needs { os.Host, desk.Pc } {
+    if show(mut ui, full, mut st, v.requests, name) is .Some((id, answer)) { hub.answer(id, answer) }
+}
+
+/// Paints the card for the first of `requests`, if there is one, and returns the user's answer to it.
+pub fn show(mut ui: gui.Ui, full: gui.Rect, mut st: CardUi, requests: [mcp.Request], name: str) -> Option<(u64, mcp.Answer)> needs { desk.Pc } {
+    let now = ui.time
+    let double = std.f32.clamp(desk.Pc.double_click_secs(), 0.3, 1.0).to_f64()
+    for e in ui.events { if e is .PointerButton { pos, button: .Primary, pressed: true, .. } { st.guard.pressed(now, pos, double) } }
+    let seen = !ui.minimized && full.width() > 300.0 && full.height() > 300.0
+    let live = seen && requests.len() > 0
+    let front: Option<u64> = if live { .Some(requests[0].id) } else { .None }
+    st.guard.frame(front, (now - st.last).to_f32(), ui.focused)
+    st.last = now
+    let id = gui.id("ai-request")
+    if !seen {
+        // It comes up again, and its buttons wait again, when there is somebody to see it.
+        st.shown = .None
+        st.before = .None
+        st.shield = .None
+        return .None
+    }
+    if live {
+        st.waiting = requests.len()
+        if st.shown is .None {
+            ui.keep_pair(id.with("in"), 0.0, 0.0)
+            st.before = .None
+            st.turned = std.f64.NEG_INFINITY
+            st.round += 1
+        }
+        let same = if st.shown is .Some(s) { s.r.id == requests[0].id } else { false }
+        if !same {
+            st.before = std.mem.replace(mut st.shown, .Some(Asked.of(requests[0], name)))
+            if st.before is .Some(_) { st.turned = now }
+        }
+    }
+
+    let answer: Option<(u64, mcp.Answer)> = .None
+    if std.mem.take(mut st.shown) is .Some(s) {
+        let (t, _) = glass.spring(mut ui, id.with("in"), if live { 1.0 } else { 0.0 })
+        if !live && t < 0.04 {
+            glass.forget_spring(mut ui, id.with("in"))
+            st.before = .None
+        } else {
+            let turn = std.f64.clamp((now - st.turned) / TURN, 0.0, 1.0).to_f32()
+            if turn >= 1.0 { st.before = .None } else { ui.request_repaint() }
+            let scene = Scene { full, id, t, turn, live, waiting: st.waiting, round: st.round }
+            let (outer, a) = paint_scene(mut ui, scene, mut s, mut st.before, mut st.guard)
+            if a is .Some(a) { answer = .Some((s.r.id, a)) }
+            st.shield = .Some((outer, now + std.f64.max(double, 0.45)))
+            st.shown = .Some(move s)
+        }
+    }
+    if st.shown is .None && st.shield is .Some((r, until)) {
+        if now < until {
+            ui.begin_area(id, .Foreground, r.min, constrain: false)
+            let _ = ui.allocate(r.width(), r.height(), .ClickDrag)
+            let _ = ui.end_area()
+            ui.request_repaint_after(until - now + 0.01)
+        } else { st.shield = .None }
+    }
+    if live && !st.guard.ready(requests[0].id) { ui.request_repaint_after(0.030) }
+    if !ui.pointer.primary_down() { st.guard.press = .None }
+    answer
+}
+
+/// One frame of the card.
+@derive(Copy)
+priv struct Scene {
+    full: gui.Rect
+    id: gui.Id
+    /// 0 = hidden, 1 = in place (and a little beyond, while it springs).
+    t: f32
+    /// How far this request has taken the place of the one before, 0..1.
+    turn: f32
+    /// It still waits for an answer; otherwise it is on its way out.
+    live: bool
+    waiting: u64
+    round: u64
+}
+
+priv fn smooth(t: f32) -> f32 {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// Returns the place that the card keeps for itself, and the answer if there is one.
+priv fn paint_scene(mut ui: gui.Ui, c: Scene, mut s: Asked, mut before: Option<Asked>, mut guard: Guard) -> (gui.Rect, Option<mcp.Answer>) {
+    let (full, id) = (c.full, c.id)
+    let w = std.f32.round(std.f32.min(W, full.width() - 48.0))
+    // Room for the requests behind it, too.
+    let most = full.height() - TOP - (if c.waiting > 1 { 14.0 + 2.0 * STACK } else { 18.0 })
+    let plan = Plan.new(mut ui, mut s, w, most, if c.waiting > 1 { .Some(c.waiting) } else { .None })
+    let (h, _) = glass.spring(mut ui, id.with("h").with_n(c.round), plan.h)
+    let stack = ui.animate_value(id.with("stack"), std.num.min(c.waiting.saturating_sub(1), 2).to_f32(), 0.2)
+    let at = gui.pos2(std.f32.round(full.center().x - w / 2.0), full.top() + TOP - (1.0 - c.t) * 30.0)
+    // (Not over the window's lower edge, which resizes it.)
+    let room = gui.vec2(w + 2.0 * MARGIN, std.f32.min(h + 2.0 * MARGIN + stack * STACK, full.bottom() - 7.0 - (at.y - MARGIN)))
+
+    ui.begin_area(id, .Foreground, at.add(-MARGIN, -MARGIN), constrain: false)
+    let alpha = smooth(c.t * 1.25 - 0.05)
+    ui.set_opacity(alpha)
+    // The whole area takes the pointer, so nothing under it does. (Larger than the card: egui helps with clicks that
+    // just miss a button, also with those on the page beside the card.)
+    let (outer, _) = ui.allocate(room.x, room.y, .ClickDrag)
+    if !c.live {
+        ui.disable()
+        ui.set_opacity(alpha)
+    }
+    let card = gui.rect_at(outer.min.add(MARGIN, MARGIN), w, h)
+    for i in [2u64, 1] {
+        let k = std.f32.clamp(stack - (i - 1).to_f32(), 0.0, 1.0)
+        if k > 0.01 { behind(mut ui, card, i, k) }
+    }
+    body(mut ui, card, if s.r.cost is .Permanent(_) { glass.RED } else { ACCENT })
+
+    let come: f32 = 1.0
+    if std.mem.take(mut before) is .Some(b) {
+        let gone = smooth(c.turn * 2.6)
+        let old = Plan.new(mut ui, mut b, w, most, .Some(c.waiting + 1))
+        if begin_part(mut ui, card, alpha * (1.0 - gone)) {
+            ui.disable()
+            ui.set_opacity(alpha * (1.0 - gone))
+            let _ = old.paint(mut ui, card.translate(0.0, -7.0 * gone), mut b, 1.0, false, mut guard)
+            let _ = ui.end_scope()
+        }
+        come = smooth((c.turn - 0.25) / 0.6)
+        before = .Some(move b)
+    }
+    let lit = ui.animate_bool(id.with("lit").with_n(s.r.id), guard.reacts(s.r.id), 0.14)
+    let answer: Option<mcp.Answer> = .None
+    if begin_part(mut ui, card, alpha * come) {
+        answer = plan.paint(mut ui, card.translate(0.0, 9.0 * (1.0 - come)), mut s, lit, c.live, mut guard)
+        let _ = ui.end_scope()
+    }
+    let _ = ui.end_area()
+    // Above the Appearance popover, also when that was clicked last.
+    ui.move_to_top(.Foreground, id)
+    (outer, answer)
+}
+
+/// Starts a part of the card of its own: clipped to the card, and faded. False if it can't be seen; otherwise
+/// `end_scope` ends it.
+priv fn begin_part(mut ui: gui.Ui, card: gui.Rect, alpha: f32) -> bool {
+    if alpha <= 0.004 { return false }
+    ui.begin_scope(card)
+    ui.clip = card.intersect(ui.clip)
+    ui.set_opacity(alpha)
+    true
+}
+
+/// The edge of a request that waits behind the front one.
+priv fn behind(mut ui: gui.Ui, card: gui.Rect, i: u64, k: f32) {
+    let n = i.to_f32()
+    let r = gui.rect(card.min.add(15.0 * n, 40.0), card.max.add(-15.0 * n, STACK * n * k))
+    let fade = ui.fade
+    ui.multiply_opacity(k)
+    glass.shadow(mut ui, r, RADIUS - 3.0, 22, 7, 80)
+    glass.gradient_rrect(mut ui, r, RADIUS - 3.0, gui.rgb(34, 32, 50), if i == 1 { gui.rgb(62, 55, 88) } else { gui.rgb(47, 43, 68) })
+    glass.rim_tinted(mut ui, r, RADIUS - 3.0, 1.1, .Some((ACCENT, 0.35)))
+    ui.fade = fade
+}
+
+/// Much denser glass than the page's panels: nothing from under it may mix with what the user is asked.
+priv fn body(mut ui: gui.Ui, r: gui.Rect, tone: gui.Color) {
+    glass.glow(mut ui, r.shrink(6.0).translate(0.0, 6.0), RADIUS, glass.rgba(tone, 62), 54.0)
+    glass.shadow(mut ui, r, RADIUS, 50, 18, 120)
+    glass.gradient_rrect(mut ui, r, RADIUS, gui.rgba(37, 34, 56, 252), gui.rgba(23, 23, 36, 253))
+    glass.material(mut ui, r, RADIUS, glass.Mat {
+        fill: (16, 6), edge_tint: .Some((tone, 0.34)), band: 18.0, band_strength: 1.25, shadow: .None, spot: 12
+        spill: .Some((r.min.add(PAD + TILE / 2.0, PAD + TILE / 2.0), glass.rgba(ACCENT, 40), r.width() * 0.62))
+    })
+}

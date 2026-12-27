@@ -1,0 +1,252 @@
+/// The window itself: `user32`, `gdi32` and the desktop window manager.
+namespace os
+
+/// Posted to our window by `Waker.wake`: a worker has something new to show.
+pub const WM_WAKE: u32 = 0x8001
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+
+/// `RECT`
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Box4 { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+
+/// `MSG`
+@derive(Copy)
+@repr(C)
+pub struct Message { pub hwnd: u64 = 0, pub id: u32 = 0, pub wparam: u64 = 0, pub lparam: i64 = 0, pub time: u32 = 0, pub at: Point = Point {}, pub private: u32 = 0 }
+
+/// `WNDCLASSEXW`. `class_name` and `menu_name` are addresses of UTF-16 text (`os.pin_wide`).
+@derive(Copy)
+@repr(C)
+pub struct WindowClass {
+    pub size: u32 = 80
+    pub style: u32 = 0
+    pub wnd_proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    pub class_extra: i32 = 0
+    pub window_extra: i32 = 0
+    pub instance: u64 = 0
+    pub icon: u64 = 0
+    pub cursor: u64 = 0
+    pub background: u64 = 0
+    pub menu_name: u64 = 0
+    pub class_name: u64 = 0
+    pub icon_small: u64 = 0
+}
+
+/// `MONITORINFO`
+@derive(Copy)
+@repr(C)
+pub struct MonitorInfo { pub size: u32 = 40, pub monitor: Box4 = Box4 {}, pub work: Box4 = Box4 {}, pub flags: u32 = 0 }
+
+/// `ICONINFO`
+@derive(Copy)
+@repr(C)
+pub struct IconInfo { pub is_icon: i32 = 0, pub x: u32 = 0, pub y: u32 = 0, pub mask: u64 = 0, pub color: u64 = 0 }
+
+/// `BITMAP`
+@derive(Copy)
+@repr(C)
+pub struct Bitmap { pub kind: i32 = 0, pub width: i32 = 0, pub height: i32 = 0, pub stride: i32 = 0, pub planes: u16 = 0, pub bits: u16 = 0, pub data: u64 = 0 }
+
+/// `BITMAPINFO` with a 32-bit, uncompressed header. A negative height is top-down.
+@derive(Copy)
+@repr(C)
+pub struct BitmapHeader {
+    pub size: u32 = 40, pub width: i32 = 0, pub height: i32 = 0, pub planes: u16 = 1, pub bits: u16 = 32
+    pub compression: u32 = 0, pub image_size: u32 = 0, pub ppm_x: i32 = 0, pub ppm_y: i32 = 0, pub used: u32 = 0, pub important: u32 = 0
+    pub palette: u32 = 0
+}
+
+/// `TRACKMOUSEEVENT`
+@derive(Copy)
+@repr(C)
+pub struct TrackMouse { pub size: u32 = 24, pub flags: u32 = 0, pub hwnd: u64 = 0, pub hover_ms: u32 = 0 }
+
+/// `MINMAXINFO`
+@derive(Copy)
+@repr(C)
+pub struct MinMaxInfo { pub reserved: Point = Point {}, pub max_size: Point = Point {}, pub max_at: Point = Point {}, pub min_track: Point = Point {}, pub max_track: Point = Point {} }
+
+/// `WINDOWPLACEMENT`
+@derive(Copy)
+@repr(C)
+pub struct Placement { pub size: u32 = 44, pub flags: u32 = 0, pub show: u32 = 0, pub min_at: Point = Point {}, pub max_at: Point = Point {}, pub normal: Box4 = Box4 {} }
+
+/// `FLASHWINFO`
+@derive(Copy)
+@repr(C)
+pub struct FlashInfo { pub size: u32 = 32, pub hwnd: u64 = 0, pub flags: u32 = 0, pub count: u32 = 0, pub timeout: u32 = 0 }
+
+/// `TOUCHINPUT`: hundredths of a pixel, on the screen.
+@derive(Copy)
+@repr(C)
+pub struct TouchInput {
+    pub x: i32 = 0, pub y: i32 = 0, pub source: u64 = 0, pub id: u32 = 0, pub flags: u32 = 0, pub mask: u32 = 0, pub time: u32 = 0
+    pub extra: u64 = 0, pub w: u32 = 0, pub h: u32 = 0
+}
+
+/// `POINTER_INFO`
+@derive(Copy)
+@repr(C)
+pub struct PointerInfo {
+    pub kind: u32 = 0, pub id: u32 = 0, pub frame: u32 = 0, pub flags: u32 = 0, pub device: u64 = 0, pub target: u64 = 0
+    pub at: Point = Point {}, pub at_himetric: Point = Point {}, pub at_raw: Point = Point {}, pub at_himetric_raw: Point = Point {}
+    pub time: u32 = 0, pub history: u32 = 0, pub data: i32 = 0, pub keys: u32 = 0, pub count: u64 = 0, pub change: i32 = 0
+}
+
+/// `COMPOSITIONFORM`
+@derive(Copy)
+@repr(C)
+pub struct CompositionForm { pub style: u32 = 0, pub at: Point = Point {}, pub area: Box4 = Box4 {} }
+
+/// `CANDIDATEFORM`
+@derive(Copy)
+@repr(C)
+pub struct CandidateForm { pub index: u32 = 0, pub style: u32 = 0, pub at: Point = Point {}, pub area: Box4 = Box4 {} }
+
+pub shareable extern service User {
+    fn register_class(c: WindowClass) -> u16 = "RegisterClassExW"
+    fn create_window(ex_style: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn def_window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW"
+    fn show_window(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn set_window_pos(hwnd: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn set_long(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW"
+    fn get_long(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn is_zoomed(hwnd: u64) -> i32 = "IsZoomed"
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn client_rect(hwnd: u64, mut out: Box4) -> i32 = "GetClientRect"
+    fn window_rect(hwnd: u64, mut out: Box4) -> i32 = "GetWindowRect"
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn dpi_for_window(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn dpi_for_system() -> u32 = "GetDpiForSystem"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn monitor_from_point(at: u64, flags: u32) -> u64 = "MonitorFromPoint"
+    fn monitor_info(monitor: u64, mut out: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn system_metric(index: i32) -> i32 = "GetSystemMetrics"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn invalidate(hwnd: u64, area: Option<Ptr>, erase: i32) -> i32 = "InvalidateRect"
+    fn validate(hwnd: u64, area: Option<Ptr>) -> i32 = "ValidateRect"
+    fn set_dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn monitor_from_rect(area: Box4, flags: u32) -> u64 = "MonitorFromRect"
+    fn enum_monitors(dc: u64, clip: Option<Ptr>, each: std.ffi.CFn<fn(u64, u64, u64, i64) -> i32>, param: i64) -> i32 = "EnumDisplayMonitors"
+    fn placement(hwnd: u64, mut out: Placement) -> i32 = "GetWindowPlacement"
+    fn flash(f: FlashInfo) -> i32 = "FlashWindowEx"
+
+    /// 0 after `post_quit`, -1 for an error. Sleeps until there is a message.
+    fn get_message(mut m: Message, hwnd: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn peek_message(mut m: Message, hwnd: u64, low: u32, high: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn translate_message(m: Message) -> i32 = "TranslateMessage"
+    fn dispatch_message(m: Message) -> i64 = "DispatchMessageW"
+    fn post_message(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW"
+    fn send_message(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW"
+    fn post_quit(code: i32) = "PostQuitMessage"
+    fn wait_messages(n: u32, @ptr handles: [u64], ms: u32, wake_mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+
+    fn load_cursor(instance: u64, id: u64) -> u64 = "LoadCursorW"
+    fn set_cursor(cursor: u64) -> u64 = "SetCursor"
+    fn cursor_pos(mut out: Point) -> i32 = "GetCursorPos"
+    fn screen_to_client(hwnd: u64, mut at: Point) -> i32 = "ScreenToClient"
+    fn client_to_screen(hwnd: u64, mut at: Point) -> i32 = "ClientToScreen"
+    fn set_capture(hwnd: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn track_mouse(mut t: TrackMouse) -> i32 = "TrackMouseEvent"
+    fn key_state(key: i32) -> i16 = "GetKeyState"
+    fn double_click_ms() -> u32 = "GetDoubleClickTime"
+
+    fn keyboard_state(@ptr mut out: [u8]) -> i32 = "GetKeyboardState"
+    fn keyboard_layout(thread: u32) -> u64 = "GetKeyboardLayout"
+    fn map_key(code: u32, how: u32, layout: u64) -> u32 = "MapVirtualKeyExW"
+    fn to_unicode(key: u32, scan: u32, @ptr state: [u8], @ptr mut out: [u16], n: i32, flags: u32, layout: u64) -> i32 = "ToUnicodeEx"
+
+    fn register_touch(hwnd: u64, flags: u32) -> i32 = "RegisterTouchWindow"
+    fn touch_inputs(touch: i64, n: u32, @ptr mut out: [TouchInput], bytes: i32) -> i32 = "GetTouchInputInfo"
+    fn close_touch(touch: i64) -> i32 = "CloseTouchInputHandle"
+    fn pointer_info(id: u32, mut out: PointerInfo) -> i32 = "GetPointerInfo"
+    fn pointer_device_rects(device: u64, mut himetric: Box4, mut pixels: Box4) -> i32 = "GetPointerDeviceRects"
+    fn drag_finish(drop: u64) = "DragFinish"
+
+    // `imm32`: typing Chinese, Japanese and Korean
+    fn ime_context(hwnd: u64) -> u64 = "ImmGetContext"
+    fn ime_release(hwnd: u64, context: u64) -> i32 = "ImmReleaseContext"
+    fn ime_associate(hwnd: u64, context: u64, flags: u32) -> i32 = "ImmAssociateContextEx"
+    fn ime_text(context: u64, what: u32, @ptr mut out: [u16], bytes: u32) -> i32 = "ImmGetCompositionStringW"
+    fn ime_place_text(context: u64, f: CompositionForm) -> i32 = "ImmSetCompositionWindow"
+    fn ime_place_choices(context: u64, f: CandidateForm) -> i32 = "ImmSetCandidateWindow"
+
+    // A timer that is exact to a fraction of a millisecond, for `wait_messages`
+    fn create_timer(security: Option<Ptr>, name: Option<Ptr>, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW"
+    fn set_timer(timer: u64, mut due: i64, period: i32, done: Option<Ptr>, arg: Option<Ptr>, resume: i32) -> i32 = "SetWaitableTimer"
+
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn set_clipboard(format: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn get_clipboard(format: u32) -> u64 = "GetClipboardData"
+    fn has_clipboard(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn global_alloc(flags: u32, bytes: std.ffi.CSize) -> u64 = "GlobalAlloc"
+    fn global_lock(mem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn global_size(mem: u64) -> std.ffi.CSize = "GlobalSize"
+    fn global_free(mem: u64) -> u64 = "GlobalFree"
+
+    fn create_icon(@ptr bits: [u8], bytes: u32, is_icon: i32, version: u32, w: i32, h: i32, flags: u32) -> u64 = "CreateIconFromResourceEx"
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon"
+    fn icon_info(icon: u64, mut out: IconInfo) -> i32 = "GetIconInfo"
+
+    @c_symbol("bloodbox_window_proc") fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("bloodbox_monitor_proc") fn monitor_proc() -> std.ffi.CFn<fn(u64, u64, u64, i64) -> i32>
+}
+
+pub const HWND_TOPMOST: i64 = -1
+pub const HWND_NOTOPMOST: i64 = -2
+pub const SWP_NOSIZE: u32 = 1
+pub const SWP_NOMOVE: u32 = 2
+pub const SWP_NOZORDER: u32 = 4
+pub const SWP_NOACTIVATE: u32 = 0x10
+pub const SWP_FRAMECHANGED: u32 = 0x20
+pub const SW_SHOWNOACTIVATE: i32 = 4
+
+/// `PIXELFORMATDESCRIPTOR`
+@derive(Copy)
+@repr(C)
+pub struct PixelFormat {
+    pub size: u16 = 40, pub version: u16 = 1, pub flags: u32 = 0
+    pub kind: u8 = 0, pub color_bits: u8 = 0, pub skip_a: [u8; 6] = [0; 6], pub alpha_bits: u8 = 0, pub skip_b: [u8; 6] = [0; 6]
+    pub depth_bits: u8 = 0, pub stencil_bits: u8 = 0, pub skip_c: [u8; 3] = [0; 3]
+    pub layer_mask: u32 = 0, pub visible_mask: u32 = 0, pub damage_mask: u32 = 0
+}
+
+pub shareable extern service Gdi {
+    fn choose_pixel_format(dc: u64, f: PixelFormat) -> i32 = "ChoosePixelFormat"
+    fn describe_pixel_format(dc: u64, index: i32, bytes: u32, mut out: PixelFormat) -> i32 = "DescribePixelFormat"
+    fn set_pixel_format(dc: u64, index: i32, f: PixelFormat) -> i32 = "SetPixelFormat"
+    fn swap_buffers(dc: u64) -> i32 = "SwapBuffers"
+    fn create_rect_region(l: i32, t: i32, r: i32, b: i32) -> u64 = "CreateRectRgn"
+    fn create_compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn delete_object(h: u64) -> i32 = "DeleteObject"
+    fn bitmap_info(h: u64, bytes: i32, mut out: Bitmap) -> i32 = "GetObjectW"
+    fn bitmap_bits(dc: u64, bmp: u64, start: u32, lines: u32, @ptr mut out: [u8], mut info: BitmapHeader, usage: u32) -> i32 = "GetDIBits"
+}
+
+/// `DWM_BLURBEHIND`
+@derive(Copy)
+@repr(C)
+pub struct BlurBehind { pub flags: u32 = 0, pub enable: i32 = 0, pub rgn: u64 = 0, pub on_maximized: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct Margins { pub left: i32 = 0, pub right: i32 = 0, pub top: i32 = 0, pub bottom: i32 = 0 }
+
+pub shareable extern service Dwm {
+    fn set_attribute(hwnd: u64, what: u32, mut value: i32, bytes: u32) -> i32 = "DwmSetWindowAttribute"
+    fn extend_frame(hwnd: u64, m: Margins) -> i32 = "DwmExtendFrameIntoClientArea"
+    fn blur_behind(hwnd: u64, b: BlurBehind) -> i32 = "DwmEnableBlurBehindWindow"
+}

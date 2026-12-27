@@ -1,0 +1,227 @@
+/// Windows Storage Sense settings (the user's automatic-cleanup configuration). Port of `src/storage/sense.rs`.
+///
+/// Settings › System › Storage › Storage Sense keeps the user's choices as DWORDs under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy`:
+///
+/// | value          | meaning                                                                          |
+/// |----------------|----------------------------------------------------------------------------------|
+/// | "01"           | Storage Sense on (1) / off (0) ("Automatic user content cleanup")                |
+/// | "2048"         | how often it runs, in days: 1, 7, 30; 0 = during low free disk space             |
+/// | "04"           | delete temporary files that apps aren't using                                    |
+/// | "08" + "256"   | delete Recycle Bin files older than N days (switch + days; 0 days = never)       |
+/// | "32" + "512"   | delete Downloads files not opened for N days (switch + days; 0 days = never)     |
+/// | "02" + "128"   | make unused cloud files online-only after N days (switch + days); every cloud    |
+/// |                | account (OneDrive, iCloud…) also has its own pair in a "Provider!SID!Account" subkey |
+///
+/// Microsoft doesn't document these names; the mapping comes from widely used admin scripts and tutorials and
+/// matches what Settings shows on a real PC (01=1, 2048=0, 04=1, 08=1/256=30, 32=0/512=0, 02=1/128=30 ⇔ "on,
+/// when space is low, temp files on, Recycle Bin 30 days, Downloads never, cloud 30 days"). Other values ("1024",
+/// "CloudfilePolicyConsent", "StoragePoliciesLastTrigger"…) are Windows' own bookkeeping and are never written.
+///
+/// Organizations enforce Storage Sense through `HKLM\SOFTWARE\Policies\Microsoft\Windows\StorageSense`
+/// (StorageSense.admx / Policy CSP "Storage"). When any of those values exist the settings are reported as managed,
+/// the effective (enforced) values are shown, and the app refuses to write.
+namespace storage.sense
+
+priv const USER_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\StorageSense\\Parameters\\StoragePolicy"
+priv const POLICY_KEY: str = "SOFTWARE\\Policies\\Microsoft\\Windows\\StorageSense"
+
+priv const ENABLED: str = "01"
+priv const CLOUD_ON: str = "02"
+priv const TEMP_ON: str = "04"
+priv const RECYCLE_ON: str = "08"
+priv const DOWNLOADS_ON: str = "32"
+priv const CLOUD_DAYS: str = "128"
+priv const RECYCLE_DAYS: str = "256"
+priv const DOWNLOADS_DAYS: str = "512"
+priv const CADENCE: str = "2048"
+
+/// Every user value the app reads (and the only ones it may write).
+priv const USER_VALUES: [str; 9] = [ENABLED, CADENCE, TEMP_ON, RECYCLE_ON, RECYCLE_DAYS, DOWNLOADS_ON, DOWNLOADS_DAYS, CLOUD_ON, CLOUD_DAYS]
+
+priv const POL_ALLOW: str = "AllowStorageSenseGlobal"
+priv const POL_CADENCE: str = "ConfigStorageSenseGlobalCadence"
+priv const POL_TEMP: str = "AllowStorageSenseTemporaryFilesCleanup"
+priv const POL_RECYCLE: str = "ConfigStorageSenseRecycleBinCleanupThreshold"
+priv const POL_DOWNLOADS: str = "ConfigStorageSenseDownloadsCleanupThreshold"
+priv const POL_CLOUD: str = "ConfigStorageSenseCloudContentDehydrationThreshold"
+priv const POLICY_VALUES: [str; 6] = [POL_ALLOW, POL_CADENCE, POL_TEMP, POL_RECYCLE, POL_DOWNLOADS, POL_CLOUD]
+
+/// Longest threshold Windows accepts (days).
+priv const MAX_DAYS: u32 = 365
+
+priv const RRF_RT_REG_DWORD: u32 = 0x10
+priv const REG_DWORD: u32 = 4
+priv const KEY_SET_VALUE: u32 = 2
+
+/// None when the key or value doesn't exist (or isn't a DWORD); Windows' error when it can't be read.
+priv fn get_dword(root: u64, key: str, name: str) -> Result<Option<u32>, i32> needs { os.Host } {
+    let data: [u8; 4] = [0; 4]
+    let kind: u32 = 0
+    let bytes: u32 = 4
+    match os.Registry.get_value(root, os.wide(key), os.wide(name), RRF_RT_REG_DWORD, mut kind, mut data, mut bytes) {
+        0 => .Ok(.Some(std.bytes.load_u32_le(data, 0)))
+        // Not found (key or value), or a value of another type.
+        2 | 3 | 1630 => .Ok(.None)
+        e => .Err(e)
+    }
+}
+
+/// Raw registry state, as (name, number): user values, enforced policy values, and the first read error.
+priv struct Raw { user: Vec<(str, u32)> = [], policy: Vec<(str, u32)> = [], error: Option<i32> = .None }
+
+priv fn read_raw() -> Raw needs { os.Host } {
+    let raw = Raw {}
+    for name in USER_VALUES {
+        match get_dword(os.HKEY_CURRENT_USER, USER_KEY, name) {
+            .Ok(.Some(v)) => { raw.user.push((name.clone(), v)) }
+            .Ok(.None) => {}
+            .Err(e) => { if raw.error is .None { raw.error = .Some(e) } }
+        }
+    }
+    // No global cloud setting yet: use the first cloud account's.
+    if find(raw.user, CLOUD_ON) is .None {
+        let subs = cloud_subkeys()
+        if !subs.is_empty() {
+            let key = "$USER_KEY\\${subs[0]}"
+            for name in [CLOUD_ON, CLOUD_DAYS] {
+                if get_dword(os.HKEY_CURRENT_USER, key, name) is .Ok(.Some(v)) { raw.user.push((name.clone(), v)) }
+            }
+        }
+    }
+    for name in POLICY_VALUES {
+        if get_dword(os.HKEY_LOCAL_MACHINE, POLICY_KEY, name) is .Ok(.Some(v)) { raw.policy.push((name.clone(), v)) }
+    }
+    raw
+}
+
+/// Per-cloud-account subkeys ("OneDrive!S-1-5-21-…!Personal|…", "iCloudDrive!…").
+priv fn cloud_subkeys() -> Vec<str> needs { os.Host } {
+    let keys = storage.actions.reg_subkeys(os.HKEY_CURRENT_USER, USER_KEY)
+    keys.retain { k => k.contains("!") }
+    keys
+}
+
+priv fn find(values: [(str, u32)], name: str) -> Option<u32> {
+    for v in values { if v.0 == name { return .Some(v.1) } }
+    .None
+}
+
+/// Effective settings from raw values. Defaults are Windows' own when a value was never written.
+priv fn interpret(raw: Raw) -> storage.StorageSense {
+    let s = storage.StorageSense {
+        available: raw.error is .None
+        managed: !raw.policy.is_empty()
+        enabled: (find(raw.user, ENABLED) ?? 0) != 0
+        cadence_days: find(raw.user, CADENCE) ?? 0
+        delete_temp_files: (find(raw.user, TEMP_ON) ?? 1) != 0
+        recycle_bin_days: days(raw, RECYCLE_ON, RECYCLE_DAYS, 1, 30)
+        downloads_days: days(raw, DOWNLOADS_ON, DOWNLOADS_DAYS, 0, 0)
+        cloud_days: days(raw, CLOUD_ON, CLOUD_DAYS, 0, 0)
+    }
+    if raw.error is .Some(e) { s.error = .Some("Storage Sense settings couldn't be read (error $e).") }
+    let allow = find(raw.policy, POL_ALLOW)
+    // Turned off by policy: the other policies have no effect.
+    if allow == .Some(0) { s.enabled = false; return s }
+    if allow is .Some(_) { s.enabled = true }
+    if find(raw.policy, POL_CADENCE) is .Some(v) { s.cadence_days = v }
+    if find(raw.policy, POL_TEMP) is .Some(v) { s.delete_temp_files = v != 0 }
+    if find(raw.policy, POL_RECYCLE) is .Some(v) { s.recycle_bin_days = std.num.min(v, MAX_DAYS) }
+    if find(raw.policy, POL_DOWNLOADS) is .Some(v) { s.downloads_days = std.num.min(v, MAX_DAYS) }
+    if find(raw.policy, POL_CLOUD) is .Some(v) { s.cloud_days = std.num.min(v, MAX_DAYS) }
+    s
+}
+
+/// A switch and its number of days as one number: 0 = never.
+priv fn days(raw: Raw, on: str, count: str, on_default: u32, count_default: u32) -> u32 {
+    if (find(raw.user, on) ?? on_default) != 0 { std.num.min(find(raw.user, count) ?? count_default, MAX_DAYS) } else { 0 }
+}
+
+pub fn read() -> storage.StorageSense needs { os.Host } { interpret(read_raw()) }
+
+priv fn switch(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// Registry writes that turn `cur` into `new`: (top-level values, cloud pair for every cloud account if
+/// changed). Only what changed is written; a "never" choice writes the switch off and 0 days, like Settings does.
+priv fn changes(cur: storage.StorageSense, new: storage.StorageSense) -> (Vec<(str, u32)>, Vec<(str, u32)>) {
+    let top: Vec<(str, u32)> = []
+    if new.enabled != cur.enabled { top.push((ENABLED, switch(new.enabled))) }
+    if new.cadence_days != cur.cadence_days { top.push((CADENCE, new.cadence_days)) }
+    if new.delete_temp_files != cur.delete_temp_files { top.push((TEMP_ON, switch(new.delete_temp_files))) }
+    if new.recycle_bin_days != cur.recycle_bin_days {
+        top.push((RECYCLE_ON, switch(new.recycle_bin_days > 0)))
+        top.push((RECYCLE_DAYS, new.recycle_bin_days))
+    }
+    if new.downloads_days != cur.downloads_days {
+        top.push((DOWNLOADS_ON, switch(new.downloads_days > 0)))
+        top.push((DOWNLOADS_DAYS, new.downloads_days))
+    }
+    if new.cloud_days == cur.cloud_days { return (top, []) }
+    let cloud: Vec<(str, u32)> = [(CLOUD_ON, switch(new.cloud_days > 0)), (CLOUD_DAYS, new.cloud_days)]
+    for v in cloud { top.push(v.clone()) }
+    (top, cloud)
+}
+
+/// Writes DWORD values under HKCU\`key` (creating the key if needed). Only names from USER_VALUES.
+priv fn write_values(key: str, values: [(str, u32)]) -> Result<(), str> needs { os.Host } {
+    if values.len() == 0 { return .Ok(()) }
+    let h: u64 = 0
+    let how: u32 = 0
+    let r = os.Registry.create(os.HKEY_CURRENT_USER, os.wide(key), 0, .None, 0, KEY_SET_VALUE | os.KEY_QUERY_VALUE, .None, mut h, mut how)
+    if r != 0 { return .Err("Couldn't open the Storage Sense settings (error $r).") }
+    defer { let _ = os.Registry.close(h) }
+    for (name, value) in values {
+        if !is_ours(name) { continue }
+        let bytes: [u8; 4] = [0; 4]
+        std.bytes.store_u32_le_slice(mut bytes, 0, value)
+        let r = os.Registry.set_value(h, os.wide(name), 0, REG_DWORD, bytes, 4)
+        if r != 0 { return .Err("Couldn't save the Storage Sense settings (error $r).") }
+    }
+    .Ok(())
+}
+
+priv fn is_ours(name: str) -> bool {
+    for n in USER_VALUES { if n == name { return true } }
+    false
+}
+
+/// `cur` with the settings the user changed between `base` and `new` (and only those) taken from `new`.
+/// Everything else keeps `cur`'s value, so a change made meanwhile in Windows Settings isn't reverted.
+priv fn rebase(cur: storage.StorageSense, base: storage.StorageSense, new: storage.StorageSense) -> storage.StorageSense {
+    let out = cur.clone()
+    if new.enabled != base.enabled { out.enabled = new.enabled }
+    if new.cadence_days != base.cadence_days { out.cadence_days = new.cadence_days }
+    if new.delete_temp_files != base.delete_temp_files { out.delete_temp_files = new.delete_temp_files }
+    if new.recycle_bin_days != base.recycle_bin_days { out.recycle_bin_days = new.recycle_bin_days }
+    if new.downloads_days != base.downloads_days { out.downloads_days = new.downloads_days }
+    if new.cloud_days != base.cloud_days { out.cloud_days = new.cloud_days }
+    out
+}
+
+/// Write the user's Storage Sense changes: `base` is the settings as last read (what the user saw) and `new`
+/// the same with the user's edits. Only the settings that differ between the two are written, on top of a
+/// fresh read. Refuses when Storage Sense is managed by policy.
+pub fn write(base: storage.StorageSense, new: storage.StorageSense) -> Result<(), str> needs { os.Host } {
+    let cur = read()
+    if cur.managed { return .Err("Storage Sense is managed by your organization, so it can't be changed here.") }
+    if !cur.available { return .Err(cur.error.clone() ?? "Storage Sense settings couldn't be read.") }
+    let want = rebase(cur, base, new)
+    let (top, cloud) = changes(cur, want)
+    if top.is_empty() { return .Ok(()) }
+    // Only values that are about to be written need to be valid.
+    if want.cadence_days != cur.cadence_days && !(want.cadence_days == 0 || want.cadence_days == 1 || want.cadence_days == 7 || want.cadence_days == 30) {
+        return .Err("Storage Sense can run every day, week or month, or when disk space is low.")
+    }
+    for (name, n) in top {
+        if (name == RECYCLE_DAYS || name == DOWNLOADS_DAYS || name == CLOUD_DAYS) && n > MAX_DAYS { return .Err("Choose $MAX_DAYS days or fewer.") }
+    }
+    if write_values(USER_KEY, top) is .Err(e) { return .Err(e.clone()) }
+    if !cloud.is_empty() {
+        for sub in cloud_subkeys() {
+            if write_values("$USER_KEY\\$sub", cloud) is .Err(e) { return .Err(e.clone()) }
+        }
+    }
+    // Kept if every value written reads back as written (others may change meanwhile; they aren't ours).
+    let after = read()
+    if rebase(after, cur, want) == after { .Ok(()) } else { .Err("Windows didn't keep the new Storage Sense settings.") }
+}

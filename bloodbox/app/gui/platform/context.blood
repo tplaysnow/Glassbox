@@ -1,0 +1,62 @@
+/// An OpenGL context for the window, made exactly as glutin 0.32 makes it for eframe: same questions to the driver,
+/// same pixel format, same profile. The format matters, as it decides whether the desktop shows through the glass.
+namespace gui.platform
+
+/// `WGL_*_ARB` pairs: 8 bits per channel, no depth or stencil, double-buffered RGBA for a window with transparency.
+priv const WANTED: [i32; 23] = [
+    0x2015, 8, 0x2017, 8, 0x2019, 8, 0x201B, 8, 0x2022, 0, 0x2023, 0, 0x2010, 1, 0x2011, 1, 0x2013, 0x202B, 0x2001, 1, 0x200A, 1, 0
+]
+
+/// Core profile, version 3.3.
+priv const PROFILE: [i32; 7] = [0x9126, 1, 0x2091, 3, 0x2092, 3, 0]
+
+/// `PFD_DOUBLEBUFFER | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL`
+priv const DRAWABLE: u32 = 0x25
+
+/// Loads the graphics driver, which takes longer than anything else in the program's start: asking about any
+/// drawing surface does it. The thread that draws does this while others make the window and take the first samples.
+/// (A thread of its own for the driver costs 4 MB of the driver's memory for good, and a context handed over from
+/// one costs NVIDIA's another 90 ms.)
+pub fn load_driver() needs { os.Host } {
+    let screen = os.User.get_dc(0)
+    let _ = os.Gdi.choose_pixel_format(screen, simple_format())
+    let _ = os.User.release_dc(0, screen)
+}
+
+priv fn simple_format() -> os.PixelFormat { os.PixelFormat { flags: DRAWABLE, color_bits: 24, alpha_bits: 8, depth_bits: 24, stencil_bits: 8 } }
+
+/// Makes the context for `hwnd`, whose class is `class`, for this thread, and prepares it for frames.
+/// `.None`: no usable OpenGL.
+pub fn make_painter(hwnd: u64, class: str) -> Option<Painter> needs { os.Host } {
+    // The functions that can ask for a format exist only while some context is current, and a window's format can be
+    // set only once: a second, invisible window lends itself for that.
+    let helper = os.User.create_window(0x4_0000, os.wide(class), os.wide(""), 0x8600_0000, 0, 0, 1, 1, 0, 0, os.Kernel.module_handle(.None), 0)
+    let helper_dc = os.User.get_dc(helper)
+    let simple = simple_format()
+    let _ = os.Gdi.set_pixel_format(helper_dc, os.Gdi.choose_pixel_format(helper_dc, simple), simple)
+    let first = os.Gl.create_context(helper_dc)
+    let _ = os.Gl.make_current(helper_dc, first)
+    let choose = os.Gl.proc(c"wglChoosePixelFormatARB")
+    let create = os.Gl.proc(c"wglCreateContextAttribsARB")
+    let _ = os.Gl.make_current(0, 0)
+    if first != 0 { let _ = os.Gl.delete_context(first) }
+    let _ = os.User.release_dc(helper, helper_dc)
+    let _ = os.User.destroy_window(helper)
+
+    let dc = os.User.get_dc(hwnd)
+    let format: i32 = 0
+    if choose != 0 {
+        let n: u32 = 0
+        if os.GlCall.choose_format(choose, dc, WANTED, 0, 1, mut format, mut n) == 0 || n == 0 { return .None }
+    } else {
+        format = os.Gdi.choose_pixel_format(dc, os.PixelFormat { flags: DRAWABLE, color_bits: 24, alpha_bits: 8 })
+    }
+    if os.Gdi.set_pixel_format(dc, format, os.PixelFormat {}) == 0 { return .None }
+    let context = if create != 0 { os.GlCall.context_with(create, dc, 0, PROFILE) } else { os.Gl.create_context(dc) }
+    if context == 0 { return .None }
+    let p = Painter { dc, context }
+    if os.Gl.make_current(dc, context) != 0 && p.prepare() { return .Some(p) }
+    let _ = os.Gl.make_current(0, 0)
+    let _ = os.Gl.delete_context(context)
+    .None
+}

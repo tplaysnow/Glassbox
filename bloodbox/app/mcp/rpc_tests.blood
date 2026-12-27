@@ -1,0 +1,215 @@
+/// Port of the tests in src/mcp/rpc.rs.
+namespace mcp.rpc
+
+priv fn json(text: str) -> mcp.json.Json {
+    let j = mcp.json.parse(text)
+    assert j.is_ok()
+    j.ok() ?? mcp.json.Json.Null
+}
+
+priv fn ask(text: str, headers: Option<view mcp.http.Headers>) -> Answer needs { os.Host } {
+    handle(json(text), headers) { move c => mcp.tool.ok(.Obj([("ran", .Str(c.tool.name.clone())), ("for", .Str(c.client.clone()))])) }
+}
+
+priv fn body(a: Answer) -> (u16, mcp.json.Json) {
+    mcp.must(if a is .Message { status, body, .. } { .Some((status, body.clone())) } else { .None })
+}
+
+priv fn code(a: Answer) -> (u16, i64) {
+    let (s, b) = body(a)
+    (s, if b.at("error", "code") is .Some(c) { c.as_i64() ?? 0 } else { 0 })
+}
+
+/// The text under result → key.
+priv fn result(b: mcp.json.Json, key: str) -> str { if b.get("result") is .Some(r) { r.str_at(key) ?? "" } else { "" } }
+
+priv fn deep(b: mcp.json.Json, keys: Vec<str>) -> Option<mcp.json.Json> {
+    let j = b.clone()
+    for k in keys {
+        let next: Option<mcp.json.Json> = if j.get(k) is .Some(v) { .Some(v.to_owned()) } else { .None }
+        let .Some(n) = next else { return .None }
+        j = move n
+    }
+    .Some(move j)
+}
+
+/// A request of the current revision, as sent on stdio.
+priv fn modern(method: str, params: str) -> str {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"opencode\",\"version\":\"2\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    let sep = if params == "" { "" } else { "," }
+    "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"method\":\"$method\",\"params\":{$params$sep$meta}}"
+}
+
+test "older apps shake hands" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let all: [(str, str); 4] = [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("1999-01-01", "2025-11-25"), ("2026-07-28", "2025-11-25")]
+        for (asked, got) in all {
+            let t = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$asked\",\"capabilities\":{},\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"2\"}}}"
+            let .Message { status, body, session: .Some(s) } = ask(t, .None) else { assert false; return }
+            assert status == 200 && result(body, "protocolVersion") == got
+            assert deep(body, ["result", "serverInfo", "name"]) == .Some(mcp.json.Json.Str("bloodbox"))
+            assert body.at("result", "resultType") is .None
+            // The session id carries the name and is safe in a header.
+            for i in 0..s.len() { assert s.byte(i) >= 0x21 && s.byte(i) < 0x7F }
+            assert session_name(s) == .Some("Claude Code")
+        }
+        // Afterwards its calls are known by the session, with or without a version header.
+        let h = mcp.http.Headers.of([("mcp-session-id", session_for("Claude Code")), ("mcp-protocol-version", "2025-06-18")])
+        let (st, b) = body(ask("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_overview\"}}", .Some(h)))
+        assert st == 200 && deep(b, ["result", "structuredContent", "for"]) == .Some(mcp.json.Json.Str("Claude Code"))
+        assert b.at("result", "isError") == .Some(mcp.json.Json.Bool(false))
+        assert ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .None) is .Accepted
+        let .Cancel(id) = ask("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":5}}", .None) else { assert false; return }
+        assert id == .Int(5)
+        assert body(ask("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}", .None)).1.get("result") == .Some(mcp.json.obj())
+        assert code(ask("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"logging/setLevel\"}", .None)) == (200, NO_METHOD)
+        let odd = mcp.http.Headers.of([("mcp-protocol-version", "2099-01-01")])
+        assert code(ask("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}", .Some(odd))) == (400, BAD_VERSION)
+    } }
+}
+
+test "current apps need no handshake" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (st, b) = body(ask(modern("server/discover", ""), .None))
+        assert st == 200
+        let .Some(.Arr(all)) = deep(b, ["result", "supportedVersions"]) else { assert false; return }
+        assert all[0] == .Str(MODERN)
+        assert result(b, "resultType") == "complete"
+        assert b.at("result", "ttlMs") is .Some(_) && deep(b, ["result", "_meta", SERVER_KEY, "name"]) is .Some(_)
+        let (_, b) = body(ask(modern("tools/call", "\"name\":\"get_overview\",\"arguments\":{}"), .None))
+        assert deep(b, ["result", "structuredContent", "for"]) == .Some(mcp.json.Json.Str("OpenCode"))
+        assert b.str_at("id") == .Some("a1")
+        assert code(ask(modern("ping", ""), .None)) == (404, NO_METHOD)
+        assert code(ask(modern("tools/call", "\"name\":\"nope\""), .None)) == (400, BAD_PARAMS)
+        assert code(ask(modern("tools/list", "").replace("2026-07-28", "2031-01-01"), .None)) == (400, BAD_VERSION)
+        assert code(ask(modern("tools/list", "").replace("clientCapabilities", "x"), .None)) == (400, BAD_PARAMS)
+        // The probe of an app that forgot to say its version.
+        assert code(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}", .None)) == (400, BAD_PARAMS)
+        let .Listen { ack, end } = ask(modern("subscriptions/listen", "\"notifications\":{\"toolsListChanged\":true}"), .None) else { assert false; return }
+        assert deep(ack, ["params", "_meta", SUB_KEY]) == .Some(mcp.json.Json.Str("a1"))
+        assert ack.at("params", "notifications") == .Some(mcp.json.obj())
+        assert end.str_at("id") == .Some("a1")
+    } }
+}
+
+priv fn with(call: str, list: Vec<(str, str)>) -> (u16, i64) needs { os.Host } { code(ask(call, .Some(mcp.http.Headers.of(list)))) }
+
+test "headers must agree with the message" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let call = modern("tools/call", "\"name\":\"get_overview\",\"arguments\":{}")
+        let v: (str, str) = ("mcp-protocol-version", MODERN)
+        let m: (str, str) = ("mcp-method", "tools/call")
+        let n: (str, str) = ("mcp-name", "get_overview")
+        assert with(call, [v.clone(), m.clone(), n.clone()]) == (200, 0)
+        assert with(call, [v.clone(), m.clone(), ("mcp-name", "=?base64?Z2V0X292ZXJ2aWV3?=")]) == (200, 0)
+        let bad: Vec<Vec<(str, str)>> = [
+            [v.clone(), m.clone()]
+            [m.clone(), n.clone()]
+            [v.clone(), n.clone()]
+            [v.clone(), m.clone(), ("mcp-name", "end_process")]
+            [v.clone(), ("mcp-method", "tools/list"), n.clone()]
+            [("mcp-protocol-version", "2025-11-25"), m.clone(), n.clone()]
+            [v.clone(), m.clone(), ("mcp-name", "=?base64?%%?=")]
+            [v.clone(), m.clone(), ("mcp-name", "=?base64?=")]
+        ]
+        for b in bad { assert with(call, b) == (400, HEADER_MISMATCH) }
+        // The current version in the header but nothing in the message.
+        let bare = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+        assert code(ask(bare, .Some(mcp.http.Headers.of([v.clone(), ("mcp-method", "tools/list")])))) == (400, BAD_PARAMS)
+        // What the bridge sends passes these checks, also for names that don't fit a header.
+        let texts: Vec<str> = [call.clone(), modern("resources/read", "\"uri\":\"bloodbox://überblick x\""), modern("tools/list", "")]
+        for text in texts {
+            let msg = json(text)
+            let list: Vec<(str, str)> = []
+            for l in mcp.lines(headers_for(msg, .None)) {
+                let .Some((k, value)) = mcp.cut(l, ':') else { assert false; return }
+                list.push((move k, mcp.trim(value)))
+            }
+            let (_, c) = code(handle(msg, .Some(mcp.http.Headers.of(list))) { move _c => .Err("x") })
+            assert c != HEADER_MISMATCH
+        }
+    } }
+}
+
+test "mistakes in a call reach the ai" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (st, b) = body(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_process\",\"arguments\":{\"pid\":\"x\"}}}", .None))
+        assert st == 200 && b.at("result", "isError") == .Some(mcp.json.Json.Bool(true))
+        let .Some(.Arr(content)) = deep(b, ["result", "content"]) else { assert false; return }
+        assert (content[0].str_at("text") ?? "").contains("whole number")
+    } }
+}
+
+test "nonsense is refused" {
+    provide { std.Unsafe } { provide { os.Host } {
+        for t in ["1", "[]", "{}", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":1}", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}"] {
+            assert code(ask(t, .None)) == (400, BAD_REQUEST)
+        }
+        // Responses to things we never ask are taken quietly.
+        assert ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", .None) is .Accepted
+    } }
+}
+
+priv fn called(j: str) -> Option<str> {
+    let j = json(j)
+    client_name(.Some(j))
+}
+
+test "names are made presentable" {
+    assert called("{\"name\":\"claude-code\"}") == .Some("Claude Code")
+    assert called("{\"name\":\"my-agent\",\"title\":\"My Agent\"}") == .Some("My Agent")
+    assert called("{\"name\":\"evil\\u202Egnp.exe\\n\\u0007\"}") == .Some("evilgnp.exe")
+    let long = called("{\"name\":\"${"x".repeat(500)}\"}") ?? ""
+    let n: u64 = 0
+    for _ in long.chars() { n += 1 }
+    assert n == 40
+    assert called("{\"name\":\"  \"}") is .None && called("{}") is .None && client_name(.None) is .None
+    assert session_name("not a session") is .None && session_name("") is .None
+}
+
+/// Any message, whole, cut off or put together at random, gets an answer.
+test "random messages never trap" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let d = mcp.json.Dice { seed: 4527 }
+        let names: Vec<str> = [
+            "initialize", "ping", "tools/list", "tools/call", "resources/read", "resources/list", "prompts/get", "prompts/list", "server/discover", "subscriptions/listen", "notifications/cancelled", "nope", ""
+        ]
+        let values: Vec<str> = [
+            "null", "1", "-9223372036854775808", "1e400", "\"\"", "\"get_overview\"", "\"end_process\"", "\"bloodbox://overview\"", "[]", "{}", "[1,{}]", "true", "\"2026-07-28\"", "\"2025-06-18\""
+            "{\"what\":\"x\",\"reason\":7}", "{\"pid\":99999999999999999999}", "{\"requestId\":{}}", "{\"name\":\"\\u202e\"}", "{\"progressToken\":[]}"
+            "{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}", "{\"io.modelcontextprotocol/protocolVersion\":5}"
+        ]
+        let keys: Vec<str> = ["name", "uri", "arguments", "_meta", "clientInfo", "protocolVersion", "requestId", "x"]
+        let messages: u64 = 0
+        for _ in 0..6000u64 {
+            let params: str = ""
+            for i in 0..d.below(5) { params.push("${if i > 0 { "," } else { "" }}\"${keys[d.below(keys.len())]}\":${values[d.below(values.len())]}") }
+            let id = if d.below(5) == 0 { values[d.below(values.len())] } else { "3" }
+            let text = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"${names[d.below(names.len())]}\",\"params\":${if d.below(8) == 0 { values[d.below(values.len())] } else { "{$params}" }}}"
+            let .Ok(msg) = mcp.json.parse(text) else { continue }
+            let list: Vec<(str, str)> = []
+            for l in mcp.lines(headers_for(msg, .None)) { if mcp.cut(l, ':') is .Some((k, v)) { list.push((move k, mcp.trim(v))) } }
+            if d.below(3) == 0 { list.push(("mcp-session-id", values[d.below(values.len())].clone())) }
+            let h = mcp.http.Headers.of(list)
+            for with in [true, false] {
+                let a = handle(msg, if with { .Some(h) } else { .None }) { move c => if c.client == "" { .Err("") } else { mcp.tool.ok(.Bool(true)) } }
+                if a is .Message { body, .. } {
+                    messages += 1
+                    assert body.str_at("jsonrpc") == .Some("2.0")
+                }
+            }
+        }
+        assert messages > 6000
+        for _ in 0..20_000u64 {
+            let b: Vec<u8> = [(d.next() & 0xFF).to_u8() for _ in 0..d.below(30)]
+            let text = std.text.from_utf8_lossy(b)
+            let _ = session_name(text)
+            let _ = header_text("=?base64?$text?=")
+            let _ = header_text(text)
+            let _ = mcp.base64.decode(text)
+            let _ = mcp.Prefs.parse("key=${"0".repeat(48)}\nport=$text\n$text=1")
+            let _ = mcp.plain(text, d.below(9))
+            let _ = mcp.trim(text)
+        }
+    } }
+}

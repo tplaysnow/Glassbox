@@ -1,0 +1,107 @@
+namespace collector
+
+/// One look at the processes that run now, with their names and owners but without rates.
+pub fn look() -> Snapshot needs { os.Host } {
+    let (t, ids, raws) = (Table {}, Identities {}, Vec.new<Raw>())
+    assert take_sample(mut t, mut raws)
+    let s = Snapshot {}
+    for r in raws {
+        let id = identify(mut ids, r)
+        let p = named_proc(mut id)
+        p.pid = r.pid
+        p.create = r.create
+        p.start_time = unix_secs(r.create)
+        p.ppid = if r.ppid != 0 { .Some(r.ppid) } else { .None }
+        s.procs.push(move p)
+    }
+    s
+}
+
+fn spawn_own() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ping")
+    cmd.args = ["-n", "30", "127.0.0.1"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+fn raw_of(raws: [Raw], pid: u32) -> Option<Raw> {
+    for r in raws { if r.pid == pid { return .Some(r) } }
+    .None
+}
+
+/// The CreateTime the sampler records is exactly what GetProcessTimes reports, so `win.kill`'s identity check
+/// matches a live process exactly.
+test "sampled create time matches get process times" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_own()?
+        let (t, raws) = (Table {}, Vec.new<Raw>())
+        assert read_whole(mut t, mut raws)
+        let r = raw_of(raws, child.pid()) ?? Raw {}
+        let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, child.pid())
+        let (c, x, k, u) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+        assert os.Kernel.process_times(h, mut c, mut x, mut k, mut u) != 0
+        let _ = os.Kernel.close(h)
+        std.sys.IoChild.abort(move child)
+        assert r.create == c.ticks() && win.same_create(c.ticks(), r.create)
+    } }
+}
+
+test "who started whom" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_own()?
+        let (parent, program) = (parent_pid(child.pid()), program_of(child.pid()))
+        std.sys.IoChild.abort(move child)
+        assert parent == .Some(os.Kernel.current_process_id())
+        assert std.text.lower(program ?? "").ends_with("\\ping.exe")
+        assert parent_pid(0) is .None
+    } }
+}
+
+test "asking one by one finds the same processes with the same numbers" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_own()?
+        let (t, whole, one) = (Table {}, Vec.new<Raw>(), Vec.new<Raw>())
+        assert read_whole(mut t, mut whole)
+        read_one_by_one(mut t, mut one)
+        let (a, b) = (raw_of(whole, child.pid()) ?? Raw {}, raw_of(one, child.pid()) ?? Raw {})
+        let name = text_at(b.name_at, b.name_n)
+        std.sys.IoChild.abort(move child)
+        assert name == "PING.EXE" && a.pid == b.pid && a.ppid == b.ppid
+        assert a.create / TICKS_PER_SEC * TICKS_PER_SEC == b.create && win.same_create(a.create, b.create)
+        assert b.cpu >= 0 && b.mem > 0
+        // Processes come and go, but not many between two looks.
+        let both: u64 = 0
+        for r in one { if raw_of(whole, r.pid) is .Some(w) { if w.ppid == r.ppid { both += 1 } } }
+        assert both * 100 >= whole.len() * 90
+    } }
+}
+
+test "a broken table is refused" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (t, out) = (Table {}, Vec.new<Raw>())
+        table_grow(mut t, 4096)
+        // Ten entries in a chain; the last one is the System process.
+        for i in 0u64..10 {
+            let e = t.at + i * 256
+            os.store_u32(e, if i < 9 { 256 } else { 0 })
+            os.store_u64(e + OFF_PID, if i == 9 { 4 } else { 100 + i })
+            os.store_u64(e + OFF_READ_BYTES, std.u64.MAX) // below zero, as Windows writes it
+        }
+        assert parse(t, 2560, mut out) && out.len() == 10 && out[0].read == 0 && out[0].name_n == 0
+        out.clear()
+        assert !parse(t, 2560 - 256 + ENTRY_MIN - 1, mut out)
+        // Without the System process it isn't a process table.
+        os.store_u64(t.at + 9 * 256 + OFF_PID, 5)
+        out.clear()
+        assert !parse(t, 2560, mut out)
+        // A name that points outside the buffer is no name.
+        os.store_u64(t.at + 9 * 256 + OFF_PID, 4)
+        os.store_u16(t.at + OFF_NAME_LEN, 20)
+        os.store_u64(t.at + OFF_NAME_PTR, t.at + 2550)
+        out.clear()
+        assert parse(t, 2560, mut out) && out[0].name_n == 0
+        os.store_u64(t.at + OFF_NAME_PTR, t.at + 2540)
+        out.clear()
+        assert parse(t, 2560, mut out) && out[0].name_n == 10
+        os.free(t.at)
+    } }
+}

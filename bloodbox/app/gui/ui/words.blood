@@ -1,0 +1,310 @@
+/// Where words begin and end, for double clicks and Ctrl + arrows. Port of egui's
+/// text_selection/text_cursor_state.rs and of the forward half of unicode-segmentation's word.rs (UAX #29,
+/// Unicode 18, MIT). Cursors count characters.
+namespace gui
+
+/// What a character does at the edge of a word.
+@derive(Copy, Eq)
+priv enum WordClass {
+    Letter, Extend, Joiner, Format, Hebrew, Katakana, MidLetter, MidNum, MidNumLet, Newline, Numeric, Flag, Space
+    Zwj, Emoji, EmojiLetter, Cr, Lf, DoubleQuote, SingleQuote, Other
+}
+
+/// The classes in the order of the table's numbers.
+priv const CLASSES: [WordClass; 16] = [
+    .Letter, .Extend, .Joiner, .Format, .Hebrew, .Katakana, .MidLetter, .MidNum, .MidNumLet, .Newline, .Numeric, .Flag, .Space,
+    .Zwj, .Emoji, .EmojiLetter,
+]
+
+priv fn varint(table: [u8], at: u64) -> (u32, u64) {
+    let v: u32 = 0
+    let shift: u32 = 0
+    let i = at
+    while true {
+        let b = table[i].to_u32()
+        i += 1
+        v = v | ((b & 127) << shift)
+        if b < 128 { break }
+        shift += 7
+    }
+    (v, i)
+}
+
+priv fn word_class(c: u32) -> WordClass {
+    if c < 128 {
+        let b = c.to_u8()
+        if b >= '0' && b <= '9' { return .Numeric }
+        if (b | 32) >= 'a' && (b | 32) <= 'z' { return .Letter }
+        return match b { '_' => .Joiner, ' ' => .Space, '.' => .MidNumLet, ',' | ';' => .MidNum, ':' => .MidLetter, '"' => .DoubleQuote, '\'' => .SingleQuote, 10 => .Lf, 13 => .Cr, 11 | 12 => .Newline, _ => .Other }
+    }
+    let end: u32 = 128
+    let i: u64 = 0
+    while i < WORD_CLASSES.len() {
+        let (head, after) = varint(WORD_CLASSES, i)
+        let (more, next) = varint(WORD_CLASSES, after)
+        let first = end + (head >> 4)
+        if c < first { return .Other }
+        if c <= first + more { return CLASSES[(head & 15).to_u64()] }
+        end = first + more + 1
+        i = next
+    }
+    .Other
+}
+
+/// What has been read of a word.
+@derive(Copy, Eq)
+priv enum WordState {
+    Start, Letter, Hebrew, Numeric, Katakana, Joiner, HalfFlag, Flag, Zwj, Emoji, Space
+    /// Marks after something that isn't part of a word.
+    Marks
+    /// After a sign that belongs to the word only if a letter (Hebrew letter, digit) follows.
+    WantLetter, WantHebrew, WantDigit
+    /// After a quote that belongs to a Hebrew word in any case.
+    Quote
+}
+
+/// The end of the piece of text (a word, a space, a sign) that starts at byte `at`.
+priv fn segment_end(s: str, at: u64) -> u64 {
+    let state: WordState = .Start
+    let class: WordClass = .Other
+    let marks = false
+    // Back to here if the sign doesn't belong to the word.
+    let sign = at
+    let i = at
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let after = i + d.len
+        let joined = class == .Zwj
+        let emoji = false
+        class = word_class(d.c)
+        if class == .Emoji { class = .Other; emoji = true }
+        if class == .EmojiLetter { class = .Letter; emoji = true }
+        if state != .Start && class is .Extend | .Format | .Zwj { marks = true; i = after; continue }
+        if joined && emoji {
+            // An emoji joined to what is before it.
+            if state == .WantLetter && class != .Letter || state is .WantHebrew | .WantDigit { return sign }
+            state = if class == .Letter { .Letter } else { .Emoji }
+            i = after
+            continue
+        }
+        match state {
+            .Start => match class {
+                .Cr => { return if after < s.len() && s.byte(after) == '\n' { after + 1 } else { after } }
+                .Lf | .Newline => { return after }
+                .Letter => { state = .Letter }
+                .Hebrew => { state = .Hebrew }
+                .Numeric => { state = .Numeric }
+                .Katakana => { state = .Katakana }
+                .Joiner => { state = .Joiner }
+                .Flag => { state = .HalfFlag }
+                .Zwj => { state = .Zwj }
+                .Space => { state = .Space }
+                _ => {
+                    if after == s.len() || !(word_class(std.text.scalar_at(s, after)) is .Extend | .Format | .Zwj) { return after }
+                    state = .Marks
+                }
+            }
+            .Space => { if class != .Space || marks { return i } }
+            .Letter | .Hebrew => match class {
+                .Letter => { state = .Letter }
+                .Hebrew => { state = .Hebrew }
+                .Numeric => { state = .Numeric }
+                .Joiner => { state = .Joiner }
+                .DoubleQuote => { if state != .Hebrew { return i }; sign = i; state = .WantHebrew }
+                .SingleQuote => { sign = i; state = if state == .Hebrew { .Quote } else { .WantLetter } }
+                .MidLetter | .MidNumLet => { sign = i; state = .WantLetter }
+                _ => { return i }
+            }
+            .Numeric => match class {
+                .Numeric => {}
+                .Letter => { state = .Letter }
+                .Hebrew => { state = .Hebrew }
+                .Joiner => { state = .Joiner }
+                .MidNum | .MidNumLet | .SingleQuote => { sign = i; state = .WantDigit }
+                _ => { return i }
+            }
+            .Katakana => match class { .Katakana => {}, .Joiner => { state = .Joiner }, _ => { return i } }
+            .Joiner => match class {
+                .Joiner => {}
+                .Letter => { state = .Letter }
+                .Hebrew => { state = .Hebrew }
+                .Numeric => { state = .Numeric }
+                .Katakana => { state = .Katakana }
+                _ => { return i }
+            }
+            .HalfFlag => { if class != .Flag { return i }; state = .Flag }
+            .Zwj | .Flag | .Emoji | .Marks => { return i }
+            .WantDigit => { if class != .Numeric { return sign }; state = .Numeric }
+            .WantHebrew => { if class != .Hebrew { return sign }; state = .Hebrew }
+            .WantLetter | .Quote => match class {
+                .Letter => { state = .Letter }
+                .Hebrew => { state = .Hebrew }
+                _ => { return if state == .Quote { i } else { sign } }
+            }
+        }
+        i = after
+    }
+    if state is .WantLetter | .WantHebrew | .WantDigit { sign } else { s.len() }
+}
+
+priv fn is_word_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' }
+
+/// The next place after character `from` where a word ends or a point stands.
+priv fn next_word_stop(s: str, from: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < s.len() {
+        let end = segment_end(s, at)
+        let start = n
+        let plain = true
+        for c in s[at..end].chars() {
+            // Points split names like "abc.def", which count as one word otherwise.
+            if c == '.' && from < n { return n }
+            if !is_word_char(c) { plain = false }
+            n += 1
+        }
+        if from < start && !plain { return start }
+        at = end
+    }
+    n
+}
+
+/// The same backwards: the place before character `from`.
+priv fn previous_word_stop(s: str, from: u64) -> u64 {
+    let n = s.char_count()
+    let reversed = ""
+    let end = s.len()
+    while end > 0 {
+        let start = std.text.prev_grapheme(s, end)
+        reversed.push(s[start..end])
+        end = start
+    }
+    n - std.num.min(next_word_stop(reversed, n - from), n)
+}
+
+/// What a double click at character `at` selects.
+priv fn word_around(s: str, at: u64) -> (u64, u64) {
+    if at == 0 { return (0, next_word_stop(s, 0)) }
+    let i: u64 = 0
+    let before: Option<bool> = .None
+    let after: Option<bool> = .None
+    for c in s.chars() {
+        if i + 1 == at { before = .Some(is_word_char(c)) }
+        if i == at { after = .Some(is_word_char(c)) }
+        i += 1
+    }
+    match (before, after) {
+        (.Some(true), .Some(true)) => { let min = previous_word_stop(s, at + 1); (min, next_word_stop(s, min)) }
+        (.Some(true), .Some(false)) => { let min = previous_word_stop(s, at); (min, next_word_stop(s, min)) }
+        (.Some(false), .Some(true)) => (at, next_word_stop(s, at))
+        (.Some(false), .Some(false)) => (previous_word_stop(s, at), next_word_stop(s, at))
+        (.Some(_), .None) => (previous_word_stop(s, at), at)
+        (.None, _) => (at, next_word_stop(s, at))
+    }
+}
+
+/// The byte where character `i` starts, or the end of the text.
+priv fn byte_of(s: str, i: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() && n < i { at += std.text.scalar_len(s.byte(at)); n += 1 }
+    at
+}
+
+/// Ranges of characters with a class, from U+0080 on: the distance from the last range times 16 plus the
+/// class, then the length minus one, both in groups of 7 bits, lowest first. Made from unicode-segmentation
+/// 1.14.0's tables; emoji are its Extended_Pictographic.
+priv const WORD_CLASSES: [u8; 2855] = [
+    89, 0, 190, 4, 0, 0, 0, 35, 0, 14, 0, 96, 0, 22, 0, 0, 0, 16, 0, 80, 22, 16, 30, 16, 223, 3, 96, 33, 1, 111, 0, 4,
+    16, 1, 32, 3, 7, 0, 0, 0, 96, 0, 6, 0, 0, 2, 16, 0, 16, 19, 16, 82, 16, 138, 1, 17, 6, 0, 165, 1, 16, 37, 16, 4,
+    16, 0, 6, 0, 0, 40, 7, 0, 0, 2, 65, 44, 17, 0, 17, 1, 17, 1, 17, 2, 100, 26, 68, 3, 0, 0, 6, 0, 186, 1, 5, 103, 1,
+    33, 10, 19, 0, 48, 42, 1, 20, 10, 9, 26, 0, 7, 0, 16, 1, 1, 0, 0, 98, 16, 0, 1, 6, 10, 0, 17, 5, 0, 1, 1, 1, 17,
+    3, 0, 1, 10, 9, 0, 2, 32, 0, 240, 1, 1, 1, 0, 0, 29, 1, 26, 32, 88, 1, 10, 0, 0, 234, 1, 9, 0, 32, 1, 8, 0, 1, 39,
+    0, 16, 0, 33, 0, 32, 21, 1, 3, 0, 0, 1, 8, 0, 0, 1, 2, 0, 0, 1, 4, 160, 2, 24, 1, 2, 64, 10, 80, 23, 16, 6, 10, 1,
+    81, 8, 0, 41, 1, 23, 10, 0, 1, 32, 0, 53, 1, 2, 0, 0, 1, 17, 0, 0, 1, 6, 0, 9, 1, 1, 42, 9, 16, 15, 1, 2, 16, 7,
+    32, 1, 32, 21, 16, 6, 16, 0, 48, 3, 33, 0, 0, 0, 1, 6, 33, 1, 33, 2, 0, 0, 129, 1, 0, 64, 1, 16, 2, 1, 1, 42, 9,
+    0, 1, 160, 1, 0, 17, 0, 33, 2, 16, 5, 64, 1, 32, 21, 16, 6, 16, 1, 16, 1, 16, 1, 33, 0, 17, 4, 65, 1, 33, 2, 49,
+    0, 112, 3, 16, 0, 122, 9, 1, 1, 0, 2, 1, 0, 177, 1, 2, 16, 8, 16, 2, 16, 21, 16, 6, 16, 1, 16, 4, 33, 0, 0, 0, 1,
+    7, 17, 2, 17, 2, 32, 0, 240, 1, 1, 1, 1, 42, 9, 144, 1, 0, 1, 5, 17, 2, 16, 7, 32, 1, 32, 21, 16, 6, 16, 1, 16, 4,
+    33, 0, 0, 0, 1, 6, 33, 1, 33, 2, 81, 4, 64, 1, 16, 2, 1, 1, 42, 9, 16, 0, 129, 2, 0, 0, 0, 16, 5, 48, 2, 16, 3,
+    48, 1, 16, 0, 16, 1, 48, 1, 48, 2, 48, 11, 65, 4, 49, 2, 17, 3, 32, 0, 97, 0, 234, 1, 9, 129, 2, 4, 0, 7, 16, 2,
+    16, 22, 16, 15, 33, 0, 0, 0, 1, 6, 17, 2, 17, 3, 113, 1, 16, 2, 16, 1, 32, 1, 1, 1, 42, 9, 128, 2, 0, 1, 2, 16, 7,
+    16, 2, 16, 22, 16, 9, 16, 4, 33, 0, 0, 0, 1, 6, 17, 2, 17, 3, 113, 1, 80, 2, 16, 1, 1, 1, 42, 9, 16, 1, 1, 0, 193,
+    1, 3, 0, 8, 16, 2, 16, 40, 1, 1, 0, 0, 1, 6, 17, 2, 17, 3, 0, 0, 80, 2, 1, 0, 112, 2, 1, 1, 42, 9, 160, 1, 5, 17,
+    2, 16, 17, 48, 23, 16, 8, 16, 0, 32, 6, 49, 0, 65, 5, 17, 0, 17, 7, 106, 9, 33, 1, 209, 7, 0, 33, 6, 193, 1, 7,
+    26, 9, 241, 10, 0, 33, 8, 177, 1, 6, 26, 9, 224, 4, 0, 241, 2, 1, 106, 9, 177, 1, 0, 17, 0, 17, 0, 65, 1, 0, 7,
+    16, 35, 65, 19, 17, 1, 0, 4, 1, 10, 17, 35, 145, 1, 0, 193, 12, 19, 26, 9, 193, 1, 3, 65, 2, 17, 2, 33, 6, 49, 3,
+    209, 1, 11, 17, 0, 10, 9, 1, 3, 32, 37, 16, 0, 80, 0, 32, 42, 16, 204, 2, 16, 3, 32, 6, 16, 0, 16, 3, 32, 40, 16,
+    3, 32, 32, 16, 3, 32, 6, 16, 0, 16, 3, 32, 14, 16, 56, 16, 3, 32, 66, 33, 2, 128, 4, 15, 128, 2, 85, 32, 5, 48,
+    235, 4, 32, 16, 12, 0, 0, 25, 80, 74, 48, 10, 112, 17, 1, 3, 144, 1, 18, 1, 2, 176, 1, 17, 1, 1, 192, 1, 12, 16,
+    2, 17, 1, 129, 8, 31, 145, 1, 0, 42, 9, 145, 4, 2, 3, 0, 1, 0, 10, 9, 96, 88, 112, 4, 1, 1, 0, 33, 1, 0, 0, 0, 80,
+    69, 160, 1, 30, 17, 11, 65, 11, 170, 1, 9, 138, 16, 10, 208, 4, 22, 1, 4, 145, 7, 9, 17, 28, 33, 0, 10, 9, 106, 9,
+    225, 2, 64, 241, 1, 4, 0, 46, 1, 16, 0, 7, 58, 9, 145, 2, 8, 193, 1, 2, 0, 29, 1, 12, 0, 1, 10, 9, 0, 43, 1, 13,
+    192, 1, 35, 1, 19, 138, 1, 9, 48, 2, 10, 9, 0, 35, 32, 10, 80, 42, 32, 2, 129, 2, 2, 17, 20, 0, 3, 1, 0, 0, 5, 1,
+    0, 0, 1, 1, 2, 0, 0, 80, 191, 1, 1, 63, 0, 149, 2, 32, 5, 32, 37, 32, 5, 32, 7, 16, 0, 16, 0, 16, 0, 16, 30, 32,
+    52, 16, 6, 16, 0, 48, 2, 16, 6, 48, 3, 32, 5, 64, 12, 80, 2, 16, 6, 60, 6, 28, 2, 17, 0, 13, 0, 3, 1, 136, 1, 1,
+    168, 1, 0, 38, 0, 9, 1, 3, 4, 2, 0, 206, 1, 0, 34, 1, 55, 0, 78, 0, 162, 1, 0, 172, 1, 0, 3, 4, 19, 9, 16, 0, 208,
+    1, 0, 240, 1, 16, 129, 6, 32, 144, 2, 0, 64, 0, 32, 9, 16, 0, 48, 4, 78, 0, 16, 0, 16, 0, 16, 0, 16, 3, 16, 9, 15,
+    0, 32, 3, 80, 4, 64, 0, 144, 2, 40, 190, 1, 5, 254, 1, 1, 254, 45, 1, 206, 1, 0, 238, 20, 0, 158, 3, 10, 78, 2,
+    176, 23, 11, 15, 0, 0, 38, 142, 24, 1, 174, 1, 0, 158, 1, 0, 174, 7, 3, 30, 4, 158, 1, 0, 46, 0, 46, 1, 46, 0, 78,
+    0, 46, 0, 30, 1, 46, 0, 62, 0, 62, 1, 142, 1, 2, 94, 0, 30, 0, 94, 11, 190, 1, 1, 46, 0, 30, 1, 30, 0, 174, 2, 0,
+    46, 1, 174, 2, 5, 30, 0, 30, 1, 62, 1, 94, 0, 46, 1, 78, 1, 190, 1, 1, 94, 1, 46, 0, 94, 1, 30, 0, 30, 1, 206, 2,
+    1, 94, 5, 30, 3, 46, 0, 78, 0, 46, 0, 46, 5, 30, 0, 46, 0, 30, 0, 30, 0, 110, 0, 62, 0, 110, 0, 174, 1, 1, 254, 1,
+    0, 46, 0, 78, 0, 30, 0, 78, 2, 30, 0, 190, 1, 1, 142, 6, 2, 158, 1, 0, 238, 1, 0, 238, 1, 0, 206, 46, 1, 254, 57,
+    2, 190, 2, 1, 190, 6, 0, 78, 0, 160, 21, 228, 1, 96, 3, 1, 2, 0, 1, 192, 1, 37, 16, 0, 80, 0, 32, 55, 112, 0, 241,
+    1, 0, 0, 22, 144, 1, 6, 16, 6, 16, 6, 16, 6, 16, 6, 16, 6, 16, 6, 16, 6, 17, 31, 240, 5, 0, 140, 58, 0, 64, 0,
+    193, 4, 5, 14, 0, 5, 4, 80, 1, 14, 0, 177, 11, 1, 5, 1, 53, 90, 21, 3, 80, 42, 16, 93, 144, 2, 31, 133, 6, 15,
+    254, 18, 0, 30, 0, 229, 6, 46, 21, 87, 128, 149, 27, 140, 9, 176, 8, 45, 32, 140, 2, 48, 15, 10, 9, 0, 1, 192, 2,
+    46, 1, 3, 17, 9, 16, 30, 1, 1, 0, 79, 1, 1, 224, 2, 213, 1, 64, 0, 224, 1, 16, 1, 0, 0, 2, 1, 0, 0, 3, 1, 0, 0,
+    22, 1, 4, 65, 0, 176, 2, 51, 193, 1, 1, 0, 49, 1, 17, 170, 1, 9, 97, 17, 0, 5, 48, 0, 16, 1, 1, 0, 10, 9, 0, 27,
+    1, 7, 32, 22, 1, 12, 192, 1, 28, 49, 3, 0, 46, 1, 13, 224, 1, 0, 10, 9, 177, 1, 0, 170, 1, 9, 96, 40, 1, 13, 144,
+    1, 2, 1, 0, 0, 7, 1, 1, 42, 9, 145, 4, 2, 161, 6, 0, 17, 2, 33, 1, 81, 1, 17, 0, 224, 3, 10, 1, 4, 32, 2, 1, 1,
+    160, 1, 5, 32, 5, 32, 5, 144, 1, 6, 16, 6, 16, 57, 32, 1, 32, 114, 1, 7, 17, 1, 42, 9, 96, 163, 87, 192, 1, 22,
+    64, 48, 192, 224, 8, 6, 192, 1, 4, 84, 0, 1, 0, 4, 9, 20, 12, 20, 4, 20, 0, 20, 1, 20, 1, 20, 9, 0, 97, 144, 4,
+    234, 2, 160, 2, 63, 32, 53, 128, 5, 11, 65, 15, 54, 0, 193, 1, 15, 50, 1, 130, 3, 2, 7, 0, 24, 0, 23, 0, 6, 0,
+    160, 3, 4, 16, 134, 1, 35, 0, 120, 0, 71, 0, 24, 0, 26, 9, 6, 0, 7, 0, 80, 25, 66, 0, 16, 25, 181, 1, 55, 1, 1, 0,
+    30, 48, 5, 32, 5, 32, 5, 32, 2, 195, 3, 2, 64, 11, 16, 25, 16, 18, 16, 1, 16, 14, 32, 13, 160, 4, 122, 208, 8, 52,
+    129, 17, 0, 160, 16, 28, 48, 48, 241, 1, 0, 240, 3, 31, 208, 1, 29, 80, 37, 1, 4, 80, 29, 32, 35, 64, 7, 16, 4,
+    160, 5, 157, 1, 42, 9, 96, 35, 64, 35, 64, 39, 128, 1, 51, 192, 1, 10, 16, 14, 16, 6, 16, 1, 16, 10, 16, 14, 16,
+    6, 16, 1, 48, 51, 192, 1, 182, 2, 144, 1, 21, 160, 1, 7, 128, 3, 5, 16, 41, 16, 13, 128, 8, 5, 32, 0, 16, 43, 16,
+    1, 48, 0, 32, 22, 160, 1, 22, 144, 1, 30, 144, 8, 18, 16, 1, 160, 1, 21, 160, 1, 25, 96, 25, 224, 4, 55, 96, 1,
+    128, 8, 0, 1, 2, 17, 1, 81, 3, 0, 3, 16, 2, 16, 28, 33, 2, 65, 0, 128, 4, 28, 48, 28, 176, 4, 7, 16, 27, 1, 1,
+    144, 3, 53, 160, 1, 21, 160, 1, 18, 208, 1, 17, 224, 13, 72, 240, 6, 50, 208, 1, 50, 208, 1, 35, 1, 3, 138, 1, 9,
+    106, 9, 0, 27, 49, 4, 16, 22, 160, 31, 41, 17, 1, 48, 1, 128, 2, 5, 49, 4, 144, 1, 21, 17, 15, 0, 28, 160, 1, 0,
+    128, 1, 21, 1, 10, 240, 3, 17, 1, 3, 160, 5, 20, 176, 3, 22, 145, 1, 2, 0, 52, 1, 14, 250, 3, 9, 1, 0, 0, 1, 1, 1,
+    0, 0, 145, 1, 3, 0, 44, 1, 10, 42, 0, 65, 0, 170, 1, 0, 32, 24, 122, 9, 97, 2, 0, 35, 1, 13, 26, 9, 64, 0, 1, 1,
+    0, 0, 128, 1, 34, 1, 0, 32, 0, 145, 1, 2, 0, 47, 1, 13, 0, 3, 65, 3, 17, 1, 10, 9, 0, 0, 16, 0, 176, 4, 17, 16,
+    24, 1, 11, 97, 0, 0, 1, 1, 0, 224, 7, 6, 16, 0, 16, 3, 16, 14, 16, 9, 112, 46, 1, 11, 90, 9, 97, 3, 16, 7, 32, 1,
+    32, 21, 16, 6, 16, 1, 16, 4, 17, 1, 0, 0, 1, 6, 33, 1, 33, 2, 32, 0, 97, 0, 80, 4, 1, 1, 33, 6, 49, 4, 176, 1, 9,
+    16, 0, 32, 0, 16, 37, 16, 0, 1, 8, 17, 0, 33, 0, 17, 3, 17, 4, 0, 0, 1, 0, 0, 0, 209, 1, 1, 208, 3, 52, 1, 17, 0,
+    3, 90, 9, 65, 0, 0, 2, 224, 3, 47, 1, 19, 0, 1, 16, 0, 138, 1, 9, 224, 20, 46, 1, 6, 33, 8, 240, 2, 3, 1, 1, 160,
+    4, 47, 1, 16, 48, 0, 186, 1, 9, 224, 4, 42, 1, 12, 0, 0, 122, 9, 106, 19, 145, 7, 14, 74, 9, 224, 24, 43, 1, 14,
+    208, 12, 63, 10, 9, 208, 2, 7, 32, 0, 32, 7, 16, 1, 16, 23, 1, 5, 17, 1, 33, 3, 0, 0, 1, 0, 0, 0, 1, 1, 202, 1, 9,
+    224, 8, 7, 32, 38, 1, 6, 33, 6, 0, 0, 16, 0, 1, 0, 176, 3, 0, 1, 9, 0, 39, 1, 6, 0, 0, 1, 3, 129, 1, 0, 128, 1, 0,
+    1, 10, 0, 45, 1, 15, 48, 0, 160, 2, 72, 144, 2, 0, 209, 10, 7, 128, 11, 32, 250, 1, 9, 96, 8, 16, 36, 1, 7, 17, 7,
+    0, 0, 250, 1, 9, 128, 3, 29, 33, 21, 17, 13, 144, 9, 6, 16, 1, 16, 37, 1, 5, 49, 0, 17, 1, 17, 6, 0, 0, 1, 0, 138,
+    1, 9, 96, 5, 16, 1, 16, 31, 1, 4, 17, 1, 17, 4, 0, 0, 122, 9, 96, 43, 74, 9, 97, 0, 0, 0, 224, 29, 18, 1, 3, 145,
+    1, 1, 0, 0, 1, 0, 0, 12, 16, 33, 1, 6, 49, 4, 218, 1, 9, 1, 0, 208, 10, 0, 240, 9, 153, 7, 224, 12, 111, 80, 206,
+    1, 192, 1, 182, 2, 144, 161, 2, 96, 240, 1, 175, 8, 3, 15, 1, 0, 0, 5, 1, 14, 160, 1, 154, 31, 80, 198, 4, 144,
+    215, 6, 29, 1, 17, 10, 9, 224, 216, 1, 184, 4, 112, 30, 26, 9, 96, 78, 26, 9, 96, 29, 33, 4, 176, 1, 47, 1, 6,
+    144, 1, 3, 202, 1, 9, 144, 1, 20, 80, 18, 128, 54, 44, 58, 9, 224, 24, 63, 128, 4, 24, 32, 24, 192, 5, 74, 65, 0,
+    0, 0, 1, 54, 113, 3, 0, 12, 128, 8, 1, 16, 0, 1, 0, 177, 1, 1, 229, 255, 15, 3, 21, 6, 21, 1, 21, 0, 245, 35, 2,
+    21, 4, 197, 5, 0, 229, 1, 4, 240, 210, 2, 106, 80, 12, 48, 8, 112, 9, 49, 1, 19, 3, 202, 137, 4, 9, 225, 64, 45,
+    33, 22, 129, 60, 1, 193, 7, 4, 49, 5, 3, 7, 1, 7, 33, 6, 225, 3, 3, 193, 18, 2, 177, 1, 2, 129, 1, 1, 33, 0, 129,
+    4, 1, 224, 47, 84, 16, 70, 16, 1, 32, 0, 32, 1, 32, 3, 16, 11, 16, 0, 16, 6, 16, 64, 16, 3, 32, 7, 16, 6, 16, 27,
+    16, 3, 16, 4, 16, 0, 48, 6, 16, 212, 2, 16, 24, 16, 24, 16, 30, 16, 24, 16, 30, 16, 24, 16, 30, 16, 24, 16, 30,
+    16, 24, 16, 7, 42, 49, 129, 64, 54, 65, 49, 129, 1, 0, 225, 1, 0, 225, 2, 4, 17, 14, 128, 138, 1, 129, 1, 224, 1,
+    6, 224, 6, 50, 1, 6, 17, 16, 33, 6, 17, 1, 17, 4, 80, 61, 145, 4, 0, 128, 14, 44, 49, 6, 0, 6, 42, 9, 64, 0, 144,
+    40, 29, 1, 0, 144, 2, 43, 1, 3, 10, 9, 224, 58, 27, 1, 3, 10, 9, 224, 26, 29, 1, 1, 0, 0, 10, 9, 208, 24, 30, 16,
+    2, 1, 0, 0, 1, 1, 0, 0, 6, 1, 1, 0, 4, 1, 0, 128, 1, 1, 128, 28, 6, 16, 3, 16, 1, 16, 14, 16, 196, 1, 177, 1, 6,
+    144, 5, 67, 1, 6, 0, 0, 74, 9, 224, 148, 1, 3, 16, 26, 16, 1, 16, 0, 32, 0, 16, 9, 16, 3, 16, 0, 16, 0, 96, 0, 64,
+    0, 16, 0, 16, 0, 16, 2, 16, 1, 16, 0, 32, 0, 16, 0, 16, 0, 16, 0, 16, 0, 16, 1, 16, 0, 32, 3, 16, 6, 16, 3, 16, 3,
+    16, 0, 16, 9, 16, 16, 80, 2, 16, 4, 16, 16, 142, 41, 0, 254, 4, 3, 206, 12, 11, 254, 1, 1, 254, 1, 0, 238, 1, 1,
+    222, 4, 9, 128, 6, 25, 96, 25, 111, 1, 0, 11, 15, 1, 0, 9, 78, 0, 46, 9, 206, 2, 54, 11, 25, 30, 14, 174, 1, 0,
+    206, 2, 0, 46, 8, 30, 3, 158, 1, 22, 110, 187, 1, 46, 111, 46, 1, 30, 2, 46, 82, 46, 2, 30, 3, 1, 4, 14, 253, 1,
+    30, 62, 190, 1, 5, 30, 23, 126, 1, 46, 7, 206, 1, 0, 46, 3, 46, 0, 78, 1, 222, 1, 1, 46, 0, 142, 1, 1, 158, 1, 0,
+    94, 2, 206, 1, 2, 142, 1, 2, 46, 0, 30, 0, 78, 0, 110, 0, 62, 0, 110, 85, 142, 6, 69, 94, 7, 46, 16, 62, 0, 30, 5,
+    46, 12, 206, 27, 20, 190, 3, 3, 142, 7, 7, 174, 1, 5, 142, 5, 7, 238, 3, 1, 206, 1, 3, 46, 13, 158, 1, 38, 206, 1,
+    46, 30, 9, 30, 184, 1, 142, 11, 7, 238, 1, 145, 1, 138, 30, 9, 110, 253, 7, 179, 128, 128, 6, 0, 225, 3, 95, 129,
+    16, 239, 1,
+]

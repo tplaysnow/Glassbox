@@ -1,0 +1,247 @@
+/// GPU ▸ Overview: the stat cards. Port of the part "stat cards" of src/gpuui/overview.rs.
+namespace gpuui.overview
+
+/// The stat cards a GPU gets, in order.
+@derive(Copy, Eq, Show)
+priv enum Stat {
+    Memory
+    Temp
+    Power
+    Clocks
+    /// The memory that isn't the main one: shared memory of a discrete GPU, or an integrated GPU's reserved memory.
+    OtherMemory
+    /// Video decode / encode engines.
+    Video
+    /// The driver reports no temperature, power or clocks.
+    NoSensors
+}
+
+/// Up to four of them.
+@derive(Copy)
+priv struct Stats { of: [Stat; 4] = [.Memory; 4], n: u64 = 0 }
+
+priv fn add_stat(mut s: Stats, k: Stat) { s.of[s.n] = k; s.n += 1 }
+
+/// The latest value that was measured.
+priv fn latest(hist: [f32]) -> Option<f32> {
+    for i in 0..hist.len() {
+        let v = hist[hist.len() - 1 - i]
+        if std.f32.is_finite(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// The memory that isn't the main one: what is in use, how much there is, and whether it is shared memory.
+priv fn other_memory(g: gpu.Gpu) -> Option<(Option<u64>, u64, bool)> {
+    let shared = !gpuui.is_shared(g)
+    let (used, total) = if shared { (g.shared_used, g.shared_total) } else { (g.dedicated_used, g.dedicated_total) }
+    if total is .Some(t) && t > 0 { .Some((used, t, shared)) } else { .None }
+}
+
+/// The first engine with `word` in its name.
+priv fn engine_with(g: gpu.Gpu, word: str) -> Option<view gpu.Engine> {
+    for i in 0..g.engines.len() { if gpuui.has_word(g.engines[i].name, word) { return g.engines.get_view(i) } }
+    .None
+}
+
+priv fn video_engine(g: gpu.Gpu) -> Option<view gpu.Engine> { if engine_with(g, "decode") is .Some(_) { engine_with(g, "decode") } else { engine_with(g, "video") } }
+
+/// Memory first, then each sensor that is reported. A GPU without sensors (most integrated ones) gets its other
+/// memory, its video engine and a calm "not reported" card instead, so the row still reads as complete.
+priv fn stat_list(g: gpu.Gpu) -> Stats {
+    let s = Stats {}
+    add_stat(mut s, .Memory)
+    if g.sensors.temp_c is .Some(_) || latest(g.temp_hist) is .Some(_) { add_stat(mut s, .Temp) }
+    if g.sensors.power_w is .Some(_) || g.sensors.power_pct is .Some(_) { add_stat(mut s, .Power) }
+    if g.sensors.core_mhz is .Some(_) { add_stat(mut s, .Clocks) }
+    let any = s.n > 1
+    let room: u64 = if any { 4 } else { 3 }
+    if s.n < room && other_memory(g) is .Some(_) { add_stat(mut s, .OtherMemory) }
+    if s.n < room && video_engine(g) is .Some(_) { add_stat(mut s, .Video) }
+    if !any { add_stat(mut s, .NoSensors) }
+    s
+}
+
+/// What a card says, and where: `at` is its text column, `w` how wide a line may be.
+@derive(Copy)
+priv struct TextPlace { at: gui.Rect, w: f32, accent: gui.Color }
+
+/// Text column of a stat card, laid out like the Processes tab's cards. `sub` and `sub2` are wordings, longest
+/// first: the longest that fits is shown.
+priv fn text_block(mut ui: gui.Ui, t: TextPlace, label: str, value: fmt.Parts, sub: [str], sub2: [str]) {
+    let (x, top) = (t.at.min.x + 18.0, t.at.min.y)
+    let caps = glass.caps(mut ui, gui.pos2(x + 13.0, top + 16.0), label, glass.text2())
+    let dot = gui.pos2(x + 4.0, caps.center().y)
+    glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(t.accent, 170), 10.0)
+    ui.disc(dot, 3.5, glass.lerp_color(t.accent, gui.WHITE, 0.25))
+    let _ = glass.big_value(mut ui, gui.pos2(x - 1.0, top + 34.0), value.value, value.unit, 27.0)
+    let line = gpuui.fit(mut ui, sub, t.w, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(x, top + 74.0), line)
+    if sub2.len() == 0 { return }
+    let line = gpuui.fit(mut ui, sub2, t.w, gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(x, top + 92.0), line)
+}
+
+/// `a / b`, and nothing when `b` isn't known or 0.
+priv fn part_of(a: f32, b: Option<f32>) -> Option<f32> { if b is .Some(m) && m > 0.0 { .Some(a / m) } else { .None } }
+
+/// `sub` and `sub2` are for the texts that are put together here.
+priv fn stat_cards(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu, stats: Stats, cols: u64, mut sub: Lines, mut sub2: Lines) {
+    let s = g.sensors
+    let cw = (r.width() - GAP * (cols - 1).to_f32()) / cols.to_f32()
+    for i in 0..stats.n {
+        let c = gui.rect_at(gui.pos2(r.min.x + (i % cols).to_f32() * (cw + GAP), r.min.y + (i / cols).to_f32() * (CARD_H + GAP)), cw, CARD_H)
+        // Text on the left, chart on the right.
+        let cut = c.min.x + std.f32.max(c.width() * 0.5, 150.0)
+        let at = gui.ltrb(c.min.x, c.min.y, cut, c.max.y)
+        let chart = gui.ltrb(cut + 4.0, c.min.y + 18.0, c.max.x - 16.0, c.max.y - 16.0)
+        let w = at.width() - 30.0
+        let src = gui.pos2(chart.center().x, chart.max.y - 6.0)
+        clear_lines(mut sub)
+        clear_lines(mut sub2)
+        match stats.of[i] {
+            .Memory => {
+                let frac = gpuui.memory_frac(g)
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, MEMORY, frac ?? 0.0, src)
+                let (used, total) = g.main_memory()
+                if total is .Some(t) {
+                    if frac is .Some(f) { wording(mut sub, "of ${gpuui.size(t)} · ${fmt.f0(f * 100.0)}%") } else { wording(mut sub, "${gpuui.size(t)} total") }
+                } else { wording(mut sub, "Not reported") }
+                let value = if used is .Some(u) { fmt.bytes_parts(u) } else { dash() }
+                let t = TextPlace { at, w, accent: MEMORY }
+                if gpuui.is_shared(g) { text_block(mut ui, t, "Memory", value, sub.of[0..sub.n], ["Shared with the CPU", "Shared"]) } else { text_block(mut ui, t, "Memory", value, sub.of[0..sub.n], ["Dedicated video memory", "Video memory", "VRAM"]) }
+                memory_chart(mut ui, chart, g.mem_hist, frac, MEMORY)
+            }
+            .Temp => {
+                let now = if s.temp_c is .Some(_) { s.temp_c } else { latest(g.temp_hist) }
+                let accent = if now is .Some(t) { gpuui.temp_color(t) } else { NEUTRAL }
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, accent, if now is .Some(t) { std.f32.clamp((t - 30.0) / 60.0, 0.0, 1.0) } else { 0.0 }, src)
+                let value = if now is .Some(t) { fmt.Parts { value: fmt.f0(t), unit: "°C" } } else { dash() }
+                wording(mut sub, if now is .Some(t) { gpuui.temp_word(t) } else { "Not reported" })
+                match (s.fan_pct, s.fan_rpm) {
+                    (.Some(f), .Some(rpm)) => { wording(mut sub2, "Fan ${fmt.f0(f)}%"); go_on(mut sub2, " · $rpm RPM"); wording(mut sub2, "Fan ${fmt.f0(f)}%") }
+                    (.Some(f), .None) => { wording(mut sub2, "Fan ${fmt.f0(f)}%") }
+                    (.None, .Some(rpm)) => { wording(mut sub2, "Fan $rpm RPM") }
+                    _ => {}
+                }
+                text_block(mut ui, TextPlace { at, w, accent }, "Temperature", value, sub.of[0..sub.n], sub2.of[0..sub2.n])
+                gpuui.spark_heat(mut ui, chart, g.temp_hist, 20.0, 100.0)
+            }
+            .Power => {
+                let frac: Option<f32> = if s.power_w is .Some(now) { part_of(now, s.power_limit_w) } else if s.power_pct is .Some(p) { .Some(p / 100.0) } else { .None }
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, POWER, std.f32.clamp(frac ?? 0.3, 0.0, 1.0), src)
+                let value = if s.power_w is .Some(now) { fmt.Parts { value: fmt.f0(now), unit: "W" } } else if s.power_pct is .Some(p) { fmt.Parts { value: fmt.f0(p), unit: "%" } } else { dash() }
+                let max: f32 = 100.0
+                if s.power_w is .Some(now) {
+                    if s.power_limit_w is .Some(l) && l > 0.0 {
+                        let limit = fmt.f0(l)
+                        wording(mut sub, "of $limit W limit")
+                        go_on(mut sub, " · ${fmt.f0(now / l * 100.0)}%")
+                        wording(mut sub, "of $limit W limit")
+                        wording(mut sub, "of $limit W")
+                        max = l
+                    } else {
+                        wording(mut sub, "Board power")
+                        max = std.f32.max(peak(g.power_hist), 10.0) * 1.15
+                    }
+                } else { wording(mut sub, "of maximum power"); wording(mut sub, "of maximum") }
+                throttle_line(g, mut sub2)
+                text_block(mut ui, TextPlace { at, w, accent: POWER }, "Power", value, sub.of[0..sub.n], sub2.of[0..sub2.n])
+                gpuui.spark(mut ui, chart, g.power_hist, max, POWER)
+            }
+            .Clocks => {
+                let core = s.core_mhz ?? 0
+                let most: Option<f32> = if s.core_max_mhz is .Some(m) { .Some(m.to_f32()) } else { .None }
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, CLOCKS, std.f32.clamp(part_of(core.to_f32(), most) ?? 0.3, 0.0, 1.0), src)
+                let now = util.split_once(gpuui.clock(core), " ") ?? ("", "")
+                if s.core_max_mhz is .Some(m) { wording(mut sub, "of ${gpuui.clock(m)} max"); wording(mut sub, "of ${gpuui.clock(m)}") } else { wording(mut sub, "Core clock") }
+                if s.mem_mhz is .Some(m) { wording(mut sub2, "Memory ${gpuui.clock(m)}"); wording(mut sub2, "Mem ${gpuui.clock(m)}") }
+                text_block(mut ui, TextPlace { at, w, accent: CLOCKS }, "Clocks", fmt.Parts { value: now.0.clone(), unit: now.1.clone() }, sub.of[0..sub.n], sub2.of[0..sub2.n])
+                clock_bars(mut ui, chart, g)
+            }
+            .OtherMemory => {
+                let (used, total, shared) = other_memory(g) ?? (.None, 0, false)
+                let frac: Option<f32> = if used is .Some(u) { .Some(std.f64.clamp(u.to_f64() / std.num.max(total, 1).to_f64(), 0.0, 1.0).to_f32()) } else { .None }
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, OTHER_MEMORY, frac ?? 0.0, src)
+                let value = if used is .Some(u) { fmt.bytes_parts(u) } else { dash() }
+                wording(mut sub, "of ${gpuui.size(total)}")
+                let t = TextPlace { at, w, accent: OTHER_MEMORY }
+                if shared { text_block(mut ui, t, "Shared memory", value, sub.of[0..sub.n], ["System memory it borrows", "Borrowed RAM"]) } else { text_block(mut ui, t, "Dedicated memory", value, sub.of[0..sub.n], ["Reserved for graphics", "Reserved"]) }
+                // No history for this memory: just the bar, on the same line as the Memory card's.
+                memory_chart(mut ui, chart, [], frac, OTHER_MEMORY)
+            }
+            .Video => {
+                let .Some(e) = video_engine(g) else { continue }
+                let accent = gpuui.engine_color(e.name)
+                let now = e.util
+                glass.card_lit(mut ui, c, netui.widgets.RADIUS, accent, if std.f32.is_finite(now) { std.f32.clamp(now / 100.0, 0.0, 1.0) } else { 0.0 }, src)
+                if engine_with(g, "encode") is .Some(n) {
+                    wording(mut sub, "Decode ${gpuui.pct(now)}")
+                    go_on(mut sub, " · Encode ${gpuui.pct(n.util)}")
+                    wording(mut sub, "Decode ${gpuui.pct(now)}")
+                } else { wording(mut sub, "Video decode") }
+                text_block(mut ui, TextPlace { at, w, accent }, "Video", percent_parts(now), sub.of[0..sub.n], ["Playback and streaming", "Video engine"])
+                gpuui.spark(mut ui, chart, e.hist, 100.0, accent)
+            }
+            .NoSensors => {
+                glass.card(mut ui, c, netui.widgets.RADIUS)
+                let x = c.min.x + 18.0
+                let caps = glass.caps(mut ui, gui.pos2(x + 13.0, c.min.y + 16.0), "Sensors", glass.text2())
+                netui.widgets.status_dot(mut ui, gui.pos2(x + 4.0, caps.center().y), NEUTRAL, false)
+                let _ = ui.text(gui.pos2(x - 1.0, c.min.y + 38.0), .LeftTop, "Not reported", gui.font_sb(19.0), glass.text2())
+                let wide = c.width() > 300.0
+                let text = glass.wrapped(mut ui, "This GPU’s driver doesn’t share temperature, power or clock speeds with Windows.", std.f32.max(c.width() - 36.0 - (if wide { 70.0 } else { 0.0 }), 80.0), gui.font(12.0), glass.text3(), 3)
+                ui.galley(gui.pos2(x, c.min.y + 70.0), text)
+                if wide { storui.glyphs.thermometer(mut ui, gui.pos2(c.max.x - 44.0, c.center().y), 34.0, glass.white(40)) }
+            }
+        }
+    }
+}
+
+/// "Held back by power limit" (throttle reasons), or the performance state; longest wording first.
+priv fn throttle_line(g: gpu.Gpu, mut out: Lines) {
+    let any = false
+    for reason in g.sensors.throttle {
+        if reason.is_empty() || reason.len() == 4 && gpuui.has_word(reason, "idle") { continue }
+        if any { go_on(mut out, ", ") } else { wording(mut out, "Held back by ") }
+        go_on(mut out, std.text.lower(reason))
+        any = true
+    }
+    if any { wording(mut out, "Clocks held back"); return }
+    if g.sensors.pstate is .Some(ps) {
+        if ps == 0 { wording(mut out, "P0 · full performance"); wording(mut out, "P0 · full speed") } else { wording(mut out, "Power state P$ps") }
+    }
+}
+
+/// Memory in use over time, with a liquid bar of the share in use now along the bottom.
+priv fn memory_chart(mut ui: gui.Ui, r: gui.Rect, hist: [f32], frac: Option<f32>, color: gui.Color) {
+    let bar_h: f32 = 8.0
+    gpuui.spark(mut ui, r.with_max_y(r.max.y - bar_h - 10.0), hist, 100.0, color)
+    netui.widgets.progress(mut ui, r.with_min_y(r.max.y - bar_h), frac ?? 0.0, color)
+}
+
+/// Core and memory clock as two liquid bars against their maximum.
+priv fn clock_bars(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu) {
+    let s = g.sensors
+    let n: u64 = (if s.core_mhz is .Some(_) { 1 } else { 0 }) + (if s.mem_mhz is .Some(_) { 1 } else { 0 })
+    let step = r.height() / std.num.max(n, 1).to_f32()
+    let k: u64 = 0
+    if s.core_mhz is .Some(now) {
+        clock_bar(mut ui, r, r.min.y + step * 0.5, ["Core"], now, s.core_max_mhz)
+        k += 1
+    }
+    if s.mem_mhz is .Some(now) { clock_bar(mut ui, r, r.min.y + step * (k.to_f32() + 0.5), ["Memory", "Mem"], now, s.mem_max_mhz) }
+}
+
+priv fn clock_bar(mut ui: gui.Ui, r: gui.Rect, y: f32, labels: [str], now: u32, max: Option<u32>) {
+    // The value stays whole on the right; the label takes what is left, shortened or left out when the
+    // card is narrow (the text column already says which clock is which).
+    let value = glass.elided(mut ui, gpuui.clock(now), r.width(), gui.font_sb(11.5), glass.text2())
+    let room = r.width() - (value.size().x + 8.0)
+    ui.galley(gui.pos2(r.max.x - value.size().x, y - 9.0 - value.size().y), value)
+    for l in labels {
+        let label = ui.line_of(l, gui.font(11.5), glass.text3())
+        if label.size().x <= room { ui.galley(gui.pos2(r.min.x, y - 9.0 - label.size().y), label); break }
+    }
+    netui.widgets.progress(mut ui, gui.ltrb(r.min.x, y - 5.0, r.max.x, y + 3.0), if max is .Some(m) && m > 0 { now.to_f32() / m.to_f32() } else { 0.0 }, CLOCKS)
+}

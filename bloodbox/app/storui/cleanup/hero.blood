@@ -1,0 +1,297 @@
+/// The summary: how much can be freed, a glowing ring of it with its legend, and "Clean safe items". Port of the
+/// hero card in src/storui/cleanup.rs.
+namespace storui.cleanup
+
+priv const RING_D: f32 = 120.0
+priv const GIB: f32 = 1073741824.0
+
+/// A piece of the ring: an item that is safe to clean.
+@derive(Copy)
+priv struct Seg {
+    item: u64
+    size: u64
+    color: gui.Color
+    /// Its share as it is shown now, in GiB: it glides.
+    val: f32 = 0.0
+}
+
+/// Where the legend's entries go.
+@derive(Copy)
+priv struct Legend { x: f32, top: f32, col_w: f32, cols: u64 }
+
+priv fn Legend.entry(l: Legend, k: u64) -> gui.Rect {
+    gui.rect_at(gui.pos2(l.x + (k % l.cols).to_f32() * (l.col_w + 16.0), l.top + (k / l.cols).to_f32() * 21.0), l.col_w, 21.0)
+}
+
+priv fn hero(mut ui: gui.Ui, r: gui.Rect, mut st: State, c: storage.CleanupState, admin: bool) needs { os.Host, desk.All } {
+    let inner = r.shrink(PAD)
+    let extra = std.f32.max(r.height() - HERO_H, 0.0)
+    let ring_d = RING_D + std.f32.min(extra, 30.0)
+    let legend_rows = std.num.clamp(2 + std.f32.floor((extra - (ring_d - RING_D)) / 21.0).to_u64(), 2, 4)
+    let rc = gui.pos2(inner.right() - ring_d / 2.0, inner.top() + ring_d / 2.0)
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, glass.GREEN, 0.42, rc)
+
+    let segs = std.mem.take(mut st.segs)
+    segs.clear()
+    for i in 0..c.items.len() {
+        let size = c.items[i].size ?? 0
+        if c.items[i].safety is .Safe && size > 0 { segs.push(Seg { item: i, size, color: st.looks[i].color }) }
+    }
+    segs.sort_by { a, b => b.size.cmp(a.size) }
+    let reclaim = total(c) { i => i.safety is .Safe }
+    let measuring = scanning(c) || stale(c)
+    let x = inner.left()
+    let text_w_max = std.f32.max(rc.x - ring_d / 2.0 - 18.0 - x, 60.0)
+
+    // A caption with a glowing dot, as on the Processes cards.
+    let all_clean = reclaim == 0 && !measuring
+    let lr = glass.caps(mut ui, gui.pos2(x + 13.0, inner.top() + 1.0), if all_clean { "Safe cleanup" } else { "You can free up" }, glass.text2())
+    let dot = gui.pos2(x + 4.0, lr.center().y)
+    glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(glass.GREEN, 170), 10.0)
+    ui.disc(dot, 3.5, glass.lerp_color(glass.GREEN, gui.WHITE, 0.25))
+    if measuring && lr.right() + 100.0 < x + text_w_max { measuring_chip(mut ui, gui.pos2(lr.right() + 10.0, lr.center().y)) }
+
+    // The number.
+    let vy = inner.top() + 20.0
+    if reclaim > 0 {
+        let n = fmt.bytes_parts(reclaim)
+        let _ = glass.big_value(mut ui, gui.pos2(x - 1.0, vy), n.value, n.unit, 36.0)
+    } else if measuring { shimmer(mut ui, gui.rect_at(gui.pos2(x, vy + 8.0), std.f32.min(150.0, text_w_max), 32.0), 10.0) } else {
+        let _ = ui.text(gui.pos2(x - 1.0, vy + 1.0), .LeftTop, "All clean", gui.font_sb(32.0), glass.TEXT)
+    }
+
+    // What this session freed, and what needs an administrator.
+    let fy = inner.top() + 80.0
+    let fr = ui.text(gui.pos2(x, fy), .LeftCenter, "Freed this session:", gui.font(12.5), glass.text2())
+    let after = gui.pos2(fr.right() + 5.0, fy)
+    if c.freed > 0 { let _ = ui.text(after, .LeftCenter, fmt.bytes(c.freed), gui.font_sb(12.5), GOOD) } else {
+        let _ = ui.text(after, .LeftCenter, "nothing yet", gui.font(12.5), glass.text3())
+    }
+    let admin_bytes = if admin { 0 } else { total(c) { i => i.safety is .Safe && i.needs_admin } }
+    if admin_bytes > 0 {
+        st.line.clear()
+        st.line.push(fmt.bytes(admin_bytes))
+        st.line.push(" of it needs administrator")
+        let g = glass.elided(mut ui, st.line, text_w_max, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(x, fy + 11.0), g)
+    }
+
+    // The legend is below the text. It and the ring light each other up.
+    let cols = std.num.clamp(std.f32.floor((inner.width() + 16.0) / 196.0).to_u64(), 1, 3)
+    let l = Legend { x, top: inner.top() + ring_d + 8.0, col_w: (inner.width() - 16.0 * (cols.to_f32() - 1.0)) / cols.to_f32(), cols }
+    let room = cols * legend_rows
+    let shown = if segs.len() > room { room - 1 } else { segs.len() }
+    let hot: Option<u64> = .None
+    for k in 0..shown { if hot is .None && ui.contains_pointer(l.entry(k)) { hot = .Some(k) } }
+    let thick = 12.0 + (ring_d - RING_D) * 0.1
+    let spin = measuring && segs.len() == 0
+    let on_ring = ring(mut ui, rc, ring_d / 2.0, thick, mut segs, c.items, hot, spin)
+    if hot is .None { hot = on_ring }
+    ring_center(mut ui, rc, ring_d / 2.0 - thick, segs, c.items, hot, measuring)
+
+    for k in 0..shown {
+        let er = l.entry(k)
+        if hot == .Some(k) { ui.rect(er.expand2(5.0, 0.0), 8.0, glass.white(12)) }
+        legend_entry(mut ui, er, segs[k], c.items[segs[k].item])
+    }
+    if all_clean && l.top + 40.0 < inner.bottom() - 34.0 {
+        st.line.clear()
+        if c.items.any({ i => i.safety is .Safe }) { st.line.push("Temporary files, caches and the Recycle Bin have nothing left to remove.") } else {
+            st.line.push(brand.NAME)
+            st.line.push(" found no temporary files or caches to remove.")
+        }
+        let g = glass.wrapped(mut ui, st.line, std.f32.max(text_w_max, inner.width() * 0.6), gui.font(12.0), glass.text3(), 2)
+        ui.galley(gui.pos2(x, l.top + 2.0), g)
+    }
+    if segs.len() > shown {
+        let er = l.entry(shown)
+        let rest: u64 = 0
+        for k in shown..segs.len() { rest = rest.saturating_add(segs[k].size) }
+        let y = er.center().y
+        ui.ring(gui.pos2(er.left() + 5.0, y), 3.2, gui.stroke(1.2, glass.text2()))
+        let _ = ui.text(gui.pos2(er.left() + 16.0, y), .LeftCenter, "${segs.len() - shown} more", gui.font(12.0), glass.text2())
+        let _ = ui.text(gui.pos2(er.right(), y), .RightCenter, fmt.bytes(rest), gui.font(12.0), glass.text2())
+    }
+    st.segs = move segs
+
+    clean_all(mut ui, inner, mut st, c, admin, measuring, admin_bytes > 0 && admin_bytes == reclaim)
+}
+
+/// What the ring is about: the piece under the pointer, or how many there are, or a tick when all is clean.
+priv fn ring_center(mut ui: gui.Ui, c: gui.Pos2, r_in: f32, segs: [Seg], items: [storage.CleanItem], hot: Option<u64>, measuring: bool) {
+    if hot is .Some(k) && k < segs.len() {
+        let g = glass.elided(mut ui, items[segs[k].item].title, r_in * 1.7, gui.font(11.0), glass.text2())
+        ui.galley(gui.pos2(c.x - g.size().x / 2.0, c.y - 17.0), g)
+        let _ = ui.text(c.add(0.0, 7.0), .Center, fmt.bytes(segs[k].size), gui.font_sb(15.0), glass.TEXT)
+    } else if segs.len() > 0 {
+        let _ = ui.text(c.add(0.0, -6.0), .Center, "${segs.len()}", gui.font_sb(24.0), glass.TEXT)
+        let _ = ui.text(c.add(0.0, 15.0), .Center, if segs.len() == 1 { "item" } else { "items" }, gui.font(11.0), glass.text3())
+    } else if !measuring {
+        glass.glow(mut ui, gui.rect_around(c, 36.0, 36.0), 18.0, glass.rgba(glass.GREEN, 60), 18.0)
+        draw_sign(mut ui, c, 34.0, .Check, glass.lerp_color(glass.GREEN, gui.WHITE, 0.35))
+    }
+}
+
+priv fn legend_entry(mut ui: gui.Ui, r: gui.Rect, s: Seg, it: storage.CleanItem) needs { os.Crt } {
+    let y = r.center().y
+    let dot = gui.pos2(r.left() + 5.0, y)
+    if it.busy { spinner(mut ui, dot, 4.5, s.color) } else {
+        glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(s.color, 150), 9.0)
+        ui.disc(dot, 3.6, glass.lerp_color(s.color, gui.WHITE, 0.2))
+    }
+    let size = fmt.bytes(s.size)
+    let sw = text_w(mut ui, size, gui.font(12.0))
+    let g = glass.elided(mut ui, it.title, std.f32.max(r.width() - 16.0 - sw - 10.0, 20.0), gui.font(12.0), glass.TEXT)
+    ui.galley(gui.pos2(r.left() + 16.0, y - g.size().y / 2.0), g)
+    let _ = ui.text(gui.pos2(r.right(), y), .RightCenter, size, gui.font(12.0), glass.text2())
+}
+
+/// "Clean safe items", which asks twice, and beside it what that does. `locked`: all of it needs an administrator.
+priv fn clean_all(mut ui: gui.Ui, inner: gui.Rect, mut st: State, c: storage.CleanupState, admin: bool, measuring: bool, locked: bool) needs { os.Host, desk.All } {
+    let wide = inner.width() >= 560.0
+    let pill = gui.rect_at(gui.pos2(inner.left(), inner.bottom() - 34.0), if wide { 300.0 } else { inner.width() }, 34.0)
+    let nothing = !c.items.any { i => is_target(i, admin) }
+    let others: u64 = 0
+    for i in c.items { if i.safety is .Safe && i.busy { others += 1 } }
+    let line = std.mem.take(mut st.line)
+    line.clear()
+    if st.batch.len() > 0 || nothing && others > 0 {
+        let n = std.num.max(st.batch.len(), others)
+        line.push("Cleaning $n item")
+        line.push(util.s(n))
+        line.push("…")
+        pill_off(mut ui, pill, line, true)
+    } else if nothing || measuring {
+        // It waits until everything is measured, so that it asks about the whole amount.
+        pill_off(mut ui, pill, if measuring { "Measuring…" } else if locked { "Needs administrator" } else { "Nothing to clean" }, measuring)
+    } else {
+        // `refresh` forgot the first click if a size has changed since, so this is what the user was asked about.
+        let now = stake(c, ALL, admin)
+        let armed = confirming(st, ui, ALL)
+        if armed && now is .Some(s) {
+            let room = pill.width() - 24.0
+            let k: u64 = 0
+            while !clean_all_label(mut line, s, k) && text_w(mut ui, line, gui.font_sb(13.0)) > room { k += 1 }
+        } else { line.push("Clean safe items") }
+        let resp = glass.pill_button(mut ui, gui.id("cl-clean-all"), pill, line, if armed { .Danger } else { .Accent }, true)
+        if deliberate(ui, resp) && confirm_click(mut st, ui, ALL, now) {
+            for i in c.items {
+                if !is_target(i, admin) { continue }
+                desk.Stor.run_cleanup(i.id)
+                st.batch.push(i.id.clone())
+            }
+        }
+    }
+    if wide {
+        let bin: u64 = 0
+        if confirming(st, ui, ALL) && stake(c, ALL, admin) is .Some(s) { bin = s.bin }
+        line.clear()
+        if bin > 0 {
+            line.push("Click again to confirm. Everything in the Recycle Bin (")
+            line.push(fmt.bytes(bin))
+            line.push(") is deleted for good and can't be restored.")
+        } else { line.push("Empties the Recycle Bin and deletes temporary files and caches that apps rebuild. Your own files are never touched.") }
+        let g = glass.wrapped(mut ui, line, inner.right() - pill.right() - 20.0, gui.font(11.5), glass.text3(), 2)
+        ui.galley(gui.pos2(pill.right() + 18.0, pill.center().y - g.size().y / 2.0), g)
+    }
+    st.line = move line
+}
+
+/// What "Clean safe items" says when it asks: what goes and how much, with the Recycle Bin by name, because emptying
+/// it is for good and Space's "Move to Recycle Bin" fills it. Writes wording `k` to `out`, the longest first, and
+/// returns true if there is no shorter one.
+priv fn clean_all_label(mut out: str, s: Stake, k: u64) -> bool {
+    let (b, rest) = (fmt.bytes(s.bin), fmt.bytes(s.bytes.saturating_sub(s.bin)))
+    let (before, after, last): (str, str, bool) = if s.bin == 0 { ("Click again to clean ", "", true) } else if s.bytes <= s.bin {
+        match k {
+            0 => ("Click again to empty the Recycle Bin (", ")", false)
+            1 => ("Click again to empty Recycle Bin (", ")", false)
+            _ => ("Empty Recycle Bin (", ")", true)
+        }
+    } else {
+        match k {
+            0 => ("Click again to empty the Recycle Bin (", ") and clean ", false)
+            1 => ("Click again: empty Recycle Bin (", ") + clean ", false)
+            2 => ("Empty Recycle Bin (", ") + clean ", false)
+            _ => ("Empty bin (", ") + clean ", true)
+        }
+    }
+    out.clear()
+    out.push(before)
+    if s.bin > 0 { out.push(b) }
+    out.push(after)
+    if s.bytes > s.bin { out.push(rest) }
+    last
+}
+
+/// The ring: glowing pieces over a clear glass track. Returns the piece under the pointer.
+priv fn ring(mut ui: gui.Ui, c: gui.Pos2, r_out: f32, thick: f32, mut segs: [Seg], items: [storage.CleanItem], lit: Option<u64>, spin: bool) -> Option<u64> needs { os.Crt } {
+    let r_in = r_out - thick
+    let r_mid = (r_out + r_in) / 2.0
+    arc_band(mut ui, c, r_in, r_out, 0.0, TAU, glass.white(9), glass.white(17))
+    ui.ring(c, r_out - 0.5, gui.stroke(1.0, glass.white(26)))
+    ui.ring(c, r_in + 0.5, gui.stroke(1.0, glass.white(12)))
+
+    let sum: f32 = 0.0
+    for s in mut segs {
+        s.val = std.f32.max(ui.animate_value(gui.id("cl-ring").with(items[s.item].id), s.size.to_f32() / GIB, 0.5), 0.0)
+        sum += s.val
+    }
+    let left = 1.0 - ui.animate_bool(gui.id("cl-ring-in"), sum > 0.0, 0.8)
+    let sweep = TAU * (1.0 - left * left * left)
+
+    let hovered = piece_at(ui, c, r_in, r_out, segs, sum, sweep)
+    let hot = if lit is .Some(_) { lit } else { hovered }
+    let gap = if segs.len > 1 { 2.6 / r_mid } else { 0.0 }
+    let a = -QUARTER
+    let moving = false
+    for k in 0..segs.len {
+        let s = segs[k]
+        let span = if sum > 0.0 { s.val / sum * sweep } else { 0.0 }
+        let (a0, a1) = (a + gap / 2.0, a + span - gap / 2.0)
+        a += span
+        let lift = ui.animate_bool(gui.id("cl-ring-hot").with(items[s.item].id), hot == .Some(k), 0.15)
+        if a1 - a0 < 0.004 { continue }
+        let pulse: f32 = 1.0
+        if items[s.item].busy {
+            moving = true
+            pulse = 0.55 + 0.45 * (std.f64.sin(ui.time * 4.0).to_f32() * 0.5 + 0.5)
+        }
+        let points = ui.take_points()
+        arc_points(mut points, c, r_mid, a0, a1)
+        ui.line(points, gui.stroke(thick + 12.0, glass.rgba(s.color, (14.0 * pulse + 16.0 * lift).to_u8())))
+        ui.line(points, gui.stroke(thick + 4.0, glass.rgba(s.color, (30.0 * pulse + 22.0 * lift).to_u8())))
+        ui.give_points(move points)
+        let bright = glass.lerp_color(s.color, gui.WHITE, 0.3)
+        arc_band(mut ui, c, r_in - 1.0 * lift, r_out + 3.0 * lift, a0, a1, glass.rgba(s.color, (205.0 * pulse).to_u8()), glass.rgba(bright, (255.0 * pulse).to_u8()))
+    }
+    if spin {
+        let a0 = std.f64.rem_euclid(ui.time * 3.2, TAU.to_f64()).to_f32()
+        let points = ui.take_points()
+        arc_points(mut points, c, r_mid, a0, a0 + 1.2)
+        ui.line(points, gui.stroke(thick + 8.0, glass.rgba(glass.GREEN, 22)))
+        ui.give_points(move points)
+        arc_band(mut ui, c, r_in, r_out, a0, a0 + 1.2, glass.rgba(glass.GREEN, 120), glass.rgba(glass.GREEN, 200))
+        moving = true
+    }
+    if moving { ui.request_repaint_after(FRAME) }
+    hovered
+}
+
+/// The piece under the pointer. A popover above the ring (Appearance) hides it from the pointer.
+priv fn piece_at(ui: gui.Ui, c: gui.Pos2, r_in: f32, r_out: f32, segs: [Seg], sum: f32, sweep: f32) -> Option<u64> {
+    let size = 2.0 * (r_out + 5.0)
+    if !ui.contains_pointer(gui.rect_around(c, size, size)) { return .None }
+    let .Some(p) = ui.pointer.pos else { return .None }
+    let d = p.sub(c)
+    let away = d.length()
+    if !(sum > 0.0 && ui.clip.contains(p) && away >= r_in - 4.0 && away <= r_out + 5.0) { return .None }
+    let angle = std.f32.rem_euclid(std.f32.atan2(d.y, d.x) + QUARTER, TAU)
+    let a: f32 = 0.0
+    for k in 0..segs.len {
+        let span = segs[k].val / sum * sweep
+        if angle >= a && angle < a + span { return .Some(k) }
+        a += span
+    }
+    .None
+}

@@ -1,0 +1,257 @@
+/// Port of the tests of `src/mcp/connect/file.rs`.
+namespace mcp.connect.file
+
+priv fn to(path: str, new: str) -> Result<(), mcp.connect.Fail> needs { os.Host } { change(path) { _ => .Ok(.Some(new.clone())) } }
+priv fn add(path: str, more: str) -> Result<(), mcp.connect.Fail> needs { os.Host } { change(path) { old => .Ok(.Some("$old$more")) } }
+priv fn about(path: str) -> Meta needs { os.Host } { match meta(path, true) { .Ok(m) => m, .Err(_) => Meta { attributes: 0xFFFF_FFFF } } }
+priv fn hold(path: str, access: u32, share: u32) -> u64 needs { os.Host } {
+    let r = open(path, access, share, os.OPEN_EXISTING, 0)
+    assert r is .Ok(_)
+    if r is .Ok(h) { h } else { 0 }
+}
+priv fn let_go(h: u64) needs { os.Host } { assert os.Kernel.close(h) != 0 }
+
+/// Makes the file look like it was written so long ago.
+pub fn set_age(path: str, secs: f64) needs { os.Host } {
+    let h = hold(path, os.GENERIC_WRITE, 7)
+    backdate(h, secs)
+    let_go(h)
+}
+priv fn backdate(h: u64, secs: f64) needs { os.Host } {
+    let now = os.FileTime {}
+    os.Kernel.system_time(mut now)
+    let t = os.FileTime.from_ticks(now.ticks() - (secs * 1.0e7).to_i64())
+    let at = os.alloc(8)
+    defer os.free(at)
+    os.store_u32(at, t.low)
+    os.store_u32(at + 4, t.high)
+    // 0 and 0: leave the day it was made as it is.
+    assert os.Connect.set_times(h, os.FileTime {}, .None, os.ptr(at)) != 0
+}
+
+@timeout(secs: 180)
+test "replaces and creates" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-swap")
+        let f = "$dir\\sétt ings.json"
+        // Not there yet.
+        let r = change(f) { old => if old == "" { .Ok(.Some("one")) } else { .Err(.Gone) } }
+        assert r == .Ok(())
+        assert read(f) == .Ok(.Some("one"))
+        // There, and hidden: it stays hidden and keeps its age.
+        assert mcp.connect.execute("attrib", "+h|$f")
+        let born = about(f).created
+        assert add(f, " two é") == .Ok(())
+        assert read(f) == .Ok(.Some("one two é"))
+        assert about(f).attributes & 2 != 0
+        assert about(f).created == born
+        // Nothing to change: not even touched.
+        let at = about(f).written
+        let r = change(f) { _ => .Ok(.None) }
+        assert r == .Ok(())
+        assert about(f).written == at
+        // An empty file is there, too.
+        mcp.connect.write("$dir\\empty", "")
+        assert to("$dir\\empty", "x") == .Ok(())
+        assert read("$dir\\empty") == .Ok(.Some("x"))
+        assert mcp.connect.list(dir) == ["empty", "sétt ings.json"]
+        assert read("$dir\\none") == .Ok(.None)
+        mcp.connect.clean(dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "keeps who may read it" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-acl")
+        let f = "$dir\\s.json"
+        mcp.connect.write(f, "a")
+        let usual = permissions(f) ?? []
+        assert !usual.is_empty()
+        assert to(f, "b") == .Ok(())
+        assert (permissions(f) ?? []) == usual
+        // One more user (Guests), then only those who are named: neither is what the folder would give a new file.
+        for args in ["/grant|*S-1-5-32-546:(R)", "/inheritance:d", "/remove|*S-1-5-32-546"] {
+            assert mcp.connect.execute("icacls", "$f|$args")
+            let special = permissions(f) ?? []
+            assert special != usual
+            assert add(f, "+") == .Ok(())
+            assert (permissions(f) ?? []) == special
+        }
+        assert read(f) == .Ok(.Some("b+++"))
+        mcp.connect.clean(dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "starts over when the file changes" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-race")
+        let f = "$dir\\s.json"
+        mcp.connect.write(f, "a")
+        // Another program writes to it while the first change is worked out: the second one is based on that.
+        let n: u64 = 0
+        let r = change(f) { old =>
+            n += 1
+            if n == 1 { mcp.connect.write(f, "b") }
+            .Ok(.Some("$old+"))
+        }
+        assert r == .Ok(())
+        assert n == 2 && read(f) == .Ok(.Some("b+"))
+        // It doesn't stop: nothing is changed.
+        n = 0
+        let r = change(f) { old =>
+            n += 1
+            mcp.connect.write(f, "c$n")
+            .Ok(.Some("$old+"))
+        }
+        assert r == .Err(.Restless)
+        assert n == 3 && read(f) == .Ok(.Some("c3"))
+        // It appears, or goes away, meanwhile.
+        let g = "$dir\\g.json"
+        n = 0
+        let r = change(g) { old =>
+            n += 1
+            if n == 1 { mcp.connect.write(g, "new") } else if n == 2 { mcp.connect.delete(g) }
+            .Ok(.Some("$old+"))
+        }
+        assert r == .Ok(())
+        assert n == 3 && read(g) == .Ok(.Some("+"))
+        assert mcp.connect.list(dir) == ["g.json", "s.json"]
+        mcp.connect.clean(dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "leaves it alone when it cannot" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-fail")
+        let f = "$dir\\s.json"
+        mcp.connect.write(f, "a")
+        // The change itself says no.
+        let r = change(f) { _ => .Err(.Shape) }
+        assert r == .Err(.Shape)
+        assert mcp.connect.text_of(f) == "a"
+        // Read-only.
+        assert mcp.connect.execute("attrib", "+r|$f")
+        assert to(f, "b") == .Err(.ReadOnly)
+        assert mcp.connect.text_of(f) == "a"
+        assert mcp.connect.execute("attrib", "-r|$f")
+        // Open in another program: for reading only, for writing too, and for itself alone.
+        for share in [1u32, 3, 0] {
+            let other = hold(f, os.GENERIC_READ, share)
+            assert to(f, "b") == .Err(.InUse)
+            let_go(other)
+            assert mcp.connect.text_of(f) == "a"
+        }
+        // Someone may be writing. (To its end only.)
+        let other = hold(f, 0x12_0114, 7)
+        assert to(f, "b") == .Err(.InUse)
+        let_go(other)
+        // Only for a moment: that is waited for.
+        let other = hold(f, os.GENERIC_READ, 0)
+        assert os.launched(std.sys.Thread.spawn(other, os.named("holds")) { move h => os.sleep_ms(250); let _ = os.Kernel.close(h) })
+        assert to(f, "b") == .Ok(())
+        assert mcp.connect.text_of(f) == "b"
+        // Not text, no folder, a folder.
+        mcp.connect.put_file(f, [0xFF, 0xFE, '{', 0, '}', 0])
+        assert to(f, "b") == .Err(.Unreadable)
+        assert to("$dir\\no\\s.json", "b") == .Err(.NoFolder)
+        assert !is_dir("$dir\\no")
+        mcp.connect.mkdir("$dir\\d.json")
+        assert to("$dir\\d.json", "b") == .Err(.Denied)
+        // Another name for the same file: replacing it would part them.
+        mcp.connect.write(f, "a")
+        assert mcp.connect.execute("cmd", "/c|mklink|/H|$dir\\kept.json|$f")
+        assert to(f, "b") == .Err(.Shape)
+        assert mcp.connect.text_of(f) == "a"
+        mcp.connect.delete("$dir\\kept.json")
+        assert to(f, "b") == .Ok(())
+        assert mcp.connect.list(dir) == ["d.json", "s.json"]
+        mcp.connect.clean(dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "clears away what a crash left" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-stale")
+        let f = "$dir\\s.json"
+        mcp.connect.write(f, "a")
+        let left = "$dir\\s.json.bloodbox.tmp"
+        mcp.connect.write(left, "half of someth")
+        assert to(f, "b") == .Ok(())
+        assert mcp.connect.text_of(f) == "b"
+        assert mcp.connect.list(dir) == ["s.json"]
+        // Another window is at it right now: its file isn't touched.
+        let r = open(left, os.GENERIC_WRITE, 0, os.CREATE_NEW, os.FILE_FLAG_OPEN_REPARSE_POINT)
+        let .Ok(other) = r else { assert false; return }
+        assert to(f, "c") == .Err(.InUse)
+        sweep(f)
+        assert is_file(left)
+        backdate(other, 90.0)
+        let_go(other)
+        assert mcp.connect.text_of(f) == "b"
+        // It never came back for it.
+        sweep(f)
+        assert mcp.connect.list(dir) == ["s.json"]
+        // What Glassbox may have left is Glassbox's.
+        let theirs = "$dir\\s.json.glassbox.tmp"
+        mcp.connect.write(theirs, "x")
+        set_age(theirs, 90.0)
+        sweep(f)
+        assert to(f, "c") == .Ok(())
+        assert mcp.connect.text_of(theirs) == "x"
+        mcp.connect.clean(dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "follows links" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-link")
+        let (kept, home) = ("$dir\\dotfiles", "$dir\\home")
+        mcp.connect.write("$kept\\s.json", "a")
+        // A folder that is a link.
+        assert mcp.connect.execute("cmd", "/c|mklink|/J|$home|$kept")
+        assert to("$home\\s.json", "b") == .Ok(())
+        assert mcp.connect.text_of("$kept\\s.json") == "b"
+        assert mcp.connect.list(kept) == ["s.json"]
+        // It counts as a folder, but not among the folders.
+        assert is_dir(home) && folders(dir) == [kept.clone()]
+        // A file that is one. Only administrators and developers may make those.
+        let link = "$dir\\link.json"
+        if !mcp.connect.execute("cmd", "/c|mklink|$link|$kept\\s.json") {
+            std.sys.Stdio.eprintln("links to files can't be made here: not tested")
+        } else {
+            assert to(link, "c") == .Ok(())
+            assert meta(link, false) is .Ok(m) && m.link
+            assert mcp.connect.text_of("$kept\\s.json") == "c"
+            mcp.connect.delete("$kept\\s.json")
+            assert to(link, "d") == .Err(.Unreadable)
+            mcp.connect.delete(link)
+        }
+        assert mcp.connect.execute("cmd", "/c|rmdir|$home")
+        mcp.connect.clean(dir)
+    } }
+}
+
+/// Paths longer than Windows likes, and what isn't a path at all. (Not in the Rust tests: its library sees to this.)
+@timeout(secs: 180)
+test "odd paths" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = mcp.connect.scratch("file-long")
+        let deep = "$dir\\${std.text.repeat("a long name for a folder\\", 12)}x"
+        assert deep.len() > 300
+        mcp.connect.write("$deep\\s.json", "a")
+        assert is_file("$deep\\s.json") && is_dir(deep)
+        assert read("$deep\\s.json") == .Ok(.Some("a"))
+        assert folders(std.path.parent_in(.Windows, deep) ?? "") == [deep.clone()]
+        assert !is_file("$dir\\s.json\u{0}x") && !is_dir("$dir\u{0}x")
+        assert verbatim(r"\\nas\apps\x") == r"\\?\UNC\nas\apps\x"
+        assert verbatim(r"\\.\COM1") == r"\\?\COM1"
+        assert verbatim(r"C:\x") == r"\\?\C:\x"
+        mcp.connect.clean(dir)
+        assert !is_dir(dir)
+    } }
+}

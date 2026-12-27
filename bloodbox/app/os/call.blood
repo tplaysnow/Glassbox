@@ -1,0 +1,25 @@
+/// Calls through function pointers: COM objects and DLLs that are loaded only if they exist.
+///
+/// On x64 every integer and pointer travels the same way, so one shape per argument count serves
+/// them all: pass addresses as `u64`, and read an `HRESULT` with `.to_i32()`.
+namespace os
+
+pub shareable extern service Call {
+    @indirect fn c0(f: u64) -> u64
+    @indirect fn c1(f: u64, a: u64) -> u64
+    @indirect fn c2(f: u64, a: u64, b: u64) -> u64
+    @indirect fn c3(f: u64, a: u64, b: u64, c: u64) -> u64
+    @indirect fn c4(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+    @indirect fn c5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64
+    @indirect fn c6(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64) -> u64
+    @indirect fn c7(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64) -> u64
+    @indirect fn c8(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> u64
+}
+
+/// The function in slot `slot` of the COM object at `object`.
+pub fn com_slot(object: u64, slot: u64) -> u64 needs { Kernel } { load_u64(load_u64(object) + slot * 8) }
+
+/// `IUnknown.Release`. Does nothing for a null object.
+pub fn com_release(object: u64) needs { Host } {
+    if object != 0 { let _ = Call.c1(com_slot(object, 2), object) }
+}

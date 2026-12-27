@@ -1,0 +1,316 @@
+/// Small drawings of the Cleanup page: buttons that are off, shimmer, progress, arcs and the items' signs. Port of
+/// the painters in src/storui/cleanup.rs.
+namespace storui.cleanup
+
+priv const TAU: f32 = 6.2831853071795864
+/// A quarter turn.
+priv const QUARTER: f32 = 1.5707963267948966
+
+/// The way at a fixed `angle`. In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+priv fn toward(angle: f32) -> gui.Vec2 { gui.vec2(std.f64.cos(angle.to_f64()).to_f32(), std.f64.sin(angle.to_f64()).to_f32()) }
+
+/// Points on the circle `r` around `c`, from `a0` to `a1`.
+priv fn arc_points(mut points: Vec<gui.Pos2>, c: gui.Pos2, r: f32, a0: f32, a1: f32) needs { os.Crt } {
+    let n = std.num.clamp(std.f32.ceil(std.f32.abs(a1 - a0) * r / 3.0).to_u64(), 4, 256)
+    for i in 0..n + 1 { points.push(c.plus(gui.angled(a0 + (a1 - a0) * i.to_f32() / n.to_f32()).times(r))) }
+}
+
+/// A part of a ring whose colour runs from the inside to the outside.
+priv fn arc_band(mut ui: gui.Ui, c: gui.Pos2, r0: f32, r1: f32, a0: f32, a1: f32, inner: gui.Color, outer: gui.Color) needs { os.Crt } {
+    let n = std.num.clamp(std.f32.ceil(std.f32.abs(a1 - a0) * r1 / 3.0).to_u32(), 2, 256)
+    ui.begin_mesh()
+    for i in 0..n + 1 {
+        let d = gui.angled(a0 + (a1 - a0) * i.to_f32() / n.to_f32())
+        ui.vertex(c.plus(d.times(r0)), inner)
+        ui.vertex(c.plus(d.times(r1)), outer)
+    }
+    ladder(mut ui, n)
+    ui.end_mesh()
+}
+
+/// The triangles between `n + 1` pairs of corners.
+priv fn ladder(mut ui: gui.Ui, n: u32) {
+    for i in 0..n {
+        ui.triangle(2 * i, 2 * i + 1, 2 * i + 2)
+        ui.triangle(2 * i + 1, 2 * i + 3, 2 * i + 2)
+    }
+}
+
+// ------------------------------------------------------------------ what moves
+
+/// A button that can't be clicked: plain glass and dim text. Light passes over it while something is going on.
+priv fn pill_off(mut ui: gui.Ui, r: gui.Rect, label: str, works: bool) {
+    glass.capsule(mut ui, r, 0.0, .None)
+    if works { sheen(mut ui, r, r.height() / 2.0, 34) }
+    let g = glass.elided(mut ui, label, r.width() - 20.0, gui.font_sb(13.0), glass.text3())
+    ui.galley(r.center().minus(g.size().over(2.0)), g)
+}
+
+priv fn measuring_chip(mut ui: gui.Ui, left_center: gui.Pos2) {
+    let g = ui.line_of("Measuring…", gui.font_sb(11.0), GOOD)
+    let r = gui.rect_at(gui.pos2(left_center.x, left_center.y - 10.0), g.size().x + 18.0, 20.0)
+    glass.capsule(mut ui, r, 0.0, .Some((glass.GREEN, 0.22)))
+    sheen(mut ui, r, 10.0, 50)
+    ui.galley(gui.pos2(r.left() + 9.0, r.center().y - g.size().y / 2.0), g)
+}
+
+priv fn lock_badge(mut ui: gui.Ui, left_center: gui.Pos2, admin: bool) {
+    let color = if admin { glass.text3() } else { gui.rgb(255, 214, 140) }
+    draw_sign(mut ui, left_center.add(6.0, 0.0), 12.0, .Lock, color)
+    let _ = ui.text(left_center.add(15.0, 0.5), .LeftCenter, "Admin", gui.font_sb(10.5), color)
+}
+
+/// A soft bump: 1 at 0, and 0 from -1 and 1 on.
+priv fn bump(u: f32) -> f32 {
+    if std.f32.abs(u) >= 1.0 { return 0.0 }
+    let v = 1.0 - u * u
+    v * v
+}
+
+/// Where the light is. All placeholders on screen share one wave.
+priv fn sheen_x(t: f64) -> f32 { (std.f64.rem_euclid(t * 640.0, 1700.0) - 250.0).to_f32() }
+
+/// Steps of a rounded end.
+priv const CAP: u64 = 6
+priv const ENDS: [gui.Vec2; 7] = ends()
+priv fn ends() -> [gui.Vec2; 7] {
+    let out: [gui.Vec2; 7] = [gui.Vec2 {}; 7]
+    for k in 0..CAP + 1 { out[k] = toward(k.to_f32() / CAP.to_f32() * QUARTER) }
+    out
+}
+
+/// A rounded rectangle in upright strips, with a colour for each x.
+priv fn strip(mut ui: gui.Ui, r: gui.Rect, radius: f32, ink: f32 -> gui.Color) {
+    if !r.is_positive() { return }
+    let rad = std.f32.max(std.f32.min(std.f32.min(radius, r.height() / 2.0), r.width() / 2.0), 0.0)
+    let span = r.width() - 2.0 * rad
+    let parts = std.num.clamp(std.f32.ceil(span / 6.0).to_u64(), 1, 240)
+    // The left end, the places between, the right end.
+    let n = CAP + parts + CAP + 1
+    ui.begin_mesh()
+    for i in 0..n {
+        let x = if i <= CAP { r.left() + rad - rad * ENDS[i].x } else if i < CAP + parts { r.left() + rad + span * (i - CAP).to_f32() / parts.to_f32() } else {
+            r.right() - rad + rad * ENDS[i - CAP - parts].y
+        }
+        let dx: f32 = if x < r.left() + rad { r.left() + rad - x } else if x > r.right() - rad { x - (r.right() - rad) } else { 0.0 }
+        let inset = rad - std.f32.sqrt(std.f32.max(rad * rad - dx * dx, 0.0))
+        let color = ink(x)
+        ui.vertex(gui.pos2(x, r.top() + inset), color)
+        ui.vertex(gui.pos2(x, r.bottom() - inset), color)
+    }
+    ladder(mut ui, n.to_u32() - 1)
+    ui.end_mesh()
+}
+
+/// In place of something that is still loading: a faint bar with light passing over it.
+priv fn shimmer(mut ui: gui.Ui, r: gui.Rect, radius: f32) {
+    let light = sheen_x(ui.time)
+    let (dark, bright) = (glass.white(13), glass.white(38))
+    strip(mut ui, r, radius) { x => glass.lerp_color(dark, bright, bump((x - light) / 130.0)) }
+    ui.request_repaint_after(FRAME)
+}
+
+/// Only the light, over something that is there.
+priv fn sheen(mut ui: gui.Ui, r: gui.Rect, radius: f32, peak: u8) {
+    let light = sheen_x(ui.time)
+    let bright = glass.white(peak)
+    strip(mut ui, r, radius) { x => bright.faded(bump((x - light) / 120.0)) }
+    ui.request_repaint_after(FRAME)
+}
+
+/// Progress without an end: a glowing piece that runs along a thin glass track.
+priv fn busy_bar(mut ui: gui.Ui, r: gui.Rect, color: gui.Color) {
+    if !r.is_positive() { return }
+    let rad = r.height() / 2.0
+    let track = glass.white(16)
+    strip(mut ui, r, rad) { _ => track }
+    let piece = std.f32.max(r.width() * 0.28, 30.0)
+    let part = (std.f64.rem_euclid(ui.time, 1.4) / 1.4).to_f32()
+    let cx = r.left() - piece / 2.0 + (r.width() + piece) * part
+    let lit = gui.rect_around(gui.pos2(cx, r.center().y), piece * 0.7, r.height() + 2.0).intersect(r)
+    if lit.is_positive() { glass.glow(mut ui, lit, rad, glass.rgba(color, 110), 10.0) }
+    let bright = glass.lerp_color(color, gui.WHITE, 0.25)
+    strip(mut ui, r, rad) { x => glass.rgba(bright, (255.0 * bump((x - cx) / (piece / 2.0))).to_u8()) }
+    ui.request_repaint_after(FRAME)
+}
+
+priv fn spinner(mut ui: gui.Ui, c: gui.Pos2, r: f32, color: gui.Color) needs { os.Crt } {
+    let a0 = std.f64.rem_euclid(ui.time * 5.0, TAU.to_f64()).to_f32()
+    let points = ui.take_points()
+    arc_points(mut points, c, r, a0, a0 + 4.4)
+    ui.line(points, gui.stroke(1.7, color))
+    ui.give_points(move points)
+    ui.request_repaint_after(FRAME)
+}
+
+/// An arrow that turns from "›" (0: closed) to "⌄" (1: open).
+priv fn chevron(mut ui: gui.Ui, c: gui.Pos2, s: f32, t: f32, color: gui.Color) needs { os.Crt } {
+    let d = gui.angled(t * QUARTER)
+    ui.line([turned(c, d, -s * 0.5, -s), turned(c, d, s * 0.5, 0.0), turned(c, d, -s * 0.5, s)], gui.stroke(1.5, color))
+}
+priv fn turned(c: gui.Pos2, d: gui.Vec2, x: f32, y: f32) -> gui.Pos2 { c.add(x * d.x - y * d.y, x * d.y + y * d.x) }
+
+// ------------------------------------------------------------------ signs
+
+@derive(Copy, Eq, Show)
+priv enum Sign { Bin, Clock, Globe, Code, Download, Sparkle, Windows, Report, Photo, Folder, Package, Check, Lock, Cloud }
+
+/// An item's sign and colour, kept with what they were worked out from.
+priv struct Look { id: str, title: str, action: storage.CleanAction, sign: Sign, color: gui.Color }
+
+/// Brings `looks` in line with `items`, one for each.
+priv fn update_looks(mut looks: Vec<Look>, items: [storage.CleanItem]) {
+    if looks.len() > items.len() { looks.truncate(items.len()) }
+    for i in 0..items.len() {
+        let it = items[i]
+        if i < looks.len() && looks[i].id == it.id && looks[i].title == it.title && looks[i].action == it.action { continue }
+        let (sign, color) = look(it)
+        let new = Look { id: it.id.clone(), title: it.title.clone(), action: it.action, sign, color }
+        if i < looks.len() { looks[i] = move new } else { looks.push(move new) }
+    }
+}
+
+priv fn has(key: str, words: [str]) -> bool {
+    for w in words { if key.contains(w) { return true } }
+    false
+}
+
+/// The sign and colour of an item, from what it is.
+priv fn look(it: storage.CleanItem) -> (Sign, gui.Color) {
+    let key = std.text.ascii_lower_str("${it.id} ${it.title}")
+    if it.action is .EmptyRecycleBin || has(key, ["recycle"]) { return (.Bin, glass.TEAL) }
+    if it.action is .DiskCleanup || has(key, ["windows update", "windows-update", "winsxs", "component store", "delivery"]) { return (.Windows, glass.BLUE) }
+    if has(key, ["ai-model", "ai model", "model", "ollama", "lmstudio", "lm studio", "huggingface", "gguf"]) { return (.Sparkle, storui.glyphs.category_color(.Model)) }
+    if has(key, ["download"]) { return (.Download, glass.GREEN) }
+    if has(key, ["browser", "chrome", "edge", "firefox", "brave", "opera", "vivaldi"]) { return (.Globe, glass.BLUE) }
+    if has(key, ["thumb", "iconcache", "icon cache"]) { return (.Photo, glass.PURPLE) }
+    if has(key, ["error", "report", "crash", "dump"]) { return (.Report, glass.RED) }
+    if has(key, ["npm", "yarn", "pnpm", "node"]) { return (.Code, gui.rgb(255, 55, 95)) }
+    if has(key, ["cargo", "rust", "gradle", "nuget", "pip", "maven", "go-build", "gomod", "conda", "vscode", "android", "dotnet", "cache"]) { return (.Code, storui.glyphs.category_color(.Code)) }
+    if has(key, ["temp", "tmp"]) { return (.Clock, if has(key, ["windows"]) { gui.rgb(255, 214, 10) } else { glass.ORANGE }) }
+    if has(key, ["log"]) { return (.Report, storui.glyphs.category_color(.System)) }
+    if it.action is .Open { (.Folder, glass.TEAL) } else { (.Package, storui.glyphs.category_color(.Code)) }
+}
+
+/// A tile of tinted glass with a sign on it.
+priv fn tile(mut ui: gui.Ui, r: gui.Rect, sign: Sign, color: gui.Color) {
+    let rad: f32 = 10.0
+    glass.glow(mut ui, r.shrink(3.0), rad, glass.rgba(color, 40), 12.0)
+    glass.gradient_rrect(mut ui, r, rad, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.12), 84), glass.rgba(color, 38))
+    glass.rim_tinted(mut ui, r, rad, 0.8, .Some((color, 0.45)))
+    draw_sign(mut ui, r.center(), r.width() * 0.52, sign, glass.lerp_color(color, gui.WHITE, 0.6))
+}
+
+/// A star with four sharp points and sides that bend in, on a circle of 1.
+priv const STAR: [gui.Vec2; 64] = star_points()
+priv fn star_points() -> [gui.Vec2; 64] {
+    let out: [gui.Vec2; 64] = [gui.Vec2 {}; 64]
+    for i in 0..64u64 {
+        let d = toward(i.to_f32() / 64.0 * TAU)
+        out[i] = gui.vec2(bent(d.x), bent(d.y))
+    }
+    out
+}
+priv fn bent(v: f32) -> f32 {
+    let k = std.f64.pow(std.f32.abs(v).to_f64(), 2.6f32.to_f64()).to_f32()
+    if v < 0.0 { -k } else { k }
+}
+
+priv fn star(mut ui: gui.Ui, c: gui.Pos2, r: f32, color: gui.Color) {
+    ui.begin_mesh()
+    ui.vertex(c, color)
+    for d in STAR { ui.vertex(c.plus(d.times(r)), color) }
+    for i in 0..64u32 { ui.triangle(0, 1 + i, 1 + (i + 1) % 64) }
+    ui.end_mesh()
+}
+
+/// A sign `s` large around `c`.
+priv fn draw_sign(mut ui: gui.Ui, c: gui.Pos2, s: f32, sign: Sign, color: gui.Color) {
+    let ink = gui.stroke(1.5, color)
+    let thin = gui.stroke(1.2, color)
+    match sign {
+        .Bin => {
+            ui.segment(at(c, s, -0.44, -0.3), at(c, s, 0.44, -0.3), ink)
+            ui.line([at(c, s, -0.14, -0.3), at(c, s, -0.14, -0.44), at(c, s, 0.14, -0.44), at(c, s, 0.14, -0.3)], ink)
+            ui.closed_line([at(c, s, -0.33, -0.18), at(c, s, 0.33, -0.18), at(c, s, 0.26, 0.46), at(c, s, -0.26, 0.46)], ink)
+            ui.segment(at(c, s, -0.1, -0.04), at(c, s, -0.08, 0.32), thin)
+            ui.segment(at(c, s, 0.1, -0.04), at(c, s, 0.08, 0.32), thin)
+        }
+        .Clock => {
+            ui.ring(c, s * 0.44, ink)
+            ui.line([at(c, s, 0.0, -0.26), at(c, s, 0.0, 0.0), at(c, s, 0.2, 0.12)], ink)
+        }
+        .Globe => {
+            ui.ring(c, s * 0.44, ink)
+            let points = ui.take_points()
+            for i in 0..29 {
+                let d = toward(i.to_f32() / 28.0 * TAU)
+                points.push(at(c, s, d.x * 0.18, d.y * 0.44))
+            }
+            ui.closed_line(points, thin)
+            ui.give_points(move points)
+            ui.segment(at(c, s, -0.44, 0.0), at(c, s, 0.44, 0.0), thin)
+            ui.segment(at(c, s, -0.37, -0.22), at(c, s, 0.37, -0.22), thin)
+            ui.segment(at(c, s, -0.37, 0.22), at(c, s, 0.37, 0.22), thin)
+        }
+        .Code => {
+            ui.rect_stroke(gui.rect_around(c, s * 0.94, s * 0.78), s * 0.16, ink, .Middle)
+            ui.line([at(c, s, -0.14, -0.14), at(c, s, -0.29, 0.0), at(c, s, -0.14, 0.14)], ink)
+            ui.line([at(c, s, 0.14, -0.14), at(c, s, 0.29, 0.0), at(c, s, 0.14, 0.14)], ink)
+            ui.segment(at(c, s, 0.05, -0.19), at(c, s, -0.05, 0.19), thin)
+        }
+        .Download => {
+            ui.segment(at(c, s, 0.0, -0.44), at(c, s, 0.0, 0.14), ink)
+            ui.line([at(c, s, -0.2, -0.06), at(c, s, 0.0, 0.15), at(c, s, 0.2, -0.06)], ink)
+            ui.line([at(c, s, -0.42, 0.1), at(c, s, -0.42, 0.42), at(c, s, 0.42, 0.42), at(c, s, 0.42, 0.1)], ink)
+        }
+        .Sparkle => {
+            star(mut ui, at(c, s, -0.08, 0.08), s * 0.46, color)
+            star(mut ui, at(c, s, 0.3, -0.3), s * 0.2, color)
+        }
+        .Windows => {
+            let q = s * 0.38
+            let o = q / 2.0 + s * 0.035
+            for d in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] { ui.rect(gui.rect_around(c.add(d.0 * o, d.1 * o), q, q), 1.5, color) }
+        }
+        .Report => {
+            ui.closed_line([at(c, s, -0.32, -0.44), at(c, s, 0.12, -0.44), at(c, s, 0.32, -0.24), at(c, s, 0.32, 0.44), at(c, s, -0.32, 0.44)], ink)
+            ui.segment(at(c, s, 0.0, -0.2), at(c, s, 0.0, 0.1), ink)
+            ui.disc(at(c, s, 0.0, 0.25), s * 0.055, color)
+        }
+        .Photo => {
+            ui.rect_stroke(gui.rect_around(c, s * 0.92, s * 0.74), s * 0.12, ink, .Middle)
+            ui.line([at(c, s, -0.38, 0.27), at(c, s, -0.1, -0.02), at(c, s, 0.06, 0.14), at(c, s, 0.18, 0.03), at(c, s, 0.38, 0.24)], thin)
+            ui.disc(at(c, s, 0.18, -0.14), s * 0.07, color)
+        }
+        .Folder => ui.closed_line([at(c, s, -0.46, -0.32), at(c, s, -0.14, -0.32), at(c, s, -0.03, -0.2), at(c, s, 0.46, -0.2), at(c, s, 0.46, 0.36), at(c, s, -0.46, 0.36)], thin)
+        .Package => {
+            ui.closed_line([at(c, s, 0.0, -0.44), at(c, s, 0.4, -0.22), at(c, s, 0.4, 0.22), at(c, s, 0.0, 0.44), at(c, s, -0.4, 0.22), at(c, s, -0.4, -0.22)], ink)
+            ui.line([at(c, s, -0.4, -0.22), at(c, s, 0.0, 0.0), at(c, s, 0.4, -0.22)], thin)
+            ui.segment(at(c, s, 0.0, 0.0), at(c, s, 0.0, 0.44), thin)
+        }
+        .Check => ui.line([at(c, s, -0.3, 0.02), at(c, s, -0.08, 0.24), at(c, s, 0.32, -0.22)], gui.stroke(s * 0.09, color))
+        .Cloud => {
+            ui.disc(at(c, s, -0.2, 0.1), s * 0.2, color)
+            ui.disc(at(c, s, 0.04, -0.06), s * 0.27, color)
+            ui.disc(at(c, s, 0.26, 0.12), s * 0.18, color)
+            ui.rect(gui.rect(at(c, s, -0.2, 0.08), at(c, s, 0.26, 0.3)), 0.0, color)
+        }
+        .Lock => {
+            ui.rect(gui.rect(at(c, s, -0.34, -0.04), at(c, s, 0.34, 0.44)), s * 0.1, color)
+            let points = ui.take_points()
+            points.push(at(c, s, -0.22, -0.04))
+            let top = at(c, s, 0.0, -0.16)
+            for i in 0..17 { points.push(top.plus(toward(HALF + i.to_f32() / 16.0 * HALF).times(s).times(0.22))) }
+            points.push(at(c, s, 0.22, -0.04))
+            ui.line(points, gui.stroke(s * 0.1, color))
+            ui.give_points(move points)
+        }
+    }
+}
+
+/// Half a turn.
+priv const HALF: f32 = 3.1415926535897932
+
+/// A place on a sign's grid: its middle is 0, its edges are 0.5 away.
+priv fn at(c: gui.Pos2, s: f32, x: f32, y: f32) -> gui.Pos2 { c.add(x * s, y * s) }

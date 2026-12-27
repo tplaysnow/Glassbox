@@ -1,0 +1,67 @@
+namespace fmt
+
+const KB: u64 = 1024
+const MB: u64 = 1024 * 1024
+const GB: u64 = 1024 * 1024 * 1024
+const TB: u64 = 1024 * 1024 * 1024 * 1024
+
+test "plain values" {
+    assert bytes(0) == "0 B"
+    assert bytes(1023) == "1023 B"
+    assert bytes(KB) == "1 KB"
+    assert bytes(500 * KB) == "500 KB"
+    assert bytes(MB) == "1.0 MB"
+    assert bytes(MB * 37 / 2) == "18.5 MB"
+    assert bytes(250 * MB) == "250 MB"
+    assert bytes_parts(GB * 184 / 10) == Parts { value: "18.4", unit: "GB" }
+    assert bytes(512 * GB) == "512 GB"
+    assert bytes(2 * TB) == "2.00 TB"
+    assert bytes(150 * TB) == "150 TB"
+    assert bytes(std.u64.MAX) == "16777216 TB"
+    assert rate(1536.0) == "2 KB/s"
+    assert rate(0.5) == "0 B/s"
+}
+
+test "rounds before picking the unit" {
+    // Just below a unit boundary: the next unit, never "1024".
+    assert bytes(MB - KB / 2 - 1) == "1023 KB"
+    assert bytes(MB - KB / 2) == "1.0 MB"
+    assert bytes(MB - 1) == "1.0 MB"
+    assert bytes(1_073_000_000) == "1023 MB"
+    assert bytes(1_073_700_000) == "1.0 GB"
+    assert bytes(GB * 10239 / 10) == "1.00 TB"
+    assert rate((GB - 1).to_f64()) == "1.0 GB/s"
+    // Just below 100: whole numbers, never "100.0" / "100.00".
+    assert bytes(MB * 9994 / 100) == "99.9 MB"
+    assert bytes(MB * 9997 / 100) == "100 MB"
+    assert bytes(GB * 9996 / 100) == "100 GB"
+    assert bytes(TB * 99_996 / 1000) == "100 TB"
+    assert bytes(TB * 99_994 / 1000) == "99.99 TB"
+}
+
+test "never unnormalised near any boundary" {
+    for unit in [KB, MB, GB, TB] {
+        for edge in [unit * 100, unit * 1024] {
+            let step = std.num.max(edge / 4096, 1)
+            for k in 0..2048u64 {
+                for n in [edge.saturating_sub(k * step), edge + k * step] {
+                    let p = bytes_parts(n)
+                    let v = std.num.parse_f64(p.value)?
+                    assert p.unit == "B" || p.unit == "TB" || v < 1024.0
+                    assert v < 100.0 || !p.value.contains(".")
+                }
+            }
+        }
+    }
+}
+
+test "times, speeds and names" {
+    assert duration(59) == "59s" && duration(61) == "1m 1s" && duration(3_700) == "1h 1m" && duration(90_000) == "1d 1h"
+    assert ago_at(100, 120) == "just now" && ago_at(0, 60) == "1 min ago" && ago_at(0, 7_300) == "2 h ago"
+    assert ago_at(0, 90_000) == "yesterday" && ago_at(0, 3 * 86_400) == "3 days ago"
+    assert bits(1_000_000_000) == "1 Gbps" && bits(866_700_000) == "866.7 Mbps" && bits(54_000_000) == "54 Mbps"
+    assert ms(.Some(0.44)) == "0.4 ms" && ms(.Some(12.4)) == "12 ms" && ms(.None) == "—"
+    assert percent(0.04) == "0%" && percent(12.34) == "12.3%"
+    assert cpu_brand("13th Gen Intel(R) Core(TM) i9-13900K") == "13th Gen Intel Core i9-13900K"
+    assert cpu_brand("Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz") == "Intel Core i7-9700"
+}

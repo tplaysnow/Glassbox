@@ -1,0 +1,16 @@
+namespace gpu.nvml
+
+priv fn reasons(bits: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    add_reasons(bits, mut out)
+    out
+}
+
+test "bus ids and throttle reasons" {
+    assert bus_id_function("00000000:01:00.0") == .Some(0)
+    assert bus_id_function("00000000:65:00.1") == .Some(1)
+    assert bus_id_function("no function") is .None
+    assert reasons(1) == ["Idle"]
+    assert reasons(0x4 | 0x20) == ["Power limit", "Temperature"]
+    assert reasons(0).is_empty()
+}

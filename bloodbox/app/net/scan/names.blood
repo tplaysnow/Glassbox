@@ -1,0 +1,181 @@
+/// Names, models and services out of what devices say about themselves. Port of those parts of `src/net/scan.rs`.
+namespace net.scan
+
+/// "Johns-iPhone.local" is a usable host name; "6d4c1f0a-….local" or "Android.local" aren't.
+priv fn clean_host(h: str) -> Option<str> {
+    let first = util.trim_end_matches(h, ".").split(".").get_cloned(0) ?? ""
+    if first.is_empty() || first.len() > 63 || looks_like_id(first) || std.text.eq_ignore_ascii_case(first, "android") { return .None }
+    .Some(first)
+}
+
+/// UUIDs, serial numbers and MAC-ish strings make bad names: 12+ hex digits in a row (ignoring - and :),
+/// or mostly hex overall.
+priv fn looks_like_id(s: str) -> bool {
+    let (run, longest, hex): (u64, u64, u64) = (0, 0, 0)
+    for c in std.bytes.of_str(s) {
+        if std.text.is_ascii_hexdigit(c) {
+            run += 1
+            hex += 1
+            longest = std.num.max(longest, run)
+        } else if c != '-' && c != ':' { run = 0 }
+    }
+    longest >= 12 || s.len() >= 24 && hex * 10 >= s.len() * 7
+}
+
+/// ["_airplay", "_tcp", "local"] -> "_airplay._tcp".
+priv fn service_type(labels: Vec<str>) -> Option<str> {
+    let n = labels.len()
+    if n < 3 || !std.text.eq_ignore_ascii_case(labels[n - 1], "local") { return .None }
+    let proto = std.text.ascii_lower_str(labels[n - 2])
+    let svc = std.text.ascii_lower_str(labels[n - 3])
+    if !svc.starts_with("_") || !(proto == "_tcp" || proto == "_udp") || svc.len() > 40 { return .None }
+    .Some("$svc.$proto")
+}
+
+/// Which service's instance name makes the best device name (lower is better); 20 isn't a name at all.
+priv fn instance_priority(ty: str) -> u8 {
+    match ty {
+        "_airplay._tcp" => 0
+        "_googlecast._tcp" => 1
+        "_companion-link._tcp" => 2
+        "_raop._tcp" | "_sonos._tcp" => 3
+        "_device-info._tcp" => 4
+        "_ipp._tcp" | "_ipps._tcp" | "_printer._tcp" | "_pdl-datastream._tcp" => 5
+        "_smb._tcp" | "_afpovertcp._tcp" | "_adisk._tcp" => 6
+        "_hap._tcp" | "_hap._udp" => 7
+        "_spotify-connect._tcp" => 8
+        _ => 20
+    }
+}
+
+/// A human instance name. Cast devices put theirs in TXT "fn"; AirPlay audio and Sonos use "ID@Name";
+/// Spotify's generated "SpZc-…" names aren't names.
+priv fn friendly_instance(ty: str, instance: str, txt: Vec<str>) -> Option<str> {
+    if instance_priority(ty) >= 20 { return .None }
+    let name = if ty == "_googlecast._tcp" { proto.txt_get(txt, "fn")? } else { instance.clone() }
+    if ty != "_googlecast._tcp" && util.split_once(instance, "@") is .Some(two) {
+        if looks_like_id(two.0) || two.0.starts_with("RINCON_") { name = two.1.clone() }
+    }
+    name = proto.trim(name)
+    let bad = name.is_empty() || name.len() > 80 || looks_like_id(name) || name.starts_with("SpZc-") || proto.has_control(name)
+    if bad { .None } else { .Some(name) }
+}
+
+/// Tidy UPnP friendly names: Sonos says "192.168.1.27 - Sonos One - RINCON_…" (keep "Sonos One"),
+/// others embed their IP or serial.
+priv fn clean_upnp_name(n: str, ip: std.sys.Ipv4Addr) -> Option<str> {
+    let own = ip.text()
+    let parts: Vec<str> = []
+    for raw in n.split(" - ") {
+        let p = proto.trim(raw)
+        if !(p.is_empty() || p == own || p.starts_with("RINCON_") || looks_like_id(p)) { parts.push(p) }
+    }
+    let out = trim_dashes(std.text.join(parts, " - "))
+    if out.is_empty() || proto.is_ipv4(out) { .None } else { .Some(out) }
+}
+
+/// Without dashes and white space at its ends.
+priv fn trim_dashes(s: str) -> str {
+    let out = proto.trim(s)
+    while out.starts_with("-") || out.ends_with("-") {
+        let from: u64 = if out.starts_with("-") { 1 } else { 0 }
+        let to = if out.len() > from && out.ends_with("-") { out.len() - 1 } else { out.len() }
+        out = proto.trim(out[from..to])
+    }
+    out
+}
+
+/// Model strings from TXT records: Apple model identifiers, Cast "md", printer "ty".
+priv fn txt_model(ty: str, txt: Vec<str>) -> Option<str> {
+    let key = match ty {
+        "_device-info._tcp" | "_airplay._tcp" => "model"
+        "_raop._tcp" => "am"
+        "_googlecast._tcp" => "md"
+        "_ipp._tcp" | "_ipps._tcp" | "_printer._tcp" | "_pdl-datastream._tcp" => "ty"
+        _ => return .None
+    }
+    let m = proto.txt_get(txt, key)?
+    if m.len() <= 80 { .Some(m) } else { .None }
+}
+
+/// Keep a banner only if it's mostly readable text; trimmed to 120 chars.
+priv fn printable(raw: str) -> Option<str> {
+    let s = proto.trim(raw)
+    let (all, good): (u64, u64) = (0, 0)
+    let out: str = ""
+    for c in s.chars() {
+        all += 1
+        if c >= ' ' && c <= '~' {
+            good += 1
+            if good <= 120 { out.push_scalar(c) }
+        }
+    }
+    if good < 3 || good * 10 < all * 9 { return .None }
+    let t = out.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// What an open service said: its first line, or the Server header for HTTP / RTSP.
+priv fn said(data: [u8], is_web: bool) -> Option<str> {
+    if data.len() == 0 { return .None }
+    let lines = std.text.from_utf8_lossy(data).lines()
+    if !is_web { return if lines.is_empty() { .None } else { printable(lines[0]) } }
+    for l in lines {
+        if util.split_once(l, ":") is .Some(kv) && std.text.eq_ignore_ascii_case(proto.trim(kv.0), "server") { return printable(kv.1) }
+    }
+    .None
+}
+
+/// What DNS-SD said about one device.
+priv struct Seen {
+    ip: std.sys.Ipv4Addr
+    /// Friendly instance name, and its priority.
+    name: Option<str> = .None
+    name_rank: u8 = 0
+    host: Option<str> = .None
+    model: Option<str> = .None
+    model_rank: u8 = 0
+}
+
+/// The last record named `name` (lowercase; `names` are those of `recs`) for which `pick` finds something.
+priv fn record_of<T>(recs: Vec<proto.Record>, names: Vec<str>, name: str, pick: proto.RData -> Option<T>) -> Option<T> {
+    let i = recs.len()
+    while i > 0 {
+        i -= 1
+        if names[i] == name { let found = pick(recs[i].data); if found is .Some(_) { return found } }
+    }
+    .None
+}
+
+/// Instance PTRs (with their SRV / TXT / A records) from one DNS-SD response, credited to the device that owns
+/// them: the A record of the SRV target when present (a sleep proxy may answer for another device), else the sender.
+priv fn collect_instances(recs: Vec<proto.Record>, from: std.sys.Ipv4Addr, ips: Vec<std.sys.Ipv4Addr>, mut seen: Vec<Seen>) {
+    let names = [std.text.ascii_lower_str(proto.join(r.name)) for r in recs]
+    for r in recs {
+        let .Ptr(inst) = r.data else { continue }
+        let .Some(ty) = service_type(r.name) else { continue }
+        if inst.len() < 4 || ty == "_dns-sd._udp" { continue }
+        let key = std.text.ascii_lower_str(proto.join(inst))
+        let host = record_of(recs, names, key) { d => if d is .Srv { target, .. } { .Some(target.clone()) } else { .None } }
+        let owner = from
+        if host is .Some(h) {
+            let a = record_of(recs, names, std.text.ascii_lower_str(h)) { d => if d is .A(ip) { .Some(ip) } else { .None } }
+            if a is .Some(ip) && ips.contains(ip) { owner = ip }
+        }
+        if !ips.contains(owner) { continue }
+        let i: u64 = 0
+        while i < seen.len() && seen[i].ip != owner { i += 1 }
+        if i == seen.len() { seen.push(Seen { ip: owner }) }
+        let txt = record_of(recs, names, key) { d => if d is .Txt(t) { .Some(t.clone()) } else { .None } } ?? []
+        let rank = instance_priority(ty)
+        if (seen[i].name is .None || rank < seen[i].name_rank) && friendly_instance(ty, inst[0], txt) is .Some(name) {
+            seen[i].name = .Some(name)
+            seen[i].name_rank = rank
+        }
+        if seen[i].host is .None && host is .Some(h) && clean_host(h) is .Some(_) { seen[i].host = .Some(h) }
+        if (seen[i].model is .None || rank < seen[i].model_rank) && txt_model(ty, txt) is .Some(m) {
+            seen[i].model = .Some(m)
+            seen[i].model_rank = rank
+        }
+    }
+}

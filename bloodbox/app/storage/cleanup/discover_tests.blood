@@ -1,0 +1,101 @@
+/// Tests of `discover.blood`. They only look.
+namespace storage.cleanup
+
+test "names and lists" {
+    assert and_list([]) == ""
+    assert and_list(["Chrome"]) == "Chrome"
+    assert and_list(["Chrome", "Edge"]) == "Chrome and Edge"
+    assert and_list(["Chrome", "Edge", "Firefox"]) == "Chrome, Edge and Firefox"
+    assert is_thumb_cache("thumbcache_256.db")
+    assert is_thumb_cache("IconCache_idx.db")
+    assert !is_thumb_cache("thumbcache_256.db-wal")
+    assert !is_thumb_cache("NotifyIcon")
+    assert same_or_inside(r"C:\a\B", r"c:\A")
+    assert same_or_inside(r"C:\A", r"c:\a")
+    assert !same_or_inside(r"C:\ab", r"C:\a")
+    assert is_cloud_tag(0x9000_001A)
+    assert is_cloud_tag(0x9000_701A)
+    assert !is_cloud_tag(0xA000_0003) // mount point / junction
+    assert !is_cloud_tag(0xA000_000C) // symlink
+}
+
+test "paths" {
+    assert join(r"C:\a\/", r"b\c") == r"C:\a\b\c"
+    assert under(.None, "x") is .None && under(.Some(r"C:\a"), "x") == .Some(r"C:\a\x")
+    assert either(.None, .Some("b")) == .Some("b") && either(.Some("a"), .Some("b")) == .Some("a")
+    assert looks_temp(r"C:\x\TEMP") && looks_temp(r"E:\tmp\mine") && !looks_temp(r"C:\Temperature\x") && !looks_temp(r"C:\SystemTemp")
+}
+
+/// Missing folders, files, duplicates and folders inside others of the list are left out.
+test "existing folders" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("existing")?
+        for d in ["a\\in", "ab"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        new_file("$case\\file", 1)?
+        let list: Vec<Option<str>> = [
+            .Some("$case\\a\\in"), .None, .Some("$case\\missing"), .Some("$case\\file"), .Some("$case\\ab\\")
+            .Some("$case/a/"), .Some("${std.text.upper(case)}\\A"), .Some("$case\\a\\in"), .Some("\\"), .Some("")
+        ]
+        assert existing(list) == ["$case\\ab", "$case\\a"]
+        // An item whose folders don't exist isn't listed, and neither is a second one of the same name.
+        let l: Vec<storage.CleanItem> = []
+        add(mut l, old_files("x", "X", ""), [.Some("$case\\missing")])
+        assert l.is_empty()
+        add(mut l, old_files("x", "X", ""), [.Some("$case\\a")])
+        add(mut l, old_files("x", "Y", ""), [.Some("$case\\ab")])
+        assert l.len() == 1 && l[0].title == "X" && l[0].paths == ["$case\\a"]
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Real folders only: not files, not links.
+test "subfolders" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("subdirs")?
+        for d in ["one", "two", "link"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        new_file("$case\\file", 1)?
+        set_mount_point("$case\\link", "$case\\one")
+        let found = subdirs(case)
+        found.sort()
+        assert found == ["$case\\one", "$case\\two"]
+        assert subdirs("$case\\missing").is_empty()
+        unlink("$case\\link")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Every profile's caches count, the browser is named once, and a browser without caches isn't named.
+test "browser and app caches" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("caches")?
+        for d in [
+            "Google\\Chrome\\User Data\\Default\\Cache\\Cache_Data", "Google\\Chrome\\User Data\\Profile 1\\GPUCache"
+            "Google\\Chrome Beta\\User Data\\ShaderCache", "Microsoft\\Edge\\User Data\\Default\\Bookmarks"
+            "Mozilla\\Firefox\\Profiles\\made-up.default\\cache2", "Mozilla\\Firefox\\Profiles\\other\\storage"
+            "Code\\CachedData", "Slack\\Local Storage", "Microsoft\\Teams\\Cache"
+        ] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        let e = Places { local: .Some(case.clone()), local_low: .None, roaming: .Some(case.clone()), home: .None, windir: r"C:\Windows", program_data: .None, downloads: .None }
+        let c = browser_caches(e)
+        assert c.names == ["Chrome", "Firefox"]
+        assert c.paths == [
+            .Some("$case\\Google\\Chrome\\User Data\\Default\\Cache\\Cache_Data"), .Some("$case\\Google\\Chrome\\User Data\\Profile 1\\GPUCache")
+            .Some("$case\\Google\\Chrome Beta\\User Data\\ShaderCache"), .Some("$case\\Mozilla\\Firefox\\Profiles\\made-up.default\\cache2")
+        ]
+        let c = app_caches(e)
+        assert c.names == ["VS Code", "Teams"] && c.paths == [.Some("$case\\Code\\CachedData"), .Some("$case\\Microsoft\\Teams\\Cache")]
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Every folder that may be deleted from passes the root guard, and none of it is a protected folder's parent.
+test "discovered roots are safe" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let items = discover()
+        assert items[0].id == "recycle-bin" && items[0].action is .EmptyRecycleBin
+        for it in items {
+            if !(it.action is .DeleteOld) { continue }
+            assert !it.paths.is_empty() && it.size is .None && it.safety is .Safe
+            for p in it.paths { assert !storage.actions.unsafe_to_empty(p) }
+        }
+    } }
+}

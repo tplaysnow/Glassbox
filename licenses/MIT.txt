@@ -1,0 +1,191 @@
+The parts of Glassbox.exe that are used under the MIT License: their copyright notices, then the license.
+
+====================================================================================================
+
+adler2 2.0.1
+    Copyright (C) Jonas Schievink <jonasschievink@gmail.com>
+ahash 0.8.17
+    Copyright (c) 2018 Tom Kaitchuck
+arboard 3.7.0
+    Copyright (c) 2022 The Arboard contributors
+bitflags 2.13.2
+    Copyright (c) 2014 The Rust Project Developers
+byteorder-lite 0.1.0
+    Copyright (c) 2015 Andrew Gallant
+cfg-if 1.0.5
+    Copyright (c) 2014 Alex Crichton
+crc32fast 1.5.6
+    Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+cursor-icon 1.2.0
+    Copyright (c) 2023 Kirill Chibisov
+ecolor 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+eframe 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+egui 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+egui-winit 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+egui_glow 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+emath 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+epaint 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+epaint_default_fonts 0.33.3
+    Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
+fdeflate 0.3.7
+    (names no copyright holder; The image-rs Developers (authors))
+flate2 1.1.11
+    Copyright (c) 2014-2026 Alex Crichton
+form_urlencoded 1.2.3
+    Copyright (c) 2013-2016 The rust-url developers
+glow 0.16.0
+    (names no copyright holder; Joshua Groves, Dzmitry Malyshau (authors))
+glutin-winit 0.5.0
+    Copyright © 2022 Kirill Chibisov
+idna 1.1.0
+    Copyright (c) 2013-2025 The rust-url developers
+idna_adapter 1.2.2
+    Copyright (c) The rust-url developers
+image 0.25.10
+    (names no copyright holder; The image-rs Developers (authors))
+libc 0.2.191
+    Copyright (c) The Rust Project Developers
+lock_api 0.4.14
+    Copyright (c) 2016 The Rust Project Developers
+log 0.4.35
+    Copyright (c) 2014 The Rust Project Developers
+memchr 2.8.4
+    Copyright (c) 2015 Andrew Gallant
+memoffset 0.9.1
+    Copyright (c) 2017 Gilad Naaman
+miniz_oxide 0.8.9
+    Copyright 2013-2014 RAD Game Tools and Valve Software
+    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+    Copyright (c) 2017 Frommi
+    Copyright (c) 2017-2024 oyvindln
+miniz_oxide 0.9.1
+    Copyright 2013-2014 RAD Game Tools and Valve Software
+    Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+    Copyright (c) 2017 Frommi
+    Copyright (c) 2017-2024 oyvindln
+nohash-hasher 0.2.0
+    Copyright 2018 Parity Technologies (UK) Ltd.
+ntapi 0.4.3
+    (names no copyright holder; MSxDOS (authors))
+num-traits 0.2.19
+    Copyright (c) 2014 The Rust Project Developers
+once_cell 1.21.4
+    (names no copyright holder; Aleksey Kladov (authors))
+parking_lot 0.12.5
+    Copyright (c) 2016 The Rust Project Developers
+parking_lot_core 0.9.12
+    Copyright (c) 2016 The Rust Project Developers
+percent-encoding 2.3.2
+    Copyright (c) 2013-2025 The rust-url developers
+pin-project-lite 0.2.19
+    (names no copyright holder; its contributors)
+png 0.18.1
+    Copyright (c) 2015 nwin
+profiling 1.0.18
+    Copyright (c) 2020 Philip Degarmo and other contributors
+raw-window-handle 0.6.2
+    Copyright (c) 2019 Osspial
+scopeguard 1.2.0
+    Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
+simd-adler32 0.3.10
+    Copyright (c) [2021] [Marvin Countryman]
+smallvec 1.16.7
+    Copyright (c) 2018 The Servo Project Developers
+smol_str 0.2.2
+    (names no copyright holder; Aleksey Kladov (authors))
+stable_deref_trait 1.2.1
+    Copyright (c) 2017 Robert Grosse
+static_assertions 1.1.0
+    Copyright (c) 2017 Nikolai Vazquez
+sysinfo 0.38.4
+    Copyright (c) 2015 Guillaume Gomez
+tracing 0.1.45
+    Copyright (c) 2019 Tokio Contributors
+tracing-core 0.1.37
+    Copyright (c) 2019 Tokio Contributors
+ttf-parser 0.25.1
+    Copyright (c) 2018 Yevhenii Reizner
+unicode-segmentation 1.14.0
+    Copyright (c) 2015 The Rust Project Developers
+url 2.5.9
+    Copyright (c) 2013-2025 The rust-url developers
+utf8_iter 1.1.0
+    Copyright Mozilla Foundation
+utf_types 1.0.0
+    Copyright Mozilla Foundation
+web-time 1.1.0
+    Copyright (c) 2023 dAxpeDDa
+webbrowser 1.2.8
+    Copyright (c) 2015-2022 Amod Malviya
+winapi 0.3.9
+    Copyright (c) 2015-2018 The winapi-rs Developers
+windows 0.62.2
+    Copyright (c) Microsoft Corporation.
+windows-collections 0.3.2
+    Copyright (c) Microsoft Corporation.
+windows-core 0.62.2
+    Copyright (c) Microsoft Corporation.
+windows-future 0.3.2
+    Copyright (c) Microsoft Corporation.
+windows-link 0.2.1
+    Copyright (c) Microsoft Corporation.
+windows-numerics 0.3.1
+    Copyright (c) Microsoft Corporation.
+windows-result 0.4.1
+    Copyright (c) Microsoft Corporation.
+windows-strings 0.5.1
+    Copyright (c) Microsoft Corporation.
+windows-sys 0.52.0
+    Copyright (c) Microsoft Corporation.
+windows-sys 0.61.2
+    Copyright (c) Microsoft Corporation.
+windows-targets 0.52.6
+    Copyright (c) Microsoft Corporation.
+windows-threading 0.2.1
+    Copyright (c) Microsoft Corporation.
+windows_x86_64_msvc 0.52.6
+    Copyright (c) Microsoft Corporation.
+zerocopy 0.8.66
+    Copyright 2023 The Fuchsia Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+====================================================================================================
+
+bytemuck 1.25.2
+    Copyright (c) 2019 Daniel "Lokathor" Gee.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

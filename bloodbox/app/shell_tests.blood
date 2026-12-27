@@ -1,0 +1,98 @@
+namespace shell
+
+priv fn press_at(x: f32, y: f32, pressed: bool) -> gui.Event { .PointerButton { pos: gui.pos2(x, y), button: .Primary, pressed, mods: gui.Mods {} } }
+
+test "five tabs fit between title and controls" {
+    assert TABS.len() == TAB_LABELS.len() && TABS.len() == TAB_SHARES.len()
+    // 780 px window: the title ends near x 150 and the controls start 272 px from the right.
+    let t = tabs_rect(gui.ltrb(0.0, 0.0, 780.0, 48.0), 166.0, 780.0 - 288.0)
+    assert t.left() >= 166.0 - 0.01 && t.right() <= 780.0 - 288.0 + 0.01 && t.width() >= 300.0
+    // Room for each label (about 7 px a letter) and for the badge beside "AI".
+    for i in 0..TAB_LABELS.len() { assert glass.segment(t, TAB_SHARES, i).width() >= TAB_LABELS[i].len().to_f32() * 7.0 + 14.0 }
+    let last = glass.segment(t, TAB_SHARES, 4)
+    assert last.width() / 2.0 >= 27.0
+    assert std.f32.abs(last.right() - t.right()) < 0.01
+    // Wide windows: centered, 95 px a tab on average.
+    let wide = tabs_rect(gui.ltrb(0.0, 0.0, 1600.0, 48.0), 230.0, 1600.0 - 288.0)
+    assert wide.width() == 474.0
+    assert std.f32.abs(wide.center().x - 800.0) < 0.01
+}
+
+test "card guard drops the rest of a double click" {
+    let card = gui.ltrb(100.0, 50.0, 300.0, 170.0)
+    let held = false
+    // Second press of a double-click on the card: dropped, and so is its release (a frame later).
+    let ev: Vec<gui.Event> = [.PointerMoved(gui.pos2(150.0, 90.0)), press_at(150.0, 90.0, true)]
+    guard_clicks(mut ev, card, true, mut held)
+    assert ev == [gui.Event.PointerMoved(gui.pos2(150.0, 90.0))]
+    assert held
+    ev = [press_at(150.0, 90.0, false)]
+    guard_clicks(mut ev, card, false, mut held) // the guard may have expired meanwhile
+    assert ev.is_empty() && !held
+    // Elsewhere, or once the guard has expired, clicks go through untouched.
+    ev = [press_at(400.0, 90.0, true), press_at(400.0, 90.0, false)]
+    guard_clicks(mut ev, card, true, mut held)
+    assert ev.len() == 2
+    ev = [press_at(150.0, 90.0, true), press_at(150.0, 90.0, false)]
+    guard_clicks(mut ev, card, false, mut held)
+    assert ev.len() == 2
+    // Other buttons are never touched.
+    ev = [.PointerButton { pos: gui.pos2(150.0, 90.0), button: .Secondary, pressed: true, mods: gui.Mods {} }]
+    guard_clicks(mut ev, card, true, mut held)
+    assert ev.len() == 1 && !held
+}
+
+test "pointer script parses strictly and in time order" {
+    let zero = os.Instant { ns: 0 }
+    let s = PointerScript.parse("click:10,20@5; hover:1,2@1;clik:3,3@2;hover:1,1@inf;hover:1,1@nan;hover:x,1@1;Click: 7 , 8 @ 3", zero)
+    assert s.steps == [
+        Step { at: 1.0, click: false, pos: gui.pos2(1.0, 2.0) }, Step { at: 3.0, click: true, pos: gui.pos2(7.0, 8.0) }
+        Step { at: 5.0, click: true, pos: gui.pos2(10.0, 20.0) }
+    ]
+    assert PointerScript.parse("nonsense", zero).steps.is_empty()
+    assert PointerScript.parse("hover:1,1@-1", zero).steps.is_empty()
+    assert PointerScript.parse("", zero).steps.is_empty()
+}
+
+test "a click's release comes in the next frame, before what else is due" {
+    let s = PointerScript.parse("click:10,20@1;hover:5,5@1", os.Instant { ns: 1_000_000_000 })
+    let ev: Vec<gui.Event> = []
+    s.feed(mut ev, os.Instant { ns: 1_900_000_000 })
+    assert ev.is_empty()
+    s.feed(mut ev, os.Instant { ns: 2_000_000_000 })
+    assert ev == [gui.Event.PointerMoved(gui.pos2(10.0, 20.0)), press_at(10.0, 20.0, true)]
+    ev.clear()
+    s.feed(mut ev, os.Instant { ns: 2_000_000_001 })
+    assert ev == [press_at(10.0, 20.0, false), gui.Event.PointerMoved(gui.pos2(5.0, 5.0))]
+    ev.clear()
+    s.feed(mut ev, os.Instant { ns: 9_000_000_000 })
+    assert ev.is_empty()
+}
+
+test "settings survive the file and nonsense in it" {
+    let s = Settings { transparency: 0.25, glow: 1.5, shine: 0.0, ambient: 2.0, frosted: false }
+    assert s.to_text() == "transparency=0.250\nglow=1.500\nshine=0.000\nambient=2.000\nbackdrop=clear\n"
+    assert Settings.parse(s.to_text()) == s
+    assert Settings.parse("") == Settings {}
+    let odd = Settings.parse("transparency = 7\r\nglow=nan\nshine=-3\nambient=inf\nbackdrop= CLEAR \nwhat\n=\nglow=")
+    assert odd == Settings { transparency: 1.0, glow: 1.0, shine: 0.0, ambient: 1.0, frosted: false }
+    assert Settings.parse("backdrop=anything").frosted
+}
+
+test "seconds as Rust's as_secs_f32" {
+    assert secs_between(os.Instant { ns: 5 }, os.Instant { ns: 1_500_000_005 }) == 1.5
+    assert secs_between(os.Instant { ns: 9 }, os.Instant { ns: 5 }) == 0.0
+}
+
+/// The size stands at byte 16 of a PNG, most significant byte first.
+priv fn png_size(b: Vec<u8>) -> (u64, u64) { (b[18].to_u64() * 256 + b[19].to_u64(), b[22].to_u64() * 256 + b[23].to_u64()) }
+
+test "pngs fit and are opaque" {
+    let shot = gui.Screenshot { tag: 0, w: 300, h: 90, rgba: Vec.filled(300 * 90 * 4, 0u8) }
+    let full = png(shot, std.u64.MAX)
+    assert full[1] == 'P' && png_size(full) == (300u64, 90u64)
+    assert png_size(png(shot, 100)) == (100u64, 30u64)
+    assert png_size(png(shot, 299)) == (150u64, 45u64)
+    // An empty window (minimized) must not trap.
+    let _ = png(gui.Screenshot { tag: 0, w: 0, h: 0, rgba: [] }, 100)
+}

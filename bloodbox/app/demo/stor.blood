@@ -1,0 +1,298 @@
+/// The made-up drives and cleanup, and stand-ins for the workers behind the Storage tab: an analysis takes four
+/// seconds, cleaning one and a half; all of it a function of the lab's clock. Nothing on this PC is read or
+/// changed. `src/lab/stor.rs` is the same in Rust: change both.
+namespace demo
+
+pub const ANALYZE: f64 = 4.0
+const CLEAN: f64 = 1.5
+/// A disk refresh is done after this long, a look for things to clean when the last item is measured.
+const REFRESH: f64 = 1.2
+
+/// Seconds into a look for things to clean when item `i` has its size.
+priv fn measured(i: u64) -> f64 { 0.35 + 0.14 * i.to_f64() }
+
+pub struct SpaceRun { pub root: str, pub start: f64, pub stopped: Option<f64> = .None }
+/// The folder of the tree shown, and when it was finished.
+pub struct Shown { pub root: str, pub done: f64 }
+pub struct Cleaned { pub id: str, pub start: f64 }
+pub struct Labelled { pub root: str, pub label: str }
+/// Something to tell the user in a toast.
+pub struct Notice { pub text: str, pub bad: bool = false }
+
+/// What `StorHub` does in the lab: the same calls, and what the user started, on the lab's clock.
+pub struct StorSim {
+    pub words: Words = Words {}
+    pub space: Option<SpaceRun> = .None
+    pub shown: Option<Shown> = .None
+    pub tree: Option<storage.SpaceTree> = .None
+    /// Which tree that is (`SpaceState.tree` and `.scan`).
+    pub trees: u64 = 0
+    pub scan: Option<f64> = .None
+    pub cleaned: Vec<Cleaned> = []
+    pub sense: Option<storage.StorageSense> = .None
+    pub labels: Vec<Labelled> = []
+    pub refresh: Option<f64> = .None
+    /// Cleanups whose end the user has been told of.
+    priv told: u64 = 0
+    priv notices: Vec<Notice> = []
+    /// Changes with every action, so that views made before it are made again.
+    priv acts: u64 = 0
+}
+
+/// As the app finds it: C:\ was analyzed 25 minutes ago, unless there is nothing to see.
+pub fn StorSim.new(words: Words) -> StorSim {
+    let s = StorSim { words }
+    if !(words.fresh || words.empty || words.error) {
+        s.shown = .Some(Shown { root: "C:\\", done: -1500.0 })
+        s.tree = .Some(tree("C:\\", -1500.0))
+        s.trees = 1
+    }
+    s
+}
+
+pub fn StorSim.is_analyzing(s: StorSim, t: f64) -> bool {
+    if s.space is .Some(r) { r.stopped is .None && t - r.start < ANALYZE } else { false }
+}
+
+pub fn StorSim.analyze(mut s: StorSim, root: str, t: f64) {
+    if s.is_analyzing(t) { return }
+    s.acts += 1
+    s.space = .Some(SpaceRun { root: root.clone(), start: t })
+}
+
+pub fn StorSim.cancel_analyze(mut s: StorSim, t: f64) {
+    if !s.is_analyzing(t) { return }
+    s.acts += 1
+    if s.space is .Some(r) { s.space = .Some(SpaceRun { root: r.root.clone(), start: r.start, stopped: .Some(t) }) }
+}
+
+pub fn StorSim.refresh_disks(mut s: StorSim, t: f64) {
+    s.acts += 1
+    s.refresh = .Some(t)
+}
+
+/// The tree stays as it is: nothing was moved.
+pub fn StorSim.recycle_node(mut s: StorSim, name: str) {
+    s.acts += 1
+    s.notices.push(Notice { text: "Moved “$name” to the Recycle Bin" })
+}
+
+priv fn StorSim.is_measuring(s: StorSim, t: f64) -> bool {
+    if s.scan is .Some(a) { t - a < measured(clean_items().len()) } else { false }
+}
+
+pub fn StorSim.scan_cleanup(mut s: StorSim, t: f64) {
+    if s.is_measuring(t) { return }
+    s.acts += 1
+    s.scan = .Some(t)
+}
+
+/// Call every frame while the Cleanup page is shown: the first visit looks by itself.
+pub fn StorSim.visit_cleanup(mut s: StorSim, t: f64) {
+    if s.words.fresh && s.scan is .None { s.scan_cleanup(t) }
+}
+
+pub fn StorSim.run_cleanup(mut s: StorSim, id: str, t: f64) {
+    for c in s.cleaned { if c.id == id && t - c.start < CLEAN { return } }
+    s.acts += 1
+    s.cleaned.push(Cleaned { id: id.clone(), start: t })
+}
+
+pub fn StorSim.set_sense(mut s: StorSim, move new: storage.StorageSense) {
+    s.acts += 1
+    s.sense = .Some(move new)
+}
+
+pub fn StorSim.set_label(mut s: StorSim, root: str, label: str) {
+    s.acts += 1
+    s.labels.retain { l => l.root != root }
+    s.labels.push(Labelled { root: root.clone(), label: label.clone() })
+    s.notices.push(Notice { text: "Drive renamed" })
+}
+
+pub fn StorSim.eject(mut s: StorSim, letter: u8) {
+    s.acts += 1
+    s.notices.push(Notice { text: "${storage.letter_text(letter)}: can be removed safely" })
+}
+
+/// What to tell the user since the last call: what was said above, and cleanups that are done.
+pub fn StorSim.take_notices(mut s: StorSim, t: f64) -> Vec<Notice> {
+    while s.told < s.cleaned.len() && t - s.cleaned[s.told].start >= CLEAN {
+        for i in clean_items() { if i.id == s.cleaned[s.told].id { s.notices.push(Notice { text: freed(i) }) } }
+        s.told += 1
+    }
+    let out: Vec<Notice> = []
+    for n in s.notices { out.push(Notice { text: n.text.clone(), bad: n.bad }) }
+    s.notices = []
+    out
+}
+
+priv fn freed(i: storage.CleanItem) -> str {
+    let size = fmt.bytes(i.size ?? 0)
+    if i.action is .Recycle { "Moved $size to the Recycle Bin" } else { "Freed $size" }
+}
+
+priv fn StorSim.busy(s: StorSim, t: f64) -> bool {
+    for c in s.cleaned { if t - c.start < CLEAN + 0.2 { return true } }
+    if s.refresh is .Some(a) && t - a < REFRESH + 0.2 { return true }
+    s.is_analyzing(t) || s.is_measuring(t - 0.2) || s.is_measuring(t)
+}
+
+/// Call at the start of every frame: an analysis that is done brings its tree.
+pub fn StorSim.advance(mut s: StorSim, t: f64) {
+    let root = ""
+    let done: f64 = 0.0
+    if s.space is .Some(r) {
+        if r.stopped is .Some(_) || t - r.start < ANALYZE { return }
+        root = r.root.clone()
+        done = r.start + ANALYZE
+    } else { return }
+    if s.shown is .Some(x) && x.done == done { return }
+    s.tree = .Some(tree(root, done))
+    s.trees += 1
+    s.acts += 1
+    s.shown = .Some(Shown { root: move root, done })
+}
+
+/// Views with the same number are the same: keep one until this changes (ten times a second at most).
+pub fn StorSim.version(s: StorSim, t: f64) -> (u64, i64) {
+    (s.acts, if s.busy(t) { std.f64.floor(t * 10.0).to_i64() + QUICK } else { std.f64.floor(t).to_i64() })
+}
+
+/// What the tab shows at `t`. The tree itself stays in `tree`.
+pub fn StorSim.view_at(s: StorSim, t: f64, zero: os.Instant) -> storage.StorView {
+    storage.StorView { drives: s.drives(t, zero), space: s.space_at(t, zero), cleanup: s.cleanup(t, zero) }
+}
+
+/// A disk's rates: read, write (bytes/s) and busy time (percent).
+@derive(Copy)
+priv struct Load { read: f64, write: f64, busy: f64 }
+
+/// How a disk's load moves at second `k`.
+priv fn swing(id: u64, k: i64, p: f64) -> f64 {
+    let burst: f64 = if noise(id, floor_div(k, 3)) > 0.9 { 2.4 } else { 1.0 }
+    (0.55 + 0.45 * wave(secs(k) * 0.047 + noise(id, 1) + p)) * (0.75 + 0.5 * noise(id + 2, k)) * burst
+}
+
+priv fn load(d: DiskSeed, k: i64) -> Load {
+    let id = 700 + d.disk.number.to_u64() * 10
+    Load {
+        read: std.f64.round(d.read * swing(id, k, 0.0))
+        write: std.f64.round(d.write * swing(id, k, 0.4))
+        busy: std.f64.min(d.busy * swing(id, k, 0.2), 100.0)
+    }
+}
+
+priv fn StorSim.drives(s: StorSim, t: f64, zero: os.Instant) -> storage.Drives {
+    let k = std.f64.floor(t).to_i64()
+    let read_at: f64 = -20.0
+    if s.refresh is .Some(a) && t - a >= REFRESH { read_at = a + REFRESH }
+    let d = storage.Drives { updated: .Some(at(zero, secs(floor_div(k, 2) * 2))), rates_updated: .Some(at(zero, secs(k))), disks_updated: .Some(at(zero, read_at)) }
+    if s.words.empty { return d }
+    if s.words.error {
+        d.error = .Some("Windows didn’t list the drives.")
+        return d
+    }
+    d.volumes = volumes()
+    let from = k - storage.STOR_HIST.to_i64() + 1
+    if s.words.fresh { from = std.num.max(from, 0) }
+    let n = (k - from + 1).to_u64()
+    let all_read: Vec<f64> = Vec.filled(n, 0.0f64)
+    let all_write: Vec<f64> = Vec.filled(n, 0.0f64)
+    for seed in move disk_seeds() {
+        let hist: Vec<Load> = []
+        for i in 0..n {
+            let h = load(seed, from + i.to_i64())
+            all_read[i] += h.read
+            all_write[i] += h.write
+            hist.push(h)
+        }
+        let last = hist[n - 1]
+        for v in mut d.volumes {
+            if !v.disks.contains(seed.disk.number) { continue }
+            v.read_ps = last.read
+            v.write_ps = last.write
+            v.active = last.busy.to_f32()
+        }
+        let latency = seed.latency
+        let x = (move seed).disk
+        x.read_ps = last.read
+        x.write_ps = last.write
+        x.active = last.busy.to_f32()
+        x.queue = (last.busy / 100.0 * 1.6).to_f32()
+        x.latency_ms = if last.busy > 0.0 { (latency * (0.9 + last.busy / 100.0)).to_f32() } else { 0.0 }
+        if x.temperature_c is .Some(c) { x.temperature_c = .Some((c.to_f64() + std.f64.round(2.0 * wave(secs(k) * 0.013))).to_f32()) }
+        for h in hist {
+            x.active_hist.push(h.busy.to_f32())
+            x.read_hist.push(h.read.to_f32())
+            x.write_hist.push(h.write.to_f32())
+        }
+        d.disks.push(move x)
+    }
+    d.read_hist = [v.to_f32() for v in all_read]
+    d.write_hist = [v.to_f32() for v in all_write]
+    for v in mut d.volumes { for l in s.labels { if l.root == v.root { v.label = l.label.clone() } } }
+    d
+}
+
+priv fn StorSim.space_at(s: StorSim, t: f64, zero: os.Instant) -> storage.SpaceState {
+    let v = storage.SpaceState {}
+    if s.tree is .Some(_) {
+        v.tree = .Some(s.trees)
+        v.scan = s.trees
+    }
+    if s.shown is .Some(x) {
+        v.target = .Some(x.root.clone())
+        v.started = .Some(at(zero, x.done - ANALYZE))
+    }
+    if s.space is .Some(r) {
+        v.scanning = s.is_analyzing(t)
+        v.target = .Some(r.root.clone())
+        v.started = .Some(at(zero, r.start))
+        v.progress = progress(r.root, std.f64.min(((r.stopped ?? t) - r.start) / ANALYZE, 1.0))
+        if r.stopped is .Some(_) { v.error = .Some("Cancelled") } else if !v.scanning && s.words.error {
+            v.error = .Some("This folder can’t be read.")
+            v.tree = .None
+        }
+    }
+    v
+}
+
+priv fn StorSim.cleanup(s: StorSim, t: f64, zero: os.Instant) -> storage.CleanupState {
+    // How long ago the look for things to clean began.
+    let ago: Option<f64> = if s.scan is .Some(a) { .Some(t - a) } else { .None }
+    let c = storage.CleanupState { sense: if s.sense is .Some(x) { x.clone() } else { sense_now() }, sense_loaded: true, updated: .Some(at(zero, -60.0)) }
+    if s.words.fresh { c.sense_loaded = (ago ?? 0.0) > 0.15 }
+    if s.words.error { c.sense = storage.StorageSense { error: .Some("Storage Sense’s settings couldn’t be read.") } }
+    if s.words.empty { return c }
+    if !s.words.fresh || (ago ?? 0.0) >= 0.1 { c.items = clean_items() }
+    c.scanning = s.is_measuring(t)
+    if s.scan is .Some(a) {
+        if !c.scanning { c.updated = .Some(at(zero, a + measured(c.items.len()))) } else if s.words.fresh { c.updated = .None }
+    }
+    let i: u64 = 0
+    for x in mut c.items {
+        let outcome = freed(x)
+        // A look starts over: outcomes go, sizes come back one by one.
+        if ago is .Some(gone) {
+            x.result = .None
+            x.result_ok = false
+            if gone < measured(i) {
+                x.size = .None
+                x.files = 0
+            }
+        }
+        for done in s.cleaned {
+            if done.id != x.id { continue }
+            if t - done.start < CLEAN { x.busy = true } else if s.scan is .None || done.start > (s.scan ?? 0.0) {
+                if x.action is .Recycle {} else { c.freed += x.size ?? 0 }
+                x.size = .Some(0)
+                x.files = 0
+                x.result = .Some(outcome.clone())
+                x.result_ok = true
+            }
+        }
+        i += 1
+    }
+    c
+}

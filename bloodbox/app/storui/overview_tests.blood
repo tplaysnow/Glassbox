@@ -1,0 +1,303 @@
+namespace storui.overview
+
+test "Confirm format waits after the first click" {
+    assert confirm_step(.None, 0.5) == .Arm
+    assert confirm_step(.Some(0.0), 0.5) == .Wait && confirm_step(.Some(0.499), 0.5) == .Wait
+    assert confirm_step(.Some(0.5), 0.5) == .Go && confirm_step(.Some(3.9), 0.5) == .Go
+}
+
+const BUTTON: gui.Rect = gui.ltrb(50.0, 50.0, 250.0, 84.0)
+
+/// Whether a frame with `events`, `secs` after the last one, has a click that may format.
+fn counts_as_click(mut ui: gui.Ui, mut input: gui.Input, secs: f64, move events: Vec<gui.Event>, focus: bool) -> bool {
+    input.time += secs
+    input.events = move events
+    ui.begin_frame(mut input)
+    let r = ui.interact(BUTTON, gui.id("format"), .Click)
+    if focus { ui.request_focus(gui.id("format")) }
+    let yes = deliberate(ui, r)
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    ui.end_frame(mut frame, mut out)
+    yes
+}
+
+fn mouse_click(mut ui: gui.Ui, mut input: gui.Input, secs: f64) -> bool {
+    let a = counts_as_click(mut ui, mut input, secs, [.PointerMoved(BUTTON.center()), button(true)], false)
+    let b = counts_as_click(mut ui, mut input, 0.05, [button(false)], false)
+    a || b
+}
+fn button(pressed: bool) -> gui.Event { .PointerButton { pos: BUTTON.center(), button: .Primary, pressed, mods: gui.Mods {} } }
+
+fn enter(mut ui: gui.Ui, mut input: gui.Input, secs: f64, pressed: bool, repeat: bool) -> bool {
+    counts_as_click(mut ui, mut input, secs, [.Key { key: .Enter, pressed, repeat, mods: gui.Mods {} }], false)
+}
+
+test "Confirm format ignores double clicks and keys held down" { provide { std.Unsafe } { provide { os.Host } {
+    let ui = gui.Ui.new()
+    let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 800.0, 600.0), time: 1.0 }
+    let _ = counts_as_click(mut ui, mut input, 0.0, [], false)
+    assert mouse_click(mut ui, mut input, 1.0)
+    // The second click of a double click, and the third of a triple click.
+    assert !mouse_click(mut ui, mut input, 0.1)
+    assert !mouse_click(mut ui, mut input, 0.1)
+    assert mouse_click(mut ui, mut input, 1.0)
+    let _ = counts_as_click(mut ui, mut input, 0.5, [], true)
+    assert enter(mut ui, mut input, 0.5, true, false)
+    assert !enter(mut ui, mut input, 0.5, true, true)
+    assert !enter(mut ui, mut input, 0.03, true, true)
+    let _ = enter(mut ui, mut input, 0.1, false, false)
+    assert enter(mut ui, mut input, 0.5, true, false)
+} } }
+
+test "sizes" {
+    assert size(0) == fmt.bytes(0) && size(931 << 30) == "931 GB"
+    assert size(7_314_000_000_000) == "6.65 TB" && size(50 << 40) == "50.0 TB" && size(200 << 40) == "200 TB"
+    assert size_parts(1_099_511_627_776 / 1000 * 996).unit == "TB"
+    assert marketing(1_000_204_886_016) == "1 TB" && marketing(500_107_862_016) == "500 GB" && marketing(1_500_301_910_016) == "1.5 TB"
+    assert marketing(1000) == fmt.bytes(1000) && !size(std.u64.MAX).is_empty() && !marketing(std.u64.MAX).is_empty()
+}
+
+test "pieces fill the bar, and each can be hit" {
+    let w: Vec<f32> = []
+    spread(mut w, 0, 500.0, 4.0, 12.0) { i => 1.0 }
+    assert w.is_empty()
+    let lengths = [1.0e12f64, 1.0e6, 5.0e11, 0.0]
+    spread(mut w, 4, 500.0, 4.0, 12.0) { i => lengths[i] }
+    let sum: f32 = 0.0
+    for x in w { sum += x; assert x >= 11.99 }
+    assert std.f32.abs(sum + 12.0 - 500.0) < 0.1 && w[0] > w[2]
+    // More pieces than there is room for, and lengths that say nothing.
+    spread(mut w, 40, 100.0, 4.0, 12.0) { i => 0.0 }
+    assert w.len() == 40
+    spread(mut w, 3, 100.0, 4.0, 12.0) { i => std.f64.NAN }
+    assert w.len() == 3
+}
+
+test "names of drives" {
+    let line = ""
+    add_name(mut line, storage.Volume { letter: .Some('D'), label: "Data" })
+    assert line == "Data (D:)" && same("D:\\", "d:") && !same("D:\\", "E:\\") && bare("C:\\\\") == "C:"
+    assert name_limit("fat32") == 11 && name_limit("exFAT") == 15 && name_limit("NTFS") == 32
+    assert serial_text(0x0A1B2C3D) == "0A1B-2C3D"
+}
+
+/// Where button `k` of the details is, if they have `n`.
+fn act_at(b: Bench, k: u64, n: u64) -> gui.Pos2 {
+    let right = b.area.max.x - 18.0
+    let half = (netui.widgets.DETAIL_W - 36.0) / 2.0
+    let y = b.area.max.y - 16.0 - (((n + 1) / 2 - k / 2).to_f32() * 40.0 - 8.0) + 16.0
+    gui.pos2(right - half * (if k % 2 == 0 { 1.5f32 } else { 0.5 }), y)
+}
+
+/// Chooses the drive whose card is in this place, and waits for the details.
+fn open_card(mut b: Bench, col: u64, row: u64) needs { os.Host, desk.All } {
+    b.click(gui.pos2(b.area.min.x + 100.0 + 295.0 * col.to_f32(), b.area.min.y + 230.0 + 248.0 * row.to_f32()))
+    b.rest()
+}
+
+test "what a drive's buttons ask for" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(lab_view(3.0))
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        b.rest()
+        open_card(mut b, 0, 1)
+        assert b.overview.picked() == .Some("U:\\") && s.asked() == ""
+        b.click(act_at(b, 0, 7))
+        b.click(act_at(b, 2, 7))
+        b.click(act_at(b, 3, 7))
+        b.click(act_at(b, 4, 7))
+        b.click(act_at(b, 5, 7))
+        assert s.asked() == "open U:\\; properties U:\\; optimize; eject U; disk management"
+        b.click(act_at(b, 1, 7))
+        assert s.asked() == "analyze U:\\" && b.cx.to_stor == .Some(.Space)
+        // Windows' own drive can't be ejected or formatted: five buttons, the last one alone.
+        b.turn(1.0)
+        b.click(gui.pos2(100.0, 300.0))
+        b.rest()
+        b.click(act_at(b, 4, 5))
+        assert b.overview.picked() == .Some("C:\\") && s.asked() == "disk management"
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+test "Format asks twice" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(lab_view(3.0))
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        b.rest()
+        open_card(mut b, 0, 1)
+        let at = act_at(b, 6, 7)
+        // A double click only asks.
+        b.click(at)
+        b.click(at)
+        assert s.asked() == "" && b.overview.armed is .Some(_)
+        b.turn(1.0)
+        b.click(at)
+        assert s.asked() == "format U for 7" && b.overview.armed is .None
+        // Four seconds later the first click is forgotten.
+        b.turn(1.0)
+        b.click(at)
+        b.turn(4.1)
+        b.click(at)
+        assert s.asked() == ""
+        // Escape takes it back and leaves the drive chosen; the next one closes the details.
+        b.key(.Escape)
+        assert b.overview.armed is .None && b.overview.sel is .Some(_)
+        b.key(.Escape)
+        assert b.overview.sel is .None
+        b.rest()
+        assert b.overview.shown is .None
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+test "keys walk over the cards, open and rename" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(lab_view(3.0))
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        b.rest()
+        b.key(.ArrowRight)
+        b.key(.ArrowRight)
+        b.key(.ArrowDown)
+        // With the details open three cards fit in a row.
+        assert b.overview.picked() == .Some("U:\\")
+        b.key(.ArrowDown)
+        b.key(.ArrowUp)
+        b.key(.ArrowLeft)
+        assert b.overview.picked() == .Some("C:\\")
+        b.key(.Enter)
+        assert s.asked() == "open C:\\"
+        b.key(.F(2))
+        b.rest()
+        b.input.events.push(.Text("System"))
+        b.turn(0.1)
+        b.key(.Enter)
+        assert s.asked() == "label C:\\ System" && b.overview.rename is .None
+        // Escape keeps the old name, and so does the same name again.
+        b.key(.F(2))
+        b.input.events.push(.Text("Other"))
+        b.turn(0.1)
+        b.key(.Escape)
+        assert b.overview.rename is .None && b.overview.sel is .Some(_)
+        b.key(.F(2))
+        b.key(.Enter)
+        assert s.asked() == ""
+        // White space around it, of any script, makes it no other name.
+        assert b.v.drives.volumes[0].root == "C:\\"
+        b.key(.F(2))
+        b.input.events.push(.Text("\u{a0}${b.v.drives.volumes[0].label}\u{3000}"))
+        b.turn(0.1)
+        b.key(.Enter)
+        assert b.overview.rename is .None && s.asked() == ""
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+test "an analysis that is running is not started again" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(lab_view(3.0))
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        s.set_busy(true)
+        b.v.space.target = .Some("G:\\")
+        b.rest()
+        open_card(mut b, 0, 0)
+        b.click(act_at(b, 1, 5))
+        assert s.asked() == "" && b.cx.to_stor == .Some(.Space) && b.cx.actions.len() == 1
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+test "a drive another page asks for" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(storage.StorView {})
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        // It waits until the drives are read.
+        show_volume(mut b.ui, 'g')
+        b.turn(0.1)
+        b.turn(0.1)
+        assert b.overview.sel is .None
+        b.v = lab_view(1.0)
+        b.turn(0.1)
+        assert b.overview.picked() == .Some("G:\\")
+        show_volume(mut b.ui, 'Q')
+        b.turn(0.1)
+        b.turn(0.1)
+        assert b.overview.picked() == .Some("G:\\")
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+test "a rested page wants no frames and allocates nothing" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(lab_view(70.0))
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        for round in 0..4u64 {
+            b.show_disks = round >= 2
+            if round == 1 { show_volume(mut b.ui, 'M') }
+            if round == 3 { storui.disks.show_disk(mut b.ui, 3) }
+            b.rest()
+            assert b.out.repaint_after == std.f64.INFINITY
+            let before = std.perf.heap_allocs()
+            for _ in 0..20 { b.turn(0.1) }
+            assert std.perf.heap_allocs() == before
+        }
+    }
+    assert b.ui.unbalanced == 0
+} } }
+
+/// What no PC should say.
+fn odd_view() -> storage.StorView {
+    let v = storage.StorView {}
+    let huge = std.u64.MAX
+    v.drives.volumes = [
+        storage.Volume {}
+        storage.Volume { root: "\\\\?\\Volume{1}\\", total: huge, free: huge, read_ps: std.f64.NAN, write_ps: std.f64.INFINITY, active: std.f32.NAN, disks: [9, 9, 1] }
+        storage.Volume { letter: .Some('Q'), root: "Q:\\", total: huge, free: 0, read_ps: -5.0, write_ps: 1.0e300, active: -3.0, disks: [1], cluster: 0xFFFF_FFFF, serial: 0xFFFF_FFFF, read_only: true }
+        storage.Volume { letter: .Some(49), root: "", total: 1, free: huge, kind: .Removable, label: "Ünïcödé 名前 with a very long name that never ends", fs: "exFAT", disks: [2] }
+        storage.Volume { letter: .Some('N'), root: "N:\\", kind: .Network }
+    ]
+    let nan = std.f32.NAN
+    v.drives.read_hist = [nan, std.f32.INFINITY, -1.0]
+    v.drives.write_hist = [nan]
+    v.drives.disks = [
+        storage.Disk {}
+        storage.Disk { number: 1, size: huge, active: nan, queue: nan, latency_ms: std.f32.INFINITY, read_ps: std.f64.NAN, temperature_c: .Some(nan), active_hist: [nan, 200.0], read_hist: [nan, 1.0], write_hist: [std.f32.INFINITY, -1.0] }
+        storage.Disk {
+            number: 2, model: "  ", size: 5, temperature_c: .Some(-400.0), temperature_warn_c: .Some(nan)
+            partitions: [
+                storage.Partition { length: huge, letter: .Some('Q') }, storage.Partition { length: huge, letter: .Some('V') }, storage.Partition { length: 0, kind: .Other("") }
+                storage.Partition { kind: .Unallocated, length: 1 }, storage.Partition { kind: .Efi, letter: .Some(49) }, storage.Partition { label: "x" }
+            ]
+            health: storage.Health { status: .Failing, wear_percent: .Some(255), available_spare: .Some(255), power_on_hours: .Some(huge), media_errors: .Some(huge), data_read: .Some(huge), note: .Some("") }
+        }
+        storage.Disk { number: 0xFFFF_FFFF, size: huge, health: storage.Health { needs_admin: true } }
+    ]
+    v
+}
+
+test "odd numbers from Windows stop nothing" { provide { std.Unsafe } { provide { os.Host } {
+    let s = Stand.new()
+    let b = Bench.new(odd_view())
+    provide { StandNet(s), StandStor(s), StandGpu(s), StandProcs(s), StandPc(s) } {
+        for area in [gui.ltrb(16.0, 60.0, 764.0, 504.0), gui.ltrb(16.0, 60.0, 1184.0, 764.0), gui.ltrb(16.0, 60.0, 60.0, 90.0)] {
+            b.area = area
+            for disks in [false, true] {
+                b.show_disks = disks
+                b.key(.Escape)
+                for _ in 0..6 {
+                    b.key(.ArrowRight)
+                    b.key(.ArrowDown)
+                    b.rest()
+                    for y in 0..8u64 { b.hover(gui.pos2(area.min.x + 40.0, area.min.y + 90.0 * y.to_f32())) }
+                    for x in 0..12u64 { b.hover(gui.pos2(area.min.x + 30.0 + 60.0 * x.to_f32(), area.min.y + 135.0)) }
+                }
+            }
+        }
+        b.v = storage.StorView {}
+        for disks in [false, true] { b.show_disks = disks; b.rest() }
+        b.v.drives.error = .Some("")
+        for disks in [false, true] { b.show_disks = disks; b.rest() }
+    }
+    assert b.ui.unbalanced == 0
+} } }

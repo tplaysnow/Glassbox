@@ -1,0 +1,216 @@
+/// The details of the chosen disk: health, what it is, its partitions, and what it does. Port of src/storui/disks.rs.
+namespace storui.disks
+
+/// Paints the details of `st.shown` into `rect`, in a region of their own.
+priv fn detail(mut ui: gui.Ui, rect: gui.Rect, mut st: State, d: storage.Drives, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let .Some(shown) = index_of(d, st.shown) else { return }
+    let disk = d.disks[shown]
+    let inner = rect.shrink2(18.0, 16.0)
+    let badge = gui.rect_at(inner.min.add(0.0, 2.0), 40.0, 40.0)
+    storui.glyphs.drive_badge(mut ui, badge, .Fixed, disk.media, disk.bus)
+    let x = badge.max.x + 12.0
+    let cross = gui.rect_around(gui.pos2(inner.max.x - 8.0, inner.min.y + 10.0), 24.0, 24.0)
+    let close = ui.interact(cross, gui.id("stor-disks-close"), .Click)
+    glass.close_glyph(mut ui, cross.center(), close.hovered)
+    if close.clicked { st.select = .None; return }
+    ui.galley(gui.pos2(x, badge.min.y - 1.0), glass.elided(mut ui, say_model(mut st.line, disk), cross.min.x - 8.0 - x, gui.font_sb(17.0), glass.TEXT))
+    storui.overview.say(mut st.line, ["Disk ${disk.number}", " · ", disk.kind_label(), " · ", storui.overview.marketing(disk.size)])
+    ui.galley(gui.pos2(x, badge.min.y + 23.0), glass.elided(mut ui, st.line, inner.max.x - x - 4.0, gui.font(12.5), glass.text2()))
+
+    let button_h: f32 = 32.0
+    let top = inner.max.y - button_h
+    let body = gui.ltrb(inner.min.x, badge.max.y + 16.0, inner.max.x + 8.0, top - 12.0)
+    if body.height() > 20.0 {
+        ui.begin_scope(body)
+        ui.clip = body.intersect(rect)
+        ui.begin_scroll(ui.id().with("stor-disks-detail").with_n(disk.number.to_u64()))
+        detail_body(mut ui, disk, d, mut st, mut cx)
+        let _ = ui.end_scroll()
+        let _ = ui.end_scope()
+    }
+    let half = (inner.width() - 8.0) / 2.0
+    if glass.pill_button(mut ui, gui.id("stor-disks-opt"), gui.rect_at(gui.pos2(inner.min.x, top), half, button_h), "Optimize", .Glass, false).clicked { desk.Pc.optimize_drives() }
+    if glass.pill_button(mut ui, gui.id("stor-disks-dm"), gui.rect_at(gui.pos2(inner.min.x + half + 8.0, top), half, button_h), "Disk Management", .Glass, false).clicked { desk.Pc.disk_management() }
+}
+
+priv fn detail_body(mut ui: gui.Ui, disk: storage.Disk, d: storage.Drives, mut st: State, mut cx: pages.Cx) {
+    let w = ui.available_width() - 8.0
+    health(mut ui, w, disk, cx.is_admin)
+    ui.add_space(4.0)
+    netui.widgets.divider(mut ui, w)
+    let copied = ""
+    counters(mut ui, w, disk.health, mut st.line)
+    device(mut ui, w, disk, mut st.line, mut copied)
+    netui.widgets.divider(mut ui, w)
+    let letter = partitions(mut ui, w, disk, d, mut st.line)
+    activity_facts(mut ui, w, disk, mut st)
+    ui.add_space(8.0)
+    if !copied.is_empty() { cx.toast(copied, false) }
+    if letter is .Some(l) {
+        storui.overview.show_volume(mut ui, l)
+        cx.to_stor = .Some(.Overview)
+    }
+}
+
+/// The status and the temperature, what else is known about them, and how worn it is.
+priv fn health(mut ui: gui.Ui, w: f32, disk: storage.Disk, is_admin: bool) {
+    let h = disk.health
+    let (r, _) = ui.allocate(w, 64.0, .Hover)
+    let (status, color) = health_status(disk)
+    let _ = glass.caps(mut ui, r.min, "Health", glass.text2())
+    let c = r.min.add(12.0, 36.0)
+    let known = h.status != .Unknown
+    storui.glyphs.shield(mut ui, c, 22.0, h.status == .Healthy, color)
+    if known { glass.glow(mut ui, gui.rect_around(c, 18.0, 18.0), 9.0, glass.rgba(color, 60), 16.0) }
+    let g = glass.elided(mut ui, status, w * 0.55, gui.font_sb(19.0), if known { glass.lerp_color(color, gui.WHITE, 0.35) } else { glass.text2() })
+    ui.galley(gui.pos2(c.x + 18.0, c.y - g.size().y / 2.0), g)
+    if temperature(disk) is .Some(t) {
+        let _ = glass.caps(mut ui, gui.pos2(r.max.x - 84.0, r.min.y), "Temperature", glass.text2())
+        let g = ui.line_of("${fmt.f0(t)}°", gui.font_sb(22.0), glass.TEXT)
+        let x = r.max.x - g.size().x
+        storui.glyphs.thermometer(mut ui, gui.pos2(x - 11.0, c.y), 17.0, temp_color(disk, t))
+        ui.galley(gui.pos2(x, c.y - g.size().y / 2.0), g)
+    }
+    if h.note is .Some(note) {
+        let g = storui.overview.para(mut ui, note, w, gui.font(12.0), glass.text2(), 3)
+        let (r, _) = ui.allocate(w, g.size().y + 6.0, .Hover)
+        ui.galley(r.min, g)
+    }
+    if h.wear_percent is .Some(wear) {
+        ui.add_space(6.0)
+        let (r, _) = ui.allocate(w, 40.0, .Hover)
+        let _ = glass.caps(mut ui, r.min, "Wear", glass.text2())
+        let _ = ui.text(gui.pos2(r.max.x, r.min.y + 6.0), .RightCenter, "$wear% of rated life used", gui.font_sb(12.0), glass.TEXT)
+        netui.widgets.progress(mut ui, gui.rect_at(gui.pos2(r.min.x, r.min.y + 20.0), w, 10.0), std.f32.max(wear.to_f32() / 100.0, 0.012), if wear >= 90 { glass.RED } else if wear >= 70 { glass.ORANGE } else { glass.GREEN })
+    }
+    if h.needs_admin && !known {
+        ui.add_space(6.0)
+        explain_admin(mut ui, w, is_admin)
+    }
+}
+
+/// Why there is no health, and what would help.
+priv fn explain_admin(mut ui: gui.Ui, w: f32, is_admin: bool) {
+    let text = if is_admin {
+        "This drive didn’t report health data. Some USB enclosures and RAID controllers hide SMART from Windows."
+    } else {
+        "Windows only shares SMART / NVMe health with apps running as administrator. Use “Run as administrator” on the Processes tab to see wear, error counters and power-on time."
+    }
+    let g = storui.overview.para(mut ui, text, w - 50.0, gui.font(12.0), glass.text2(), 6)
+    let (r, _) = ui.allocate(w, g.size().y + 22.0, .Hover)
+    glass.material(mut ui, r, 14.0, glass.Mat {
+        fill: (10, 4), tint: .Some((glass.BLUE, 0.05)), edge_tint: .Some((glass.BLUE, 0.3)), band: 6.0, band_strength: 0.8, rim: 0.8, shadow: .None, spot: 0
+    })
+    storui.glyphs.shield(mut ui, r.min.add(20.0, 22.0), 20.0, false, glass.rgba(glass.TEAL, 230))
+    ui.galley(r.min.add(38.0, 11.0), g)
+}
+
+/// What the disk counts over its life.
+priv fn counters(mut ui: gui.Ui, w: f32, h: storage.Health, mut line: str) {
+    let any = false
+    if h.available_spare is .Some(n) { storui.overview.fact(mut ui, w, "Available spare", "$n%"); any = true }
+    if h.power_on_hours is .Some(n) {
+        storui.overview.say(mut line, [util.thousands(n), " h · ", fmt.duration(if n > std.u64.MAX / 3600 { std.u64.MAX } else { n * 3600 })])
+        storui.overview.fact(mut ui, w, "Powered on", line)
+        any = true
+    }
+    for c in [("Power cycles", h.power_cycles), ("Unsafe shutdowns", h.unsafe_shutdowns), ("Media errors", h.media_errors)] {
+        if c.1 is .Some(n) { storui.overview.fact(mut ui, w, c.0, util.thousands(n)); any = true }
+    }
+    for c in [("Data read", h.data_read), ("Data written", h.data_written)] {
+        if c.1 is .Some(n) { storui.overview.fact(mut ui, w, c.0, decimal(n)); any = true }
+    }
+    if any { netui.widgets.divider(mut ui, w) }
+}
+
+/// Makers of drives count lifetime data in units of 1000: "12.4 TB".
+priv fn decimal(b: u64) -> str {
+    let v = b.to_f64()
+    if v >= 1.0e12 { "${fmt.fixed(v / 1.0e12, 1)} TB" } else if v >= 1.0e9 { "${fmt.fixed(v / 1.0e9, 0)} GB" } else { fmt.bytes(b) }
+}
+
+priv fn device(mut ui: gui.Ui, w: f32, disk: storage.Disk, mut line: str, mut copied: str) {
+    netui.widgets.section(mut ui, w, "Device")
+    let (model, serial, firmware) = (util.trim(disk.model).to_owned(), util.trim(disk.serial).to_owned(), util.trim(disk.firmware).to_owned())
+    storui.overview.copy_fact(mut ui, w, "Model", if model.is_empty() { "Unknown" } else { model }, mut copied)
+    if !serial.is_empty() { storui.overview.copy_fact(mut ui, w, "Serial", serial, mut copied) }
+    if !firmware.is_empty() { storui.overview.copy_fact(mut ui, w, "Firmware", firmware, mut copied) }
+    storui.overview.fact(mut ui, w, "Bus", disk.bus.label())
+    storui.overview.fact(mut ui, w, "Media", match disk.media { .Ssd => "Solid-state (SSD)", .Hdd => "Spinning disk (HDD)", .Unknown => "Unknown" })
+    storui.overview.say(mut line, [storui.overview.marketing(disk.size), " · ", storui.overview.size(disk.size)])
+    storui.overview.fact(mut ui, w, "Size", line)
+    if disk.trim is .Some(on) { storui.overview.fact(mut ui, w, "TRIM", if on { "Enabled" } else { "Disabled" }) }
+    storui.overview.fact(mut ui, w, "Partition style", match disk.style { .Gpt => "GPT", .Mbr => "MBR", .Raw => "Not initialized", .Unknown => "Unknown" })
+    if temperature(disk) is .Some(t) {
+        storui.overview.say(mut line, [fmt.f0(t), " °C · warns at ", fmt.f0(warn_c(disk)), " °C"])
+        storui.overview.fact(mut ui, w, "Temperature", line)
+    }
+    if disk.removable { storui.overview.fact(mut ui, w, "Removable", "Yes") }
+}
+
+/// The disk's pieces. Returns the letter of the drive that was clicked.
+priv fn partitions(mut ui: gui.Ui, w: f32, disk: storage.Disk, d: storage.Drives, mut line: str) -> Option<u8> {
+    netui.widgets.section(mut ui, w, "Partitions")
+    let clicked: Option<u8> = .None
+    let all = pieces_of(disk, d)
+    for i in 0..all.count {
+        let p = piece_at(all, i, disk, d)
+        let is_drive = p.letter is .Some(_)
+        let (r, resp) = ui.allocate(w, 26.0, if is_drive { .Click } else { .Hover })
+        let y = r.center().y
+        let swatch = gui.rect_around(gui.pos2(r.min.x + 6.0, y), 10.0, 10.0)
+        if p.kind is .Unallocated | .Unknown { ui.rect_stroke(swatch, 3.0, gui.stroke(1.0, glass.white(70)), .Inside) } else {
+            let color = color_of(p, d)
+            glass.glow(mut ui, swatch, 3.0, glass.rgba(color, 90), 8.0)
+            ui.rect(swatch, 3.0, glass.rgba(color, 230))
+        }
+        say_piece(mut line, p, all, disk, d)
+        let color = if is_drive { netui.widgets.LINK } else { glass.TEXT }
+        let size = ui.line_of(storui.overview.size(p.length), gui.font_sb(12.5), glass.text2())
+        let g = glass.elided(mut ui, line, w - 30.0 - size.size().x - 10.0, gui.font(12.5), color)
+        let at = gui.pos2(r.min.x + 20.0, y - g.size().y / 2.0)
+        ui.galley(at, g)
+        ui.galley(gui.pos2(r.max.x - size.size().x, y - size.size().y / 2.0), size)
+        if is_drive && resp.hovered {
+            ui.segment(at.add(0.0, 16.0), gui.pos2(at.x + g.size().x, at.y + 16.0), gui.stroke(1.0, color))
+            ui.set_cursor(.PointingHand)
+        }
+        if resp.clicked { clicked = p.letter }
+    }
+    if disk.partitions.is_empty() {
+        let g = storui.overview.para(mut ui, "The full partition table needs administrator rights; only lettered volumes are shown.", w, gui.font(11.5), glass.text3(), 3)
+        let (r, _) = ui.allocate(w, g.size().y + 6.0, .Hover)
+        ui.galley(r.min.add(0.0, 4.0), g)
+    }
+    clicked
+}
+
+/// Makes `line` the piece's name in the list.
+priv fn say_piece(mut line: str, p: Piece, all: Pieces, disk: storage.Disk, d: storage.Drives) {
+    line.clear()
+    if volume_at(d, p.letter) is .Some(i) { storui.overview.add_name(mut line, d.volumes[i]); return }
+    if p.letter is .Some(l) { line.push(storage.letter_text(l)); line.push(":"); return }
+    match p.kind {
+        .Efi => line.push("EFI system")
+        .Msr => line.push("Microsoft reserved")
+        .Recovery => line.push("Recovery")
+        _ => say_label(mut line, p, all, disk, d)
+    }
+}
+
+priv fn activity_facts(mut ui: gui.Ui, w: f32, disk: storage.Disk, mut st: State) {
+    netui.widgets.divider(mut ui, w)
+    netui.widgets.section(mut ui, w, "Activity")
+    storui.overview.fact(mut ui, w, "Active time", fmt.percent(std.f32.min(storui.overview.finite(disk.active), 100.0)))
+    storui.overview.fact(mut ui, w, "Read", fmt.rate(disk.read_ps))
+    storui.overview.fact(mut ui, w, "Write", fmt.rate(disk.write_ps))
+    storui.overview.fact(mut ui, w, "Queue length", fmt.f2(storui.overview.finite(disk.queue)))
+    storui.overview.fact(mut ui, w, "Average latency", fmt.ms(.Some(storui.overview.finite(disk.latency_ms))))
+    let n = disk.active_hist.len()
+    if n < 2 { return }
+    storui.overview.take_finite(mut st.hist, disk.active_hist)
+    for v in mut st.hist { v = std.f32.min(v, 100.0) }
+    ui.add_space(4.0)
+    let (r, _) = ui.allocate(w, 54.0, .Hover)
+    glass.sparkline(mut ui, r.shrink2(0.0, 4.0), st.hist, 100.0, storage.STOR_HIST, glass.heat(std.f32.max(st.hist[n - 1], 20.0)))
+}

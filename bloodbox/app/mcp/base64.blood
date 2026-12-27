@@ -1,0 +1,46 @@
+/// Base64, for pictures, install links and header values. Port of src/mcp/base64.rs.
+namespace mcp.base64
+
+const ABC: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn encode(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity((b.len + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < b.len {
+        let n = std.num.min(3u64, b.len - i)
+        let v = (b[i].to_u32() << 16) | (if n > 1 { b[i + 1].to_u32() << 8 } else { 0 }) | (if n > 2 { b[i + 2].to_u32() } else { 0 })
+        for k in 0..4u64 { out.push(if k <= n { ABC.byte(((v >> (18 - 6 * k).to_u32()) & 63).to_u64()) } else { '=' }) }
+        i += n
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn value(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52) }
+    if c == '+' || c == '-' { return .Some(62) }
+    if c == '/' || c == '_' { return .Some(63) }
+    .None
+}
+
+/// Accepts the URL-safe letters too, with or without the padding.
+pub fn decode(s: str) -> Option<Vec<u8>> {
+    let len = s.len()
+    while len > 0 && s.byte(len - 1) == '=' { len -= 1 }
+    if len % 4 == 1 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len / 4 * 3 + 2)
+    let i: u64 = 0
+    while i < len {
+        let n = std.num.min(4u64, len - i)
+        let v: u32 = 0
+        for k in 0..n {
+            let .Some(d) = value(s.byte(i + k)) else { return .None }
+            v = (v << 6) | d
+        }
+        v = v << (6 * (4 - n)).to_u32()
+        for k in 1..n { out.push(((v >> (24 - 8 * k).to_u32()) & 255).to_u8()) }
+        i += n
+    }
+    .Some(move out)
+}

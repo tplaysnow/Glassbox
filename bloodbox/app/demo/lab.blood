@@ -1,0 +1,66 @@
+/// The made-up PC on the lab's clock, for `app.lab` and tests. The Rust reference has the same in `src/lab`, and
+/// `dump.blood` proves that both agree: change both.
+///
+/// Times are seconds on the lab's clock (`frame * step`); `zero` is the `os.Instant` that stands for its second 0 (at
+/// least a few days after the clock's own start, since some things are older than the run). Nothing here touches the PC.
+namespace demo
+
+/// How the PC is doing: GLASSBOX_LAB_DATA. None of them: everything has been read and there is plenty of it.
+@derive(Copy, Eq, Show)
+pub struct Words {
+    /// Nothing has been read yet, as right after the start.
+    pub fresh: bool = false
+    /// There is nothing to show.
+    pub empty: bool = false
+    /// Windows doesn't say.
+    pub error: bool = false
+}
+
+pub fn Words.parse(s: str) -> Words {
+    let w = Words {}
+    for part in s.split(",") {
+        let p = part.trim()
+        if p == "fresh" { w.fresh = true }
+        if p == "empty" { w.empty = true }
+        if p == "error" { w.error = true }
+    }
+    w
+}
+
+/// The moment `secs` on the lab's clock (it may be before the start), to the nanosecond.
+pub fn at(zero: os.Instant, secs: f64) -> os.Instant {
+    let ns = std.f64.round((if secs < 0.0 { -secs } else { secs }) * 1.0e9).to_u64()
+    os.Instant { ns: if secs < 0.0 { zero.ns.saturating_sub(ns) } else { zero.ns + ns } }
+}
+
+/// Seconds since 1970 at `t`.
+pub fn unix(t: f64) -> u64 { UNIX + t.to_u64() }
+
+/// A smooth wave from -1 to 1 with period 1, made of plain arithmetic: every language gets the same bits.
+pub fn wave(x: f64) -> f64 {
+    let p = x - std.f64.floor(x)
+    if p < 0.5 { 16.0 * p * (0.5 - p) } else { -16.0 * (p - 0.5) * (1.0 - p) }
+}
+
+/// Noise from 0 up to 1 for step `k` of series `seed`.
+@overflow(wrap)
+pub fn noise(seed: u64, k: i64) -> f64 {
+    let h: u64 = (seed * 0x9E37_79B9_7F4A_7C15) ^ (k.to_u64() * 0xC2B2_AE3D_27D4_EB4F)
+    h = h ^ (h >> 30)
+    h = h * 0xBF58_476D_1CE4_E5B9
+    h = h ^ (h >> 27)
+    h = h * 0x94D0_49BB_1331_11EB
+    h = h ^ (h >> 31)
+    (h >> 11).to_f64() / 9007199254740992.0
+}
+
+/// `k / n` rounded down, also below zero; `n` is positive.
+priv fn floor_div(k: i64, n: i64) -> i64 {
+    let q = k / n
+    if k - q * n < 0 { q - 1 } else { q }
+}
+
+priv fn secs(k: i64) -> f64 { k.to_f64() }
+
+/// The graphics cards at `t`, as GLASSBOX_GPU_DEMO shows them.
+pub fn graphics(t: f64) -> gpu.GpuView needs { os.Host } { gpu.demo_view(t.to_f32(), "", os.now()) }

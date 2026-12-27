@@ -1,0 +1,338 @@
+/// What fills a drive or folder, and moving things out of it to the Recycle Bin. Port of that part of
+/// src/mcp/tools/storage.rs. The analyzed tree can hold millions of nodes: it is only borrowed here, for as short as
+/// possible, because whoever wants to change or draw it waits meanwhile. Nothing may call the hub while it is.
+namespace mcp.tools.storage
+
+/// `path` is `root` or somewhere below it.
+priv fn within(root: str, path: str) -> bool {
+    let r = util.trim_end_matches(root, "\\")
+    if path.len() < r.len() || !path.is_char_boundary(r.len()) || !std.text.eq_ignore_ascii_case(path[..r.len()], r) { return false }
+    path.len() == r.len() || path.byte(r.len()) == '\\'
+}
+
+/// The folder or file at `path` in the analyzed tree.
+priv fn locate(t: storage.SpaceTree, path: str) -> Option<u32> {
+    if !within(t.root_path, path) { return .None }
+    let id = storage.ROOT
+    let below = path[util.trim_end_matches(t.root_path, "\\").len()..].clone()
+    for part in below.split("\\") {
+        if part.is_empty() { continue }
+        let plain = std.text.is_ascii(part)
+        let low = small_letters(part)
+        let found: Option<u32> = .None
+        for c in t.node(id)?.children {
+            let n = t.node(c)?
+            if n.removed || n.kind == .SmallFiles { continue }
+            let same = if plain && std.text.is_ascii(n.name) { std.text.eq_ignore_ascii_case(n.name, part) } else { small_letters(n.name) == low }
+            if same { found = .Some(c); break }
+        }
+        id = found?
+    }
+    .Some(id)
+}
+
+/// The analysis covers `path`; Err says what to do if not.
+pub fn covered(cx: mcp.Ctx, path: str) -> Result<(), str> needs { os.Host } {
+    let there = cx.back.stor.loan().with { t => locate(t, path) is .Some(_) } ?? false
+    if there { .Ok(()) } else { .Err("The space analysis doesn't cover $path. Run analyze_space on it first.") }
+}
+
+priv fn space(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let path = mcp.tools.local_path(a.text_or("path", ""))?
+    if !a.flag("rescan") {
+        let known = cx.back.stor.loan().with { t =>
+            if locate(t, path) is .Some(id) { Option.Some(answer(t, id, a)) } else { Option<Result<mcp.tool.Output, str>>.None }
+        }
+        if move known is .Some(.Some(said)) { return move said }
+    }
+    read(cx, path, a)
+}
+
+/// What is to say about folder or file `id`.
+priv fn answer(t: storage.SpaceTree, id: u32, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let .Some(node) = t.node(id) else { return .Err("The analysis just changed. Try again.") }
+    let limit = (a.int("limit") ?? 25).to_u64()
+    let j: mcp.json.Json = .Obj([
+        ("path", .Str(t.path(id))), ("size_gb", mcp.tools.gb(node.size)), ("files", node.files.json()), ("folders", node.dirs.json()), ("read", .Str(fmt.ago(t.scanned_at)))
+    ])
+    if node.denied { j.set("note", .Str("Windows didn't let ${brand.NAME} read all of this folder.")) }
+    if id == storage.ROOT && t.denied_dirs > 0 { j.set("unreadable_folders", t.denied_dirs.json()) }
+    let view = a.text_or("view", "folders")
+    if view == "types" {
+        if id != storage.ROOT { return .Err("Types are added up for everything that was read: use path ${t.root_path}, or rescan this folder on its own.") }
+        let rows: Vec<mcp.json.Json> = [type_row(c) for c in t.categories if c.bytes > 0]
+        j.set("types", .Arr(move rows))
+    } else if view == "largest_files" {
+        let (ids, total) = biggest(t, id, limit)
+        let rows: Vec<mcp.json.Json> = []
+        for f in ids { if t.node(f) is .Some(n) { rows.push(file_row(t.path(f), n)) } }
+        j = j.with_some("more", mcp.tools.more(total, rows.len())).with("files_found", .Arr(move rows)).with_str("left_out", "Files under 1 MB")
+    } else if node.kind != .Dir {
+        j = j.with_str("changed", win.format_start(node.modified)).with_str("type", storage.analyzer.category_of_name(node.name, node.size).label())
+    } else {
+        let rows: Vec<mcp.json.Json> = []
+        let total: u64 = 0
+        for c in node.children {
+            let .Some(n) = t.node(c) else { continue }
+            if n.removed { continue }
+            total += 1
+            if rows.len() < limit { rows.push(child_row(n, node.size)) }
+        }
+        j = j.with_some("more", mcp.tools.more(total, rows.len())).with("contents", .Arr(move rows))
+    }
+    mcp.tool.ok(move j)
+}
+
+priv fn type_row(c: storage.CategoryTotal) -> mcp.json.Json { .Obj([("type", .Str(c.category.label())), ("size_gb", mcp.tools.gb(c.bytes)), ("files", c.files.json())]) }
+
+priv fn file_row(path: str, n: storage.Node) -> mcp.json.Json needs { os.Host } {
+    let kind = storage.analyzer.category_of_name(n.name, n.size).label()
+    .Obj([("path", .Str(path.clone())), ("size_mb", mcp.tools.mb(n.size)), ("type", .Str(kind)), ("changed", .Str(win.format_start(n.modified)))])
+}
+
+/// One of the things in a folder of `all` bytes.
+priv fn child_row(n: storage.Node, all: u64) -> mcp.json.Json {
+    let share = if all > 0 { n.size.to_f64() / all.to_f64() * 100.0 } else { 0.0 }
+    let (name, kind): (str, str) = match n.kind {
+        .SmallFiles => ("(${n.files} files under 1 MB)", "small files")
+        .File => (n.name.clone(), "file")
+        .Dir => (n.name.clone(), "folder")
+    }
+    let r: mcp.json.Json = .Obj([("name", .Str(name)), ("kind", .Str(kind)), ("size_mb", mcp.tools.mb(n.size)), ("percent", mcp.json.round(share, 1))])
+    if n.kind == .Dir { r.set("files", n.files.json()) }
+    if n.denied { r.set("partly_unreadable", .Bool(true)) }
+    r
+}
+
+/// The biggest files anywhere in folder `id`, at most `most`, and how many files there are to choose from. (The
+/// analysis keeps a list of the biggest of all it has read, but none of those may be in here.) Of two that are as big,
+/// the one with the lower id comes first.
+priv fn biggest(t: storage.SpaceTree, id: u32, most: u64) -> (Vec<u32>, u64) {
+    // Only the best so far are kept, in order: a drive has a great many files.
+    let best: Vec<(u64, u32)> = []
+    let count: u64 = 0
+    let todo: Vec<u32> = [id]
+    while (try todo.pop()).ok() is .Some(i) {
+        let .Some(n) = t.node(i) else { continue }
+        if n.removed { continue }
+        if n.kind == .Dir { todo.append_copy(n.children) }
+        if n.kind != .File { continue }
+        count += 1
+        let at = best.len()
+        while at > 0 && (best[at - 1].0 < n.size || (best[at - 1].0 == n.size && best[at - 1].1 > i)) { at -= 1 }
+        if at >= most { continue }
+        let _ = try best.insert(at, (n.size, i))
+        best.truncate(most)
+    }
+    ([b.1 for b in best], count)
+}
+
+/// The disk under `v` that shouldn't be read from end to end without a good reason, if there is one: its place in `disks`.
+priv fn weak(disks: Vec<storage.Disk>, v: storage.Volume) -> Option<u64> {
+    disks.find_index { d => v.disks.contains(d.number) && (d.health.unread || d.health.status == .Failing || d.health.status == .Warning) }
+}
+
+/// Windows' code for "in use by another program".
+const SHARING_VIOLATION: u32 = 32
+
+/// `path` leads to a folder. Links are followed.
+priv fn is_dir(path: str) -> bool needs { os.Host } {
+    let units = storage.actions.long_path(path)
+    units.push(0)
+    let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+    let h = os.Kernel.create_file(units, 0, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if h == os.INVALID_HANDLE || h == 0 {
+        // In use or closed to us: what the listing of its folder says, like Rust's standard library.
+        let why = os.Kernel.last_error()
+        if why != SHARING_VIOLATION && why != os.ERROR_ACCESS_DENIED { return false }
+        let entry = os.FindData {}
+        let found = os.Kernel.find_first(units, os.FIND_BASIC, mut entry, 0, .None, 0)
+        if found == os.INVALID_HANDLE || found == 0 { return false }
+        let _ = os.Kernel.find_close(found)
+        return (entry.attributes & os.FILE_ATTRIBUTE_REPARSE_POINT) == 0 && (entry.attributes & os.FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+    defer { let _ = os.Kernel.close(h) }
+    let info = os.FileInfo {}
+    os.Kernel.file_info(h, mut info) != 0 && (info.attributes & os.FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+/// How far a scan is that goes on.
+priv fn busy(s: storage.SpaceState) -> mcp.json.Json {
+    let p = s.progress
+    let done = if p.expected_bytes > 0 { "${fmt.fixed(std.f64.min(p.bytes.to_f64() / p.expected_bytes.to_f64() * 100.0, 99.0), 0)}%" } else { "${p.files} files" }
+    let top: Vec<mcp.json.Json> = []
+    for x in p.top {
+        if top.len() == 12 { break }
+        top.push(.Obj([("name", .Str(x.0.clone())), ("size_gb", mcp.tools.gb(x.1))]))
+    }
+    .Obj([
+        ("status", .Str("still_reading")), ("path", .Str(s.target.clone() ?? "")), ("progress", .Str(move done))
+        ("message", .Str("Call analyze_space with the same path again in a while; it goes on in the background."))
+        ("biggest_so_far", .Arr(move top))
+    ])
+}
+
+priv fn tell_progress(cx: mcp.Ctx, p: storage.SpaceProgress) needs { os.Host } {
+    let total: Option<f64> = if p.expected_bytes > 0 { .Some(p.expected_bytes.to_f64()) } else { .None }
+    cx.progress(p.bytes.to_f64(), total, "${p.files} files, ${fmt.bytes(p.bytes)} read")
+}
+
+/// Reads `path`, then answers. Says how far it is when it is still going after a while.
+priv fn read(cx: mcp.Ctx, path: str, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let hub = cx.back.stor
+    if !hub.is_analyzing() {
+        return match move begin(cx, path, a) {
+            .Ok(.None) => outcome(cx, path, a)
+            .Ok(.Some(waiting)) => .Ok(move waiting)
+            .Err(e) => .Err(move e)
+        }
+    }
+    let v = storage.StorView {}
+    hub.sync(mut v)
+    let target = v.space.target.clone() ?? ""
+    if target != "" && within(target, path) { return outcome(cx, path, a) }
+    if target == "" { target = "another folder" }
+    .Err("${brand.NAME} is reading $target right now. Wait for it, or stop it with stop_task if the user agrees.")
+}
+
+/// Starts to read `path`, if its disk is well or the user says so. Some(..) while they haven't answered yet.
+priv fn begin(cx: mcp.Ctx, path: str, a: mcp.tool.Args) -> Result<Option<mcp.tool.Output>, str> needs { os.Host } {
+    if !is_dir(path) { return .Err("$path isn't a folder or drive on this PC.") }
+    let hub = cx.back.stor
+    let l = mcp.tools.drive_letter(path[..2])?
+    let vol = volume(cx, l)?
+    // A sick disk is slow to say how it is; until it has, nothing else is read from it.
+    hub.want(.Disks, 12.0)
+    let v = storage.StorView {}
+    let _ = cx.wait(10.0) {
+        hub.sync(mut v)
+        let known = v.drives.disks_updated is .Some(_) && !v.drives.disks.any({ k => vol.disks.contains(k.number) && k.health.unread })
+        if known { Option.Some(true) } else { Option<bool>.None }
+    }
+    hub.sync(mut v)
+    if v.drives.disks_updated is .None { return .Err("${brand.NAME} is still checking the health of this PC's disks. Try again in a few seconds.") }
+    let .Some(at) = weak(v.drives.disks, vol) else {
+        // The drive's own size is known by now, so the progress can say how far along it is.
+        hub.analyze(path)
+        return .Ok(.None)
+    }
+    let k = v.drives.disks[at]
+    let about = "disk ${k.number} (${k.model})"
+    if !a.flag("even_if_failing") {
+        let note = k.health.note.clone() ?? "It reports problems."
+        let how = if k.health.unread { "may not be healthy" } else { "isn't healthy" }
+        return .Err("Drive ${storage.letter_text(l)}: is on $about, which $how: $note Reading all of a sick disk can finish it off, so nothing was read. Tell the user, and that what is on it should be backed up. If they want the analysis anyway, call again with even_if_failing.")
+    }
+    let why = if k.health.unread { "The health of this disk isn't known yet. If it is failing, this could make it worse." } else { "This disk reports problems. Reading all of it could make them worse." }
+    match move cx.ask(mcp.Ask { title: "Read all of $path", detail: "On $about", cost: .Care(why) }, .Storage(.Analyze(path.clone()))) {
+        .Err(e) => .Err(move e)
+        // Without "done" it is still waiting for the user.
+        .Ok(out) => {
+            let going = out.data.get("done") is .Some(_)
+            if going { .Ok(.None) } else { .Ok(.Some(move out)) }
+        }
+    }
+}
+
+/// Waits for the scan that is going on, and tells what came of it.
+priv fn outcome(cx: mcp.Ctx, path: str, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let hub = cx.back.stor
+    let v = storage.StorView {}
+    let said = os.now()
+    let ended = cx.wait(25.0) {
+        if said.elapsed() > 3.0 {
+            said = os.now()
+            hub.sync(mut v)
+            tell_progress(cx, v.space.progress)
+        }
+        if hub.is_analyzing() { Option<bool>.None } else { Option.Some(true) }
+    }
+    hub.sync(mut v)
+    if ended is .None { return mcp.tool.ok(busy(v.space)) }
+    let wrong = v.space.error.clone() ?? ""
+    if wrong == "Cancelled" { wrong = "The analysis was stopped." }
+    if wrong == "" { read_answer(cx, path, a) } else { .Err(wrong) }
+}
+
+/// The answer from what has just been read.
+priv fn read_answer(cx: mcp.Ctx, path: str, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let found = cx.back.stor.loan().with { t =>
+        // A folder that is a link was read where it leads.
+        if locate(t, path) is .Some(id) { answer(t, id, a) } else { Result<mcp.tool.Output, str>.Err("$path leads to ${t.root_path}. Use that path.") }
+    }
+    match move found {
+        .Some(reply) => move reply
+        .None => .Err("The analysis gave no result.")
+    }
+}
+
+// ------------------------------------------------------------------ the Recycle Bin
+
+/// What the tree has at `paths`, up to the first that can't be found: that one says why.
+priv fn look_up(t: storage.SpaceTree, paths: Vec<str>) -> Vec<Result<Picked, str>> {
+    let out: Vec<Result<Picked, str>> = []
+    for p in paths {
+        match mcp.tools.local_path(p) {
+            .Err(e) => { out.push(.Err(e.clone())); break }
+            .Ok(path) => {
+                let .Some(id) = locate(t, path) else {
+                    out.push(.Err("analyze_space hasn't shown $path. Analyze its folder first. (Files under 1 MB are added up per folder and can't be picked.)"))
+                    break
+                }
+                let size: u64 = if t.node(id) is .Some(n) { n.size } else { 0 }
+                out.push(.Ok(Picked { id, path: t.path(id), size }))
+            }
+        }
+    }
+    out
+}
+
+priv fn recycle(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let paths = a.texts("paths")
+    let seen = cx.back.stor.with_scan { t, scan => (look_up(t, paths), scan) }
+    let .Some((hits, scan)) = move seen else { return .Err("Look at the folder with analyze_space first; only what it has shown can go to the Recycle Bin.") }
+    let picked: Vec<Picked> = []
+    for hit in move hits {
+        let p = (move hit)?
+        if p.id == storage.ROOT { return .Err("${p.path} is the folder that was analyzed. Pick things inside it.") }
+        // This may ask the disk, so the tree isn't borrowed any more.
+        if storage.actions.is_protected(p.path) { return .Err("Windows or the user's profile needs ${p.path}. ${brand.NAME} won't remove it.") }
+        // Something inside a folder that goes anyway needs no turn of its own.
+        if picked.any({ q => within(q.path, p.path) }) { continue }
+        picked.retain({ q => !within(p.path, q.path) })
+        picked.push(move p)
+    }
+    let total: u64 = 0
+    for p in picked { total = total.saturating_add(p.size) }
+    let title = if picked.len() == 1 { "Move ${mcp.file_name(picked[0].path)} to the Recycle Bin" } else { "Move ${picked.len()} items to the Recycle Bin" }
+    let items: Vec<str> = ["${p.path} (${fmt.bytes(p.size)})" for p in picked]
+    cx.ask(mcp.Ask { title, detail: "${fmt.bytes(total)} · You can restore it from there", items, always: true }, .Storage(.Recycle(scan, move picked)))
+}
+
+priv fn do_recycle(hub: storage.StorHub, scan: u64, picked: Vec<Picked>) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let moved: Vec<str> = []
+    let bytes: u64 = 0
+    let failed: Vec<mcp.json.Json> = []
+    let first: Option<str> = .None
+    for p in picked {
+        match hub.recycle_now(scan, p.id, p.path) {
+            .Ok(_) => {
+                moved.push(p.path.clone())
+                bytes = bytes.saturating_add(p.size)
+            }
+            .Err(e) => {
+                if first is .None { first = .Some(e.clone()) }
+                failed.push(.Obj([("path", .Str(p.path.clone())), ("problem", .Str(e.clone()))]))
+            }
+        }
+    }
+    hub.remeasure_bin()
+    if moved.is_empty() { return .Err(first ?? "Nothing was moved.") }
+    let done = if moved.len() == 1 { "Moved ${mcp.file_name(moved[0])} to the Recycle Bin" } else { "Moved ${moved.len()} items to the Recycle Bin" }
+    let j: mcp.json.Json = .Obj([
+        ("done", .Str(move done)), ("size_gb", mcp.tools.gb(bytes)), ("moved", moved.json())
+        ("note", .Str("The space is free once the Recycle Bin is emptied (run_cleanup with recycle-bin)."))
+    ])
+    if !failed.is_empty() { j.set("not_moved", .Arr(move failed)) }
+    mcp.tool.ok(move j)
+}

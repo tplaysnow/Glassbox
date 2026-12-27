@@ -1,0 +1,289 @@
+/// Storage: the Disks page. A row for each physical disk with its model, health, temperature, activity and partitions, and
+/// the chosen disk's details beside them. Port of src/storui/disks.rs.
+namespace storui.disks
+
+priv const ROW_H: f32 = 118.0
+priv const PAD: f32 = 16.0
+/// For what nobody knows.
+priv const GREY: gui.Color = gui.rgb(142, 142, 152)
+
+pub struct State {
+    /// The chosen disk (PhysicalDriveN).
+    pub select: Option<u32> = .None
+    /// The disk in the details, also while they slide away.
+    priv shown: Option<u32> = .None
+    /// When "Refresh" was clicked: it says so until there is something newer.
+    priv refresh: Option<Refresh> = .None
+    /// A disk to choose at the start.
+    priv first: Option<u32> = .None
+    priv scroll_to: Option<u64> = .None
+    priv scrolled: f32 = 0.0
+    priv view_h: f32 = 0.0
+    /// Used again for every text and graph, so that a frame allocates nothing.
+    priv line: str = ""
+    priv hist: Vec<f32> = []
+    priv widths: Vec<f32> = []
+    priv note: gui.Job = gui.Job {}
+}
+
+/// When it was asked for, and how old the disks were then.
+@derive(Copy)
+priv struct Refresh { at: f64, before: Option<os.Instant> }
+
+/// Reads the page's test hook: GLASSBOX_DISKSEL=6 chooses a disk.
+pub fn State.new() -> State needs { os.Host } {
+    let st = State {}
+    if os.env("GLASSBOX_DISKSEL") is .Some(v) { st.first = parse_number(v.trim()) }
+    st
+}
+
+priv fn parse_number(s: str) -> Option<u32> { if (try std.num.parse_u64(s)).ok() is .Some(n) && n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None } }
+
+/// Chooses this disk the next time the page is shown. Set `cx.to_stor = .Some(.Disks)` as well.
+pub fn show_disk(mut ui: gui.Ui, number: u32) { ui.keep(gui.id("stor-disks-show"), number.to_f64()) }
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let d = v.drives
+    let refreshing = if st.refresh is .Some(r) { storui.overview.age(ui, r.at) < 10.0 && d.disks_updated == r.before } else { false }
+    if refreshing { ui.request_repaint_after(0.25) } else { st.refresh = .None }
+    let right = rect.max.x
+    for i in 0..3u64 {
+        let w: f32 = if i == 0 { 150.0 } else if i == 1 { 140.0 } else { 112.0 }
+        if right - w < rect.min.x { break }
+        // Without much room "Optimize drives" stays away; the details have it, too.
+        if i == 1 && rect.width() < 440.0 { continue }
+        let r = gui.rect_at(gui.pos2(right - w, rect.min.y + 2.0), w, rect.height() - 4.0)
+        right = r.min.x - 10.0
+        let label = if i == 0 { "Disk Management" } else if i == 1 { "Optimize drives" } else if refreshing { "Refreshing…" } else { "Refresh" }
+        if !glass.pill_button(mut ui, gui.id("stor-disks-tb").with_n(i), r, label, .Glass, false).clicked { continue }
+        if i == 0 { desk.Pc.disk_management() } else if i == 1 { desk.Pc.optimize_drives() } else if !refreshing {
+            desk.Stor.refresh_disks()
+            st.refresh = .Some(Refresh { at: ui.time, before: d.disks_updated })
+        }
+    }
+    if d.disks.is_empty() || right - rect.min.x <= 150.0 { return }
+    let total: u64 = 0
+    for k in d.disks { total = total.wrapping_add(k.size) }
+    let n = d.disks.len()
+    storui.overview.say(mut st.line, ["$n disk", util.s(n), " · ", storui.overview.marketing(total)])
+    let g = glass.elided(mut ui, st.line, right - rect.min.x - 20.0, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(right + 10.0 - 14.0 - g.size().x, rect.center().y - g.size().y / 2.0), g)
+}
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if std.mem.take(mut st.first) is .Some(n) { show_disk(mut ui, n) }
+    let d = v.drives
+    choose_asked(mut ui, mut st, d)
+    if d.disks.is_empty() { empty(mut ui, rect, mut st, d); return }
+    if index_of(d, st.select) is .None { st.select = .None }
+    if st.select is .Some(_) { st.shown = st.select }
+    keys(mut ui, mut st, d)
+
+    let full_w = std.f32.min(netui.widgets.DETAIL_W, rect.width() * 0.45)
+    let detail_w = ui.animate_value(gui.id("stor-disks-detail-w"), if st.select is .Some(_) { full_w } else { 0.0 }, 0.2)
+    let gap = 12.0 * std.f32.min(detail_w / netui.widgets.DETAIL_W, 1.0)
+    let left = rect.with_max_x(rect.max.x - detail_w - gap)
+    netui.widgets.panel(mut ui, left)
+    list(mut ui, left, mut st, d)
+    if detail_w > 1.0 {
+        let visible = rect.with_min_x(rect.max.x - detail_w)
+        netui.widgets.panel(mut ui, visible)
+        let full = gui.rect_at(visible.min, full_w, rect.height())
+        ui.begin_scope(full)
+        ui.clip = visible
+        detail(mut ui, full, mut st, d, mut cx)
+        let _ = ui.end_scope()
+    } else if st.select is .None { st.shown = .None }
+}
+
+/// Where disk `number` is in the list.
+priv fn index_of(d: storage.Drives, number: Option<u32>) -> Option<u64> {
+    let .Some(n) = number else { return .None }
+    for i in 0..d.disks.len() { if d.disks[i].number == n { return .Some(i) } }
+    .None
+}
+
+/// Chooses the disk that `show_disk` was called with. If the disks haven't been read yet, it waits for them.
+priv fn choose_asked(mut ui: gui.Ui, mut st: State, d: storage.Drives) {
+    let key = gui.id("stor-disks-show")
+    let .Some(n) = ui.kept(key) else { return }
+    if index_of(d, .Some(n.to_u32())) is .Some(i) {
+        st.select = .Some(n.to_u32())
+        st.scroll_to = .Some(i)
+        ui.forget(key)
+    } else if d.disks_updated is .Some(_) { ui.forget(key) }
+}
+
+priv fn empty(mut ui: gui.Ui, rect: gui.Rect, mut st: State, d: storage.Drives) {
+    netui.widgets.panel(mut ui, rect)
+    let c = rect.center()
+    let (title, detail) = if d.disks_updated is .None {
+        ("Reading physical disks…", "Models, partitions and health appear in a moment.")
+    } else {
+        ("No physical disks found", "Windows didn’t report any disks this app can read. Running as administrator may show more.")
+    }
+    storui.glyphs.drive(mut ui, c.add(0.0, -46.0), 40.0, .Fixed, .Hdd, .Sata, glass.text3())
+    storui.overview.message(mut ui, c.add(0.0, 10.0), rect.width() - 80.0, title, detail, mut st.note)
+}
+
+priv fn keys(mut ui: gui.Ui, mut st: State, d: storage.Drives) {
+    if ui.wants_keyboard() { return }
+    if ui.key_pressed(.Escape) { st.select = .None }
+    let n = d.disks.len()
+    if n == 0 { return }
+    let now = index_of(d, st.select)
+    let (up, down, home, end) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown), ui.key_pressed(.Home), ui.key_pressed(.End))
+    if !(up || down || home || end || ui.key_pressed(.Enter) && now is .None) { return }
+    let next: u64 = if home { 0 } else if end { n - 1 } else {
+        match now {
+            .None => 0
+            .Some(c) if up => c.saturating_sub(1)
+            .Some(c) if down => std.num.min(c + 1, n - 1)
+            .Some(c) => c
+        }
+    }
+    st.select = .Some(d.disks[next].number)
+    st.scroll_to = .Some(next)
+}
+
+// ------------------------------------------------------------------ the list
+
+priv fn list(mut ui: gui.Ui, rect: gui.Rect, mut st: State, d: storage.Drives) needs { os.Crt } {
+    let n = d.disks.len()
+    let chosen = index_of(d, st.select)
+    let pill = gui.id("stor-disks-sel")
+    if chosen is .None { glass.forget_spring(mut ui, pill) }
+    let to: Option<f32> = .None
+    if std.mem.take(mut st.scroll_to) is .Some(i) {
+        let top = i.to_f32() * ROW_H
+        if top < st.scrolled { to = .Some(top) } else if st.view_h > ROW_H && top + ROW_H > st.scrolled + st.view_h { to = .Some(top + ROW_H - st.view_h) }
+    }
+    ui.begin_scope(gui.ltrb(rect.min.x, rect.min.y + 6.0, rect.max.x, rect.max.y - 6.0))
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, end) = ui.begin_scroll_rows(ui.id().with("stor-disks"), ROW_H, n, offset: to)
+    let top = ui.cursor_rect().min.y - from.to_f32() * ROW_H
+    let w = ui.available_width()
+    if chosen is .Some(i) {
+        let (y, speed) = glass.spring(mut ui, pill, i.to_f32())
+        netui.widgets.selection_pill(mut ui, ui.max_rect().min.x, w, top + y * ROW_H, ROW_H, std.f32.min(std.f32.abs(speed) * 0.9, 12.0))
+    }
+    for i in from..end {
+        let (r, resp) = ui.allocate(w, ROW_H, .Click)
+        let here = chosen == .Some(i)
+        if resp.hovered && !here { netui.widgets.row_hover(mut ui, r) }
+        if i + 1 < n && !here && chosen != .Some(i + 1) { netui.widgets.hline(mut ui, r.min.x + PAD, r.max.x - PAD, r.max.y) }
+        row(mut ui, r, d.disks[i], d, mut st, here)
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        if resp.clicked { st.select = .Some(d.disks[i].number) }
+    }
+    let s = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = s.offset
+    st.view_h = s.inside.height()
+}
+
+priv fn row(mut ui: gui.Ui, r: gui.Rect, disk: storage.Disk, d: storage.Drives, mut st: State, chosen: bool) needs { os.Crt } {
+    let badge = gui.rect_at(gui.pos2(r.min.x + PAD, r.min.y + 14.0), 42.0, 42.0)
+    storui.glyphs.drive_badge(mut ui, badge, .Fixed, disk.media, disk.bus)
+    let x = badge.max.x + 14.0
+
+    // What it does right now is at the right end.
+    let w = r.width()
+    let busy_w: f32 = if w >= 900.0 { 330.0 } else if w >= 640.0 { 200.0 } else if w >= 470.0 { 52.0 } else { 0.0 }
+    let busy = gui.ltrb(r.max.x - PAD - busy_w, r.min.y + 12.0, r.max.x - PAD, r.min.y + 58.0)
+    if busy_w > 0.0 { activity(mut ui, busy, disk, mut st) }
+
+    // Health and temperature end before it.
+    let right = if busy_w > 0.0 { busy.min.x - 22.0 } else { r.max.x - PAD }
+    let (word, color, glows) = health_chip(disk)
+    let chip_w = ui.line_of(word, gui.font_sb(11.0), glass.TEXT).size().x + 16.0
+    let roomy = right - chip_w - x >= 150.0
+    if roomy {
+        let chip = netui.widgets.chip(mut ui, gui.pos2(right - chip_w, r.min.y + 24.0), word, color, glows)
+        if disk.health.needs_admin && disk.health.status == .Unknown && ui.contains_pointer(chip) {
+            storui.overview.tip(mut ui, "Windows only shares drive health (SMART / NVMe health log) with apps running as administrator.")
+        }
+        if temperature(disk) is .Some(t) {
+            let g = ui.line_of("${fmt.f0(t)} °C", gui.font_sb(12.5), glass.TEXT)
+            let left = right - g.size().x
+            storui.glyphs.thermometer(mut ui, gui.pos2(left - 9.0, r.min.y + 45.0), 14.0, temp_color(disk, t))
+            ui.galley(gui.pos2(left, r.min.y + 45.0 - g.size().y / 2.0), g)
+        }
+        right = chip.min.x - 14.0
+    } else { right -= 4.0 }
+
+    let g = glass.elided(mut ui, say_model(mut st.line, disk), right - x - (if roomy { 0.0f32 } else { 14.0 }), gui.font_sb(14.5), glass.TEXT)
+    ui.galley(gui.pos2(x, r.min.y + 15.0), g)
+    // Without room for the chip, a dot beside the name has the colour of the health.
+    if !roomy { netui.widgets.status_dot(mut ui, gui.pos2(x + g.size().x + 9.0, r.min.y + 24.0), color, true) }
+    storui.overview.say(mut st.line, [disk.kind_label(), " · ", storui.overview.marketing(disk.size), " · Disk ", "${disk.number}"])
+    ui.galley(gui.pos2(x, r.min.y + 36.0), glass.elided(mut ui, st.line, right - x, gui.font(12.5), glass.text2()))
+
+    partition_map(mut ui, gui.ltrb(r.min.x + PAD, r.min.y + 70.0, r.max.x - PAD, r.min.y + 70.0 + 30.0), disk, d, mut st.line, mut st.widths, chosen)
+}
+
+/// Makes `line` the disk's model, or "Disk 3".
+priv fn say_model(mut line: str, disk: storage.Disk) -> view str {
+    line.clear()
+    line.push(util.trim(disk.model))
+    if line.is_empty() { line.push("Disk ${disk.number}") }
+    line
+}
+
+/// How busy the disk is as a ring, then its rates, then their graph, from right to left as far as there is room.
+priv fn activity(mut ui: gui.Ui, r: gui.Rect, disk: storage.Disk, mut st: State) needs { os.Crt } {
+    let busy = std.f32.min(storui.overview.finite(disk.active), 100.0)
+    let c = gui.pos2(r.max.x - 21.0, r.center().y)
+    storui.overview.ring(mut ui, c, 17.0, 4.5, busy / 100.0, glass.heat(busy))
+    let _ = ui.text(c, .Center, "${fmt.f0(busy)}%", gui.font_sb(10.5), glass.TEXT)
+    if r.width() < 150.0 { return }
+    let right = c.x - 21.0 - 14.0
+    let x = right - 116.0
+    for writing in [false, true] {
+        let y = r.min.y + 7.0 + (if writing { 1.0f32 } else { 0.0 }) * 16.0
+        storui.overview.dot_small(mut ui, gui.pos2(x + 3.0, y), if writing { storui.overview.WRITE } else { storui.overview.READ })
+        let _ = ui.text(gui.pos2(x + 11.0, y), .LeftCenter, if writing { "W" } else { "R" }, gui.font(11.5), glass.text3())
+        let _ = ui.text(gui.pos2(x + 116.0, y), .RightCenter, fmt.rate(if writing { disk.write_ps } else { disk.read_ps }), gui.font_sb(12.0), glass.TEXT)
+    }
+    let _ = ui.text(gui.pos2(x + 116.0, r.min.y + 7.0 + 2.0 * 16.0), .RightCenter, "${fmt.ms(.Some(storui.overview.finite(disk.latency_ms)))} latency", gui.font(11.5), glass.text3())
+    if x - 18.0 - r.min.x < 70.0 { return }
+    let graph = gui.ltrb(r.min.x, r.min.y + 4.0, x - 18.0, r.max.y - 2.0)
+    let most = storui.overview.highest(disk.write_hist, storui.overview.highest(disk.read_hist, 524_288.0)) * 1.15
+    ui.segment(graph.left_bottom(), graph.right_bottom(), gui.stroke(1.0, glass.white(14)))
+    storui.overview.take_finite(mut st.hist, disk.write_hist)
+    glass.sparkline(mut ui, graph, st.hist, most, storage.STOR_HIST, storui.overview.WRITE)
+    storui.overview.take_finite(mut st.hist, disk.read_hist)
+    glass.sparkline(mut ui, graph, st.hist, most, storage.STOR_HIST, storui.overview.READ)
+}
+
+// ------------------------------------------------------------------ health
+
+priv fn temperature(disk: storage.Disk) -> Option<f32> { if disk.temperature_c is .Some(t) && std.f32.is_finite(t) { .Some(t) } else { .None } }
+
+/// From this temperature on it is too hot.
+priv fn warn_c(disk: storage.Disk) -> f32 { if disk.temperature_warn_c is .Some(t) && std.f32.is_finite(t) && t > 20.0 { t } else if disk.media == .Hdd { 55.0 } else { 70.0 } }
+
+priv fn temp_color(disk: storage.Disk, t: f32) -> gui.Color {
+    let warn = warn_c(disk)
+    if t >= warn { glass.RED } else if t >= warn - 8.0 { glass.ORANGE } else { glass.GREEN }
+}
+
+/// What the chip in a row says about the disk's health, its colour, and whether it glows.
+priv fn health_chip(disk: storage.Disk) -> (str, gui.Color, bool) {
+    match disk.health.status {
+        .Healthy => ("Healthy", glass.GREEN, false)
+        .Warning => ("Warning", glass.ORANGE, true)
+        .Failing => ("Failing", glass.RED, true)
+        .Unknown => (if disk.health.needs_admin { "Health needs admin" } else { "Health unknown" }, GREY, false)
+    }
+}
+
+/// The same in the details.
+priv fn health_status(disk: storage.Disk) -> (str, gui.Color) {
+    match disk.health.status {
+        .Healthy => ("Healthy", glass.GREEN)
+        .Warning => ("Needs attention", glass.ORANGE)
+        .Failing => ("Failing — back up now", glass.RED)
+        .Unknown => (if disk.health.needs_admin { "Needs admin" } else { "Not reported" }, GREY)
+    }
+}

@@ -1,0 +1,208 @@
+/// The made-up processes and what they do over time, their icons, and the sampler that hands them out.
+/// `src/lab/sys.rs` is the same in Rust: change both.
+namespace demo
+
+pub const LOGICAL: u64 = 24
+pub const PHYSICAL: u64 = 12
+const MEM_TOTAL: u64 = 64 << 30
+/// Memory in use that belongs to no process.
+const MEM_REST: u64 = 5 << 30
+/// "This app" in the process list.
+pub const MY_PID: u32 = 7788
+
+/// Bytes per second through the network at `t`.
+pub fn net_rx(t: f64) -> f64 {
+    let burst: f64 = if noise(901, std.f64.floor(t / 4.0).to_i64()) > 0.86 { 9.5e6 } else { 0.0 }
+    std.f64.round(std.f64.max(3.1e6 * (0.62 + 0.38 * wave(t * 0.043)) + 6.0e5 * wave(t * 0.31) + burst, 0.0))
+}
+
+pub fn net_tx(t: f64) -> f64 {
+    let burst: f64 = if noise(902, std.f64.floor(t / 5.0).to_i64()) > 0.9 { 2.2e6 } else { 0.0 }
+    std.f64.round(std.f64.max(4.2e5 * (0.6 + 0.4 * wave(t * 0.061 + 0.2)) + 9.0e4 * wave(t * 0.37) + burst, 0.0))
+}
+
+priv fn busy(t: f64, rate: f64, phase: f64, k: f64) -> f64 { std.f64.max(0.45 + 0.55 * wave(t * (rate * k) + phase * k), 0.0) }
+
+priv fn proc_at(s: Seed, t: f64) -> collector.ProcInfo {
+    let id = s.pid.to_u64()
+    let phase = noise(id, 0)
+    let rate = 0.03 + 0.05 * noise(id, 1)
+    let cpu = s.cpu + s.swing * (0.6 * wave(t * rate + phase) + 0.4 * wave(t * rate * 2.7 + phase * 5.0))
+    if noise(id, 10 + std.f64.floor(t / 3.0).to_i64()) > 0.94 { cpu += s.swing * 2.0 }
+    cpu = if s.cpu + s.swing == 0.0 { 0.0 } else { std.f64.round(std.f64.max(cpu, 0.0) * 100.0) / 100.0 }
+    let grow = (s.grow.to_f64() * (0.5 + 0.5 * wave(t * 0.021 + phase))).to_u64()
+    let every = s.every.to_f64()
+    // One that comes and goes is a new process every time: started when its turn began.
+    let start: u64 = if s.every == 0 { UNIX - s.age } else { (UNIX.to_i64() + (std.f64.floor(t / every) * every).to_i64()).to_u64() }
+    collector.ProcInfo {
+        pid: s.pid, ppid: s.ppid, name: s.name.clone(), exe: s.exe.clone(), cmd: s.cmd.clone(), user: s.user.clone()
+        cpu: cpu.to_f32()
+        cores: (cpu / 100.0 * LOGICAL.to_f64()).to_f32()
+        mem: (s.mem + grow) / 4096 * 4096
+        read_ps: std.f64.round(s.read * busy(t, rate, phase, 1.7))
+        write_ps: std.f64.round(s.write * busy(t, rate, phase, 2.3))
+        start_time: start
+        create: (start.to_i64() + 11_644_473_600) * 10_000_000 + s.pid.to_i64() * 1000
+        cpu_time_ms: s.spent + (std.f64.max(t + 100.0, 0.0) * s.cpu * LOGICAL.to_f64() * 10.0).to_u64()
+    }
+}
+
+/// Running at `t`? The ones with `every` run for the first 60 % of each turn.
+priv fn runs(s: Seed, t: f64) -> bool {
+    let every = s.every.to_f64()
+    s.every == 0 || t - std.f64.floor(t / every) * every < every * 0.6
+}
+
+/// The PC at `t` seconds on the lab's clock. The caller numbers it (`id`).
+pub fn snapshot(t: f64) -> collector.Snapshot { sample(seeds(), t) }
+
+priv fn sample(list: Vec<Seed>, t: f64) -> collector.Snapshot {
+    let procs: Vec<collector.ProcInfo> = []
+    for s in list { if runs(s, t) { procs.push(proc_at(s, t)) } }
+    let cpu: f64 = 0.6
+    let mem = MEM_REST
+    let read: f64 = 0.0
+    let write: f64 = 0.0
+    for p in procs {
+        cpu += p.cpu.to_f64()
+        mem += p.mem
+        read += p.read_ps
+        write += p.write_ps
+    }
+    let per_core: Vec<f32> = []
+    for i in 0..LOGICAL {
+        let own = cpu * (0.35 + 1.3 * noise(500 + i, 0)) + 14.0 * wave(t * 0.09 + i.to_f64() * 0.37)
+        per_core.push(std.f64.clamp(own, 0.0, 100.0).to_f32())
+    }
+    collector.Snapshot {
+        procs: move procs
+        cpu_total: std.f64.min(cpu, 100.0).to_f32()
+        per_core: move per_core
+        logical: LOGICAL, physical: .Some(PHYSICAL), cpu_brand: "Marlin 9 7900 12-Core Processor"
+        mem_used: mem, mem_total: MEM_TOTAL
+        net_rx_ps: net_rx(t), net_tx_ps: net_tx(t), io_read_ps: read, io_write_ps: write
+        uptime: (UP.to_i64() + std.f64.floor(t).to_i64()).to_u64()
+    }
+}
+
+// ------------------------------------------------------------------ icons
+
+/// Icons are this wide and high.
+pub const ICON: u64 = 32
+/// Colours of icon `n`: the plate (top, bottom) and the sign on it.
+const COLOURS: [[u32; 3]; 19] = [
+    [0x2B1B5A, 0x0E7C9B, 0xFFE9A8], [0xFFD34D, 0xE59A1C, 0x2F6FD0], [0xF4F1EA, 0xCFC8BC, 0x3A3A44], [0x3FA7FF, 0x1553C8, 0xFFFFFF], [0x26304A, 0x101728, 0x5AD1FF]
+    [0x2A4B8D, 0x142A57, 0xFFFFFF], [0x5BB65B, 0x2F7D32, 0xF2FFF0], [0xF0583A, 0xB02A18, 0xFFF3E8], [0x7A5CFF, 0x4A2BD0, 0xFFFFFF], [0x1ED7A0, 0x0B8A66, 0x06281F]
+    [0x30465C, 0x16222E, 0xB8D8F0], [0x9AD8FF, 0x5B7CFF, 0xFFFFFF], [0x5C97D6, 0x2C5F9E, 0xEAF4FF], [0x2FB7E8, 0x1173B0, 0xFFFFFF], [0xE8EEF5, 0xB9C6D6, 0x2E6FB8]
+    [0xFFB05C, 0xD9641E, 0xFFFFFF], [0x3C7A9E, 0x1D4660, 0xFFD27A], [0xE8916B, 0xC4623C, 0xFFF6EF], [0x3A3A3A, 0x161616, 0xF5C542]
+]
+
+priv fn abs(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+priv fn on_plate(x: i32, y: i32) -> bool {
+    let dx = std.num.max(abs(x) - 76, 0)
+    let dy = std.num.max(abs(y) - 76, 0)
+    abs(x) < 116 && abs(y) < 116 && dx * dx + dy * dy < 1600
+}
+
+priv fn on_sign(shape: u64, x: i32, y: i32) -> bool {
+    let round = x * x + y * y
+    let slant = abs(x) + abs(y)
+    if shape == 0 { return round < 2900 }
+    if shape == 1 { return abs(x) < 60 && y > -44 && y < 48 && !(y < -20 && x > 0) }
+    // (Only rows within 50 of the middle count, so the sum below is never negative.)
+    if shape == 2 { return abs(x) < 52 && abs(y) < 50 && (y + 34 + 340) % 34 < 14 }
+    if shape == 3 { return round < 3900 && round > 1300 }
+    if shape == 4 { return slant < 66 && slant > 26 }
+    if shape == 5 { return y < 48 && y > -52 && abs(x) * 2 < y + 60 }
+    (abs(x) < 13 && abs(y) < 58) || (abs(y) < 13 && abs(x) < 58)
+}
+
+/// Icon `n`, drawn in code: a rounded plate with a simple sign. Whole numbers only. RGBA, not premultiplied.
+pub fn icon(n: u64) -> win.Picture {
+    let colours = COLOURS[n % COLOURS.len()]
+    let px: Vec<u8> = []
+    for y in 0..ICON {
+        for x in 0..ICON {
+            // How much of the pixel's 4 x 4 samples each shape covers; positions in eighths of a pixel, from the centre.
+            let plate: i32 = 0
+            let sign: i32 = 0
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let sample_x = (x * 8 + sx * 2 + 1).to_i32() - 128
+                    let sample_y = (y * 8 + sy * 2 + 1).to_i32() - 128
+                    if on_plate(sample_x, sample_y) { plate += 1 }
+                    if on_sign(n % 7, sample_x, sample_y) { sign += 1 }
+                }
+            }
+            for shift in [16u32, 8u32, 0u32] {
+                let top = (colours[0] >> shift & 255).to_i32()
+                let bottom = (colours[1] >> shift & 255).to_i32()
+                let base = top + (bottom - top) * y.to_i32() / 31
+                px.push((base + ((colours[2] >> shift & 255).to_i32() - base) * sign / 16).to_u8())
+            }
+            px.push((plate * 255 / 16).to_u8())
+        }
+    }
+    win.Picture { w: ICON, h: ICON, rgba: move px }
+}
+
+/// Every program with its icon, in the order of the list.
+pub fn icons() -> Vec<collector.Icon> {
+    let out: Vec<collector.Icon> = []
+    for s in seeds() {
+        let .Some(exe) = s.exe else { continue }
+        let known = false
+        for i in out { if i.path == exe { known = true } }
+        if !known { out.push(collector.Icon { path: exe.clone(), picture: icon(s.icon.to_u64()) }) }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ the sampler
+
+/// Samples of the past the app starts with: its graphs are full.
+const PAST: u64 = 90
+
+/// In place of the sampler's thread. Ask at the start of every frame, before the app looks for news.
+pub struct Feed {
+    pub words: Words = Words {}
+    /// When the next sample is due; None before the first.
+    priv next: Option<f64> = .None
+    priv taken: u64 = 0
+    priv list: Vec<Seed> = []
+}
+
+pub fn Feed.new(words: Words) -> Feed { Feed { words, list: seeds() } }
+
+/// The samples due at `t`, oldest first (all of them count for the graphs). `interval_ms`: 0 = paused. `asked`: the
+/// app wants one right now ("refresh now"; it is used up). The first call gives the whole past; take `icons()` then.
+pub fn Feed.due(mut f: Feed, t: f64, interval_ms: u32, asked: bool) -> Vec<collector.Snapshot> {
+    let out: Vec<collector.Snapshot> = []
+    if f.words.empty { return out }
+    let every = interval_ms.to_f64() / 1000.0
+    match f.next {
+        .None => {
+            let past = if f.words.fresh { 1 } else { PAST }
+            for k in 0..past { out.push(f.take(k.to_f64() - (past - 1).to_f64())) }
+            f.next = .Some(1.0)
+        }
+        .Some(due) => {
+            if asked {
+                out.push(f.take(t))
+                f.next = .Some(t + every)
+            } else if every > 0.0 && t >= due {
+                out.push(f.take(due))
+                f.next = .Some(due + every)
+            }
+        }
+    }
+    out
+}
+
+priv fn Feed.take(mut f: Feed, t: f64) -> collector.Snapshot {
+    f.taken += 1
+    let s = sample(f.list, t)
+    s.id = f.taken
+    s
+}

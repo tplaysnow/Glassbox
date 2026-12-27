@@ -1,0 +1,231 @@
+/// What the window does for AI apps: the light beside "AI", the AI page, the card that asks, what AI apps ask the window
+/// to do, and telling them what the user sees. Port of those parts of src/app.rs.
+namespace shell
+
+/// The AI tab's light stays on this long after a call.
+priv const AI_BUSY: f64 = 2.5
+/// Widest picture of the window an AI app gets, in pixels.
+priv const SHOT_W: u64 = 1600
+/// `Ui.request_screenshot`'s tag for these.
+priv const SHOT_FOR_AI: u64 = 0x5348_4F54
+
+/// The window's side of the AI server.
+pub struct AiApps {
+    pub hub: mcp.McpHub
+    /// The AI page, and the window's copy of what there is to show.
+    pub ui: mcpui.State = mcpui.State {}
+    card: mcpui.card.CardUi
+    /// Pictures of the window that AI apps wait for.
+    shots: Vec<u64> = []
+    /// Makes them.
+    crew: os.Crew
+    /// An AI app closes the window: when.
+    close_at: Option<os.Instant> = .None
+}
+
+fn AiApps.new(hub: mcp.McpHub) -> AiApps needs { os.Host } { AiApps { hub, card: mcpui.card.CardUi.new(), crew: os.Crew.new<Picture>() } }
+
+// ------------------------------------------------------------------ what AI apps ask for
+
+/// Carries out what AI apps asked the window to do, in order.
+fn App.apply_ai(mut a: App) needs { os.Host, desk.All } {
+    for cmd in a.ai.hub.take_ui() {
+        match cmd {
+            .Show(place) => a.show_for_ai(place)
+            .Speed(ms) => if SPEEDS.find_index({ s => s == ms }) is .Some(i) { a.set_speed(i) }
+            .Look(change) => a.set_look(changed_look(a.settings, change))
+            .Window(what) => a.move_window(what)
+            // A minimized window has no picture: nothing is drawn for it.
+            .Shot(id) => if a.ui.minimized { a.ai.hub.deliver(id, .Err("The ${brand.NAME} window is minimized.")) } else {
+                a.ai.shots.push(id)
+                a.ui.request_screenshot(SHOT_FOR_AI)
+                a.ui.request_repaint()
+            }
+        }
+    }
+    if a.ai.close_at is .Some(t) && os.now() >= t { a.ui.command(.Close) }
+}
+
+/// `s` with the changes an AI app asked for, within the sliders' limits.
+priv fn changed_look(s: Settings, l: mcp.LookChange) -> Settings {
+    let base = if l.reset { Settings {} } else { s }
+    Settings {
+        transparency: within(l.transparency, 1.0) ?? base.transparency, glow: within(l.glow, 2.0) ?? base.glow
+        shine: within(l.shine, 2.0) ?? base.shine, ambient: within(l.ambient, 2.0) ?? base.ambient
+        frosted: l.frosted ?? base.frosted
+    }
+}
+priv fn within(v: Option<f32>, most: f32) -> Option<f32> { if v is .Some(x) { .Some(std.f32.clamp(x, 0.0, most)) } else { .None } }
+
+/// A picture for AI apps, on its way to them.
+priv struct Picture { crew: os.Crew, hub: mcp.McpHub, shot: gui.Screenshot, to: Vec<u64> }
+
+priv fn Picture.send(move p: Picture) needs { os.Host } {
+    let file = png(p.shot, SHOT_W)
+    for id in p.to { p.hub.deliver(id, .Ok(file.clone())) }
+}
+
+/// Hands a finished picture of the window to the AI apps that asked for one.
+fn AiApps.keep(mut ai: AiApps, move shot: gui.Screenshot) needs { os.Host } {
+    if ai.shots.is_empty() { return }
+    let to = std.mem.take(mut ai.shots)
+    let again = to.clone()
+    // Making the PNG takes a moment; not on the thread that draws.
+    let .Some(picture) = ai.crew.give(Picture { crew: ai.crew, hub: ai.hub, shot: move shot, to: move to }) else { return }
+    let going = os.launched(std.sys.Thread.spawn(move picture, os.named("${brand.ID}-shot")) { move p => while true { let crew = p.crew; p.send(); p = crew.next<Picture>() } })
+    if !going { for id in again { ai.hub.deliver(id, .Err("The window couldn't be captured.")) } }
+}
+
+/// The pages that are open in the tabs.
+@derive(Copy, Eq)
+priv struct Where { tab: Tab, net: net.Page, stor: storage.Page, gpu: gpu.Page }
+fn App.where_now(a: App) -> Where { Where { tab: a.tab, net: a.net_ui.page, stor: a.stor_ui.page, gpu: a.gpu_ui.page } }
+
+/// Opens a page and picks something there, so the user sees what their AI is talking about.
+fn App.show_for_ai(mut a: App, p: mcp.Place) needs { os.Host, desk.All } {
+    let before = a.where_now()
+    a.tab = match p.tab ?? "" { "processes" => .Processes, "network" => .Network, "storage" => .Storage, "gpu" => .Gpu, "ai" => .Ai, _ => a.tab }
+    a.net_ui.page = p.net ?? a.net_ui.page
+    a.stor_ui.page = p.stor ?? a.stor_ui.page
+    a.gpu_ui.page = p.gpu ?? a.gpu_ui.page
+    a.settings_open = false
+
+    // Pages without a way to select a process by its PID find it with their search instead.
+    let find: Option<str> = if p.search is .Some(s) { .Some(s.clone()) } else if p.pid is .Some(pid) { .Some("$pid") } else { .None }
+    match a.tab {
+        .Processes => {
+            if p.tree is .Some(tree) { a.procs.view = if tree { .Tree } else { .List } }
+            if find is .Some(_) { a.procs.search = p.search.clone() ?? "" }
+            if p.pid is .Some(pid) { a.procs.reveal(pid) }
+        }
+        .Network => match a.net_ui.page {
+            .Devices => if p.device is .Some(key) { a.net_ui.devices.pick(key) } else if p.search is .Some(q) { a.net_ui.devices.find(q) }
+            .Connections => if find is .Some(q) { a.net_ui.conns.find(q) }
+            _ => {}
+        }
+        .Storage => {
+            if p.drive is .Some(letter) { storui.overview.show_volume(mut a.ui, letter) }
+            if p.disk is .Some(n) { storui.disks.show_disk(mut a.ui, n) }
+            if p.folder is .Some(f) { a.stor_ui.space.open_path(f) }
+        }
+        .Gpu => if find is .Some(q) && a.gpu_ui.page == .Processes { a.gpu_ui.processes.find(q) }
+        .Ai => {}
+    }
+
+    // The page changed under the user's pointer: a click they had already begun must not land on it.
+    if before != a.where_now() {
+        let below = a.ui.screen
+        below.min.y += TITLE_H
+        let hold = std.f32.clamp(desk.Pc.double_click_secs(), 0.2, 1.0)
+        a.guard = .Some((os.now().plus(hold.to_f64()), below))
+    }
+    a.bring_up()
+    a.ui.request_repaint()
+}
+
+fn App.bring_up(a: App) needs { desk.Pc } { if a.cx.hwnd != 0 { desk.Pc.bring_up(a.cx.hwnd) } }
+
+fn App.move_window(mut a: App, what: mcp.WindowCmd) needs { os.Host, desk.All } {
+    match what {
+        .Minimize => a.ui.command(.Minimize)
+        .Restore => if !a.ui.minimized && a.ui.maximized { a.ui.command(.Maximize(false)) } else { a.bring_up() }
+        .Maximize => {
+            a.bring_up()
+            a.ui.command(.Maximize(true))
+        }
+        // A moment later, so the AI app still gets its answer.
+        .Close => {
+            a.ai.close_at = .Some(os.now().plus(0.4))
+            a.ui.request_repaint_after(0.4)
+        }
+    }
+    a.ui.request_repaint()
+}
+
+// ------------------------------------------------------------------ what AI apps are told
+
+/// Tells the hub what is on screen, and shows its messages. Every frame.
+fn App.report_to_ai(mut a: App, hidden: bool) needs { os.Host, desk.All } {
+    a.ai.hub.frame(!hidden && a.tab == .Ai, a.window_state(hidden))
+    for (text, error) in a.ai.hub.take_notices() { a.notify(text, error) }
+}
+
+/// `s` without the space around it, if something is left.
+priv fn something(s: str) -> Option<str> {
+    let t = mcp.trim(s)
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+/// What the user is looking at, so an AI app knows what "this" means.
+fn App.window_state(a: App, minimized: bool) -> mcp.WindowState {
+    let s = a.settings
+    let w = mcp.WindowState { tab: TAB_LABELS[TABS.find_index({ t => t == a.tab }) ?? 0], minimized, transparency: s.transparency, glow: s.glow, shine: s.shine, ambient: s.ambient, frosted: s.frosted }
+    match a.tab {
+        .Processes => {
+            w.search = something(a.procs.search)
+            if a.procs.selected is .Some(pid) && a.procs.snap is .Some(snap) && snap.find(pid) is .Some(i) { w.selected = .Some("${snap.procs[i].name} (PID $pid)") }
+        }
+        .Network => {
+            w.page = a.net_ui.page.label()
+            if a.net_ui.page == .Devices {
+                w.search = something(a.net_ui.devices.search_text())
+                if a.net_ui.devices.picked() is .Some(key) {
+                    for d in a.net.devices.devices { if d.key == key { w.selected = .Some("${d.display_name()} (${d.ip.text()})") } }
+                }
+            }
+            if a.net_ui.page == .Connections { w.search = something(a.net_ui.conns.search_text()) }
+        }
+        .Storage => {
+            w.page = a.stor_ui.page.label()
+            if a.stor_ui.page == .Overview && a.stor_ui.overview.picked() is .Some(root) { w.selected = .Some("drive ${without_slash(root)}") }
+            if a.stor_ui.page == .Disks && a.stor_ui.disks.select is .Some(n) { w.selected = .Some("disk $n") }
+        }
+        .Gpu => {
+            w.page = a.gpu_ui.page.label()
+            if a.gpu_ui.page == .Processes { w.search = something(a.gpu_ui.processes.search_text()) }
+        }
+        .Ai => {}
+    }
+    w
+}
+
+/// "D:" of "D:\\".
+priv fn without_slash(root: str) -> str {
+    let n = root.len()
+    while n > 0 && root.byte(n - 1) == '\\' { n -= 1 }
+    root[0..n].clone()
+}
+
+// ------------------------------------------------------------------ what the user sees
+
+/// On the "AI" tab: how many requests wait for the user, or a light while an AI app is at work.
+fn App.ai_dot(mut a: App, tabs: gui.Rect) needs { os.Host } {
+    a.ai.hub.sync(mut a.ai.ui.view)
+    let (waiting, running) = (a.ai.ui.view.requests.len(), a.ai.ui.view.running)
+    let c = glass.segment(tabs, TAB_SHARES, TABS.len() - 1).center().add(17.0, 0.0)
+    if waiting > 0 {
+        let r = gui.rect_around(c.add(2.0, 0.0), 15.0, 15.0)
+        glass.glow(mut a.ui, r, 7.5, glass.rgba(glass.ORANGE, 120), 10.0)
+        a.ui.disc(r.center(), 7.5, glass.ORANGE)
+        let _ = a.ui.text(r.center(), .Center, "$waiting", gui.font_sb(10.5), gui.rgb(40, 20, 0))
+        return
+    }
+    let since: f64 = if a.ai.ui.view.last_call is .Some(t) { os.now().since(t) } else { std.f64.INFINITY }
+    if running == 0 && !(since < AI_BUSY) { return }
+    glass.glow(mut a.ui, gui.rect_around(c, 6.0, 6.0), 3.0, glass.rgba(glass.GREEN, 150), 9.0)
+    a.ui.disc(c, 3.0, glass.GREEN)
+    // One more frame to put the light out.
+    if running == 0 { a.ui.request_repaint_after(AI_BUSY - since + 0.020) }
+}
+
+fn App.ai_tab(mut a: App, area: gui.Rect) needs { os.Host, desk.All } {
+    let cx = mcpui.Cx { hub: a.ai.hub }
+    mcpui.show(mut a.ui, area, mut a.ai.ui, mut cx)
+    for text in cx.toasts { a.notify(text, false) }
+}
+
+/// Over everything else, whatever tab is on screen: an AI app wants something that needs a yes.
+fn App.request_card(mut a: App, full: gui.Rect) needs { os.Host, desk.All } {
+    a.ai.hub.sync(mut a.ai.ui.view)
+    mcpui.card.request_card(mut a.ui, full, mut a.ai.card, a.ai.hub, a.ai.ui.view, a.title)
+}

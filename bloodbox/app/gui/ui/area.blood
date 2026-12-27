@@ -1,0 +1,182 @@
+/// Things that float over the window: popovers and tooltips. Port of `Areas` in egui's memory/mod.rs and of
+/// containers/area.rs.
+namespace gui
+
+/// What is remembered of an area while it isn't shown, too: its size, so that it opens in one frame.
+@derive(Copy)
+priv struct AreaState {
+    at: Option<Pos2> = .None
+    /// The part of the area that sits at `at`.
+    pivot: Align2 = .LeftTop
+    size: Option<Vec2> = .None
+    visible_since: Option<f64> = .None
+}
+
+priv struct Areas {
+    states: std.Map<Id, AreaState> = std.Map.new()
+    /// From the back to the front.
+    order: Vec<LayerId> = []
+    /// `order` at the end of the last frame.
+    settled: Vec<LayerId> = []
+    visible_before: Vec<LayerId> = []
+    visible_now: Vec<LayerId> = []
+    to_top: Vec<LayerId> = []
+}
+
+/// (0, 0) for left top, (1, 1) for right bottom.
+priv fn factors(a: Align2) -> Vec2 {
+    Vec2 {
+        x: match a { .LeftTop | .LeftCenter | .LeftBottom => 0.0, .CenterTop | .Center | .CenterBottom => 0.5, .RightTop | .RightCenter | .RightBottom => 1.0 },
+        y: match a { .LeftTop | .CenterTop | .RightTop => 0.0, .LeftCenter | .Center | .RightCenter => 0.5, .LeftBottom | .CenterBottom | .RightBottom => 1.0 },
+    }
+}
+
+priv fn area_rect(s: AreaState) -> Rect {
+    let at = s.at ?? Pos2 {}
+    let size = s.size ?? Vec2 {}
+    let f = factors(s.pivot)
+    let min = Pos2 { x: at.x - f.x * size.x, y: at.y - f.y * size.y }
+    rect_at(min.round_ui(), size.x, size.y).round_ui()
+}
+
+priv fn add_once(mut v: Vec<LayerId>, id: LayerId) { if !v.contains(id) { v.push(id) } }
+
+priv fn areas_set(mut a: Areas, layer: LayerId, s: AreaState) {
+    add_once(mut a.visible_now, layer)
+    let _ = a.states.put(layer.id, s)
+    add_once(mut a.order, layer)
+}
+
+priv fn areas_raise(mut a: Areas, layer: LayerId) {
+    add_once(mut a.visible_now, layer)
+    add_once(mut a.to_top, layer)
+    add_once(mut a.order, layer)
+}
+
+/// Higher is nearer to the front.
+priv fn rank_of(a: Areas, layer: LayerId) -> u64 {
+    let kind = order_ix(layer.order) << 32
+    for i in 0..a.settled.len() { if a.settled[i] == layer { return kind + i + 1 } }
+    kind
+}
+priv fn order_ix(o: Order) -> u64 { match o { .Background => 0, .Middle => 1, .Foreground => 2, .Tooltip => 3 } }
+
+/// The top layer at `pos`.
+priv fn layer_at(a: Areas, pos: Pos2) -> Option<LayerId> {
+    let i = a.order.len()
+    while i > 0 {
+        i -= 1
+        let l = a.order[i]
+        if !(a.visible_before.contains(l) || a.visible_now.contains(l)) { continue }
+        if a.states.get_view(l.id) is .Some(s) && area_rect(s).contains(pos) { return .Some(l) }
+    }
+    .None
+}
+
+priv fn areas_end(mut a: Areas) {
+    std.mem.swap(mut a.visible_before, mut a.visible_now)
+    a.visible_now.clear()
+    // A tooltip that is gone comes back on top anyway, and there can be one for every row of a list.
+    a.order.retain { l => !(l.order is .Tooltip) || a.visible_before.contains(l) }
+    let order = std.mem.take(mut a.order)
+    put_in_order(mut order) { l => order_ix(l.order) * 2 + (if a.to_top.contains(l) { 1u64 } else { 0u64 }) }
+    a.order = move order
+    a.to_top.clear()
+    a.settled.clear()
+    a.settled.append_copy(a.order)
+}
+
+// ------------------------------------------------------------------ areas
+
+/// How an area behaves.
+@derive(Copy)
+pub struct AreaStyle {
+    /// Keep it inside the window.
+    pub constrain: bool = true
+    /// What sits at the given place.
+    pub pivot: Align2 = .LeftTop
+    /// `.Click` keeps clicks from what is behind it, and brings it to the front.
+    pub sense: Sense = .Click
+    /// The width before it is known.
+    pub width: f32 = 600.0
+}
+
+priv struct OpenArea { layer: LayerId, state: AreaState, sizing: bool }
+
+/// Opens an area at `at` on its own layer; `end_area` closes it. Its size follows from what is in it, so the
+/// first frame ever is only measured and not shown. It fades in (`Area::new(id).fixed_pos(at).show(..)`).
+pub fn Ui.begin_area(mut ui: Ui, id: Id, order: Order, at: Pos2, style: AreaStyle = AreaStyle {}) {
+    let layer = LayerId { order, id }
+    let s = ui.areas.states.get_cloned(id) ?? AreaState {}
+    s.pivot = style.pivot
+    s.at = .Some(at)
+    let sizing = s.size is .None
+    if sizing {
+        let size = Vec2 { x: style.width, y: 400.0 }
+        if style.constrain { size = Vec2 { x: std.f32.min(size.x, ui.screen.width()), y: std.f32.min(size.y, ui.screen.height()) } }
+        s.size = .Some(size)
+    }
+    let was_visible = ui.areas.visible_before.contains(layer)
+    if !was_visible || s.visible_since is .None { s.visible_since = .Some(ui.time) }
+
+    let there = area_rect(s)
+    let body = add_widget(mut ui, Widget { id: id.with("move"), layer, rect: there, hot: there.intersect(ui.screen), sense: style.sense })
+    let pressed = if ui.pointer.interact_pos is .Some(p) { ui.pointer.any_pressed() && layer_at(ui.areas, p) == .Some(layer) } else { false }
+    if body.clicked || pressed || !was_visible {
+        areas_raise(mut ui.areas, layer)
+        ui.request_repaint()
+    }
+
+    let min = if style.constrain { kept_inside(there, ui.screen) } else { there.min }
+    set_left_top(mut s, min.round_to_pixels(ui.ppp).round_ui())
+
+    save(mut ui)
+    ui.at = layer_index(mut ui.layers, layer)
+    ui.place = placed(id, id, area_rect(s), false)
+    ui.clip = ui.screen
+    ui.fade = 1.0
+    ui.spacing = SPACING
+    ui.enabled = !sizing
+    ui.hidden = sizing
+    if s.visible_since is .Some(t) {
+        let age = (ui.time - t).to_f32() + ui.frame_dt / 2.0
+        let k = remap_clamp(age, 0.0, ANIMATION, 0.0, 1.0)
+        k = -(k * (k - 2.0))
+        ui.fade = std.f32.clamp(k, 0.0, 1.0)
+        if k < 1.0 { ui.request_repaint() }
+    }
+    ui.open_areas.push(OpenArea { layer, state: s, sizing })
+}
+
+/// Closes the area and returns where it is.
+pub fn Ui.end_area(mut ui: Ui) -> Rect {
+    let n = ui.open_areas.len()
+    if n == 0 { ui.unbalanced += 1; return NOTHING }
+    let layer = ui.open_areas[n - 1].layer
+    let s = ui.open_areas[n - 1].state
+    let sizing = ui.open_areas[n - 1].sizing
+    ui.open_areas.truncate(n - 1)
+    s.size = .Some(ui.end_region().size())
+    areas_set(mut ui.areas, layer, s)
+    if sizing { ui.request_repaint() }
+    area_rect(s)
+}
+
+/// Brings a layer to the front of its kind (`move_to_top`).
+pub fn Ui.move_to_top(mut ui: Ui, order: Order, id: Id) { areas_raise(mut ui.areas, LayerId { order, id }) }
+
+priv fn set_left_top(mut s: AreaState, at: Pos2) {
+    let size = s.size ?? Vec2 {}
+    let f = factors(s.pivot)
+    s.at = .Some(Pos2 { x: at.x + f.x * size.x, y: at.y + f.y * size.y })
+}
+
+/// Where `window` has to start to be inside `space`, or as far inside as it fits.
+priv fn kept_inside(window: Rect, space: Rect) -> Pos2 {
+    let (w, h) = (window.width(), window.height())
+    let over_x = std.f32.max(w - space.width(), 0.0)
+    let over_y = std.f32.max(h - space.height(), 0.0)
+    let x = std.f32.max(std.f32.min(window.min.x, space.max.x + over_x - w), space.min.x - over_x)
+    let y = std.f32.max(std.f32.min(window.min.y, space.max.y + over_y - h), space.min.y - over_y)
+    Pos2 { x: round_ui(x), y: round_ui(y) }
+}

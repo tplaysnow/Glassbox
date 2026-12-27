@@ -1,0 +1,175 @@
+/// Facts about a network in plain words, for the Network pages and the AI tools. Port of the first part of
+/// src/netui/overview.rs. Nothing here draws.
+namespace netui.overview
+
+/// `s` with single spaces between its words and none around them.
+priv fn single_spaced(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+/// "Intel(R) Ethernet Controller (3) I225-V" -> "Intel I225-V": without trademarks, instance numbers and words that
+/// say nothing.
+pub fn clean_description(d: str) -> str {
+    let s = ""
+    let at: u64 = 0
+    while (try d.find_from("(", at)).ok() is .Some(open) {
+        s.push(d[at..open])
+        let .Some(close) = (try d.find_from(")", open)).ok() else {
+            s.push(d[open..])
+            at = d.len()
+            break
+        }
+        let inner = single_spaced(d[open + 1..close])
+        let noise = inner.eq_ignore_ascii_case("r") || inner.eq_ignore_ascii_case("tm") || is_number(inner)
+        if !noise { s.push(d[open..close + 1]) }
+        at = close + 1
+    }
+    s.push(d[at..])
+    s = single_spaced(s.replace("®", "").replace("™", ""))
+    for generic in ["Ethernet Controller", "Ethernet Connection", "Family Controller", "Controller"] { s = s.replace(generic, "") }
+    s = single_spaced(s)
+    if s.is_empty() { util.trim(d).to_owned() } else { s }
+}
+
+priv fn is_number(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    !s.is_empty()
+}
+
+/// The subnet mask of a prefix length: 22 -> 255.255.252.0.
+pub fn mask(prefix: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(net.addr.mask(prefix.to_u32())) }
+
+/// The first IPv6 address that others can reach (not a link-local one).
+pub fn global_v6(a: net.Adapter) -> Option<std.sys.Ipv6Addr> {
+    for x in a.ipv6 {
+        if x.0 != std.sys.Ipv6Addr.LOCALHOST && x.0 != std.sys.Ipv6Addr.UNSPECIFIED && !net.addr.is_link_local6(x.0) { return .Some(x.0) }
+    }
+    .None
+}
+
+/// "1 Gbps", or "↓ 1.2 Gbps  ↑ 960 Mbps" where the directions differ. "" if Windows doesn't say.
+pub fn link_speed(a: net.Adapter) -> str {
+    let (r, t) = (a.link_rx_bps, a.link_tx_bps)
+    if r == 0 && t == 0 { "" } else if r == t || t == 0 { fmt.bits(r) } else if r == 0 { fmt.bits(t) } else { "↓ ${fmt.bits(r)}  ↑ ${fmt.bits(t)}" }
+}
+
+/// "Today 7:23 AM · 3 h ago" and "Dec 20, 6:12 AM · in 20 h".
+pub fn when(unix: u64) -> str needs { os.Host, desk.Pc } {
+    let now = os.unix_now()
+    // Such a time may be too far away for a date.
+    if is_never(unix, now) { "Never" } else { when_at(unix, now, desk.Pc.format_start(unix)) }
+}
+
+/// More than 400 days ahead: how Windows says that a lease doesn't end.
+priv fn is_never(unix: u64, now: u64) -> bool { unix > now && unix - now > 400 * 86_400 }
+
+/// The same with the clock and the date as `win.format_start` writes it, for those who can't ask the desk.
+pub fn when_at(unix: u64, now: u64, date: str) -> str needs { std.sys.Clock } {
+    if unix <= now { return "$date · ${fmt.ago(unix)}" }
+    if is_never(unix, now) { return "Never" }
+    let d = unix - now
+    let away = if d < 60 { "in under a minute" } else if d < 3_600 { "in ${d / 60} min" } else if d < 172_800 { "in ${d / 3_600} h" } else { "in ${d / 86_400} days" }
+    "$date · $away"
+}
+
+/// How good a Wi‑Fi signal is, in a word and a colour.
+pub fn quality_label(q: u8) -> (str, gui.Color) {
+    if q >= 75 { ("Excellent", glass.GREEN) } else if q >= 50 { ("Good", glass.GREEN) } else if q >= 30 { ("Fair", glass.ORANGE) } else { ("Weak", glass.RED) }
+}
+
+/// "5", "2.4"
+pub fn band_str(b: f32) -> str { if std.f32.abs(b - std.f32.round(b)) < 0.05 { fmt.f0(b) } else { fmt.f1(b) } }
+
+/// The Wi‑Fi network's name when connected over Wi‑Fi, else the adapter's own name.
+pub fn network_name(ov: net.Overview, a: net.Adapter) -> str {
+    if a.kind == .WiFi && ov.wifi is .Some(w) && w.connected && w.ssid is .Some(s) && !single_spaced(s).is_empty() { s.clone() } else { a.name.clone() }
+}
+
+/// The last three rounds got no answer from the internet.
+priv fn internet_down(ov: net.Overview) -> bool {
+    let n = ov.internet_hist.len()
+    if n < 3 { return false }
+    for i in n - 3..n { if std.f32.is_finite(ov.internet_hist[i]) { return false } }
+    true
+}
+
+/// Lost pings in percent and how much the answers' times vary in ms, over a history.
+pub fn loss_jitter(h: [f32]) -> Option<(f32, f32)> {
+    if h.len() < 3 { return .None }
+    let (lost, sum, n): (u64, f32, u32) = (0, 0.0, 0)
+    for i in 0..h.len() {
+        if !std.f32.is_finite(h[i]) { lost += 1; continue }
+        if i > 0 && std.f32.is_finite(h[i - 1]) { sum += std.f32.abs(h[i] - h[i - 1]); n += 1 }
+    }
+    .Some((lost.to_f32() / h.len().to_f32() * 100.0, if n > 0 { sum / n.to_f32() } else { 0.0 }))
+}
+
+/// Adapters in use besides the primary one, as positions in `ov.adapters`: real ones first, then VPNs, then virtual
+/// switches.
+pub fn other_adapters(ov: net.Overview) -> Vec<u64> {
+    let primary: Option<u32> = if ov.primary_adapter() is .Some(a) { .Some(a.index) } else { .None }
+    let found: Vec<(u32, str, u64)> = []
+    for i in 0..ov.adapters.len() {
+        let a = ov.adapters[i]
+        if !a.up || (primary is .Some(p) && p == a.index) || a.kind == .Loopback { continue }
+        let rank: u32 = match a.kind { .Ethernet | .WiFi | .Cellular => 0, .Vpn => 1, _ => 2 }
+        found.push((rank, std.text.lower(a.name), i))
+    }
+    found.sort()
+    [f.2 for f in found]
+}
+
+/// "192.168.1.20/24", or "" without an IPv4 address.
+priv fn ip_text(a: net.Adapter) -> str { if a.first_ipv4() is .Some(x) { "${x.0}/${x.1}" } else { "" } }
+
+priv fn dns_text(a: net.Adapter) -> str { std.text.join([d.text() for d in a.dns], ", ") }
+
+/// "−52": a real minus sign.
+pub fn signed(v: i32) -> str { "$v".replace("-", "−") }
+
+/// Plain text for "Copy details": for notes and support tickets.
+priv fn summary(v: net.NetView) -> str needs { os.Host, desk.Pc } {
+    let ov = v.overview
+    let s = ""
+    if !ov.hostname.is_empty() { s.push("Computer: ${ov.hostname}\n") }
+    let .Some(a) = ov.primary_adapter() else {
+        s.push("Network: not connected\n")
+        return s
+    }
+    s.push("Network: ${network_name(ov, a)} (${a.kind.label().replace("‑", "-")})\n")
+    s.push("Adapter: ${a.name} (${a.description})\n")
+    if a.first_ipv4() is .Some(x) { s.push("IPv4: ${x.0}/${x.1} (mask ${mask(x.1)})\n") }
+    if global_v6(a) is .Some(ip) { s.push("IPv6: $ip\n") }
+    if a.mac is .Some(m) { s.push("MAC: ${net.mac_str(m)}\n") }
+    if a.gateway_v4() is .Some(gw) {
+        s.push("Gateway: $gw")
+        if ov.gateway_mac is .Some(m) { s.push(if ov.gateway_vendor is .Some(vendor) { " (${net.mac_str(m)}, $vendor)" } else { " (${net.mac_str(m)})" }) }
+        s.push("\n")
+    }
+    if !a.dns.is_empty() { s.push("DNS: ${dns_text(a)}\n") }
+    s.push(if !a.dhcp { "Addressing: static\n" } else if a.dhcp_server is .Some(d) { "DHCP server: $d\n" } else { "DHCP: yes\n" })
+    if a.lease_expires is .Some(e) && a.dhcp && e > 0 { s.push("Lease expires: ${when(e)}\n") }
+    if !a.dns_suffix.is_empty() { s.push("DNS suffix: ${a.dns_suffix}\n") }
+    let speed = link_speed(a)
+    if !speed.is_empty() { s.push("Link speed: ${speed.replace("↓", "down").replace("↑", "up")}\n") }
+    if a.mtu > 0 { s.push("MTU: ${a.mtu}\n") }
+    if ov.wifi is .Some(w) && w.connected && a.kind == .WiFi {
+        s.push("Wi-Fi: ${w.signal}% signal")
+        if w.rssi is .Some(r) { s.push(", $r dBm") }
+        if w.channel is .Some(ch) && w.band_ghz is .Some(b) { s.push(", channel $ch (${band_str(b)} GHz)") }
+        if !w.security.is_empty() { s.push(", ${w.security.replace("‑", "-")}") }
+        s.push("\n")
+    }
+    s.push("Latency: router ${fmt.ms(ov.gateway_ms)}, internet ${fmt.ms(ov.internet_ms)}\n")
+    if ov.public_ip is .Known(ip) { s.push("Public IP: $ip\n") }
+    if v.devices.finished is .Some(_) { s.push("Devices online: ${v.devices.online()}\n") }
+    s
+}

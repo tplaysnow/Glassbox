@@ -1,0 +1,241 @@
+/// NVIDIA's management library (nvml.dll, installed with the driver), loaded at run time for the sensors
+/// Windows doesn't report for NVIDIA cards: temperature, power, fan, clocks, P-state, why clocks are held
+/// back, the PCIe link and the video engines. Every reading is optional: a call that fails leaves None.
+/// Lives on the GPU worker thread only (initialized there, and restarted when a driver restart leaves its
+/// session dead). Port of `src/gpu/nvml.rs`.
+namespace gpu.nvml
+
+// nvmlClockType_t.
+priv const CLOCK_GRAPHICS: u32 = 0
+priv const CLOCK_MEM: u32 = 2
+priv const TEMPERATURE_GPU: u32 = 0
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800
+
+/// The entry points used, by address; 0 for one that an old driver doesn't have.
+priv struct Api {
+    shutdown: u64 = 0
+    temperature: u64 = 0
+    power: u64 = 0
+    power_limit: u64 = 0
+    fan: u64 = 0
+    clock: u64 = 0
+    max_clock: u64 = 0
+    pstate: u64 = 0
+    reasons: u64 = 0
+    pcie_gen: u64 = 0
+    pcie_width: u64 = 0
+    pcie_max_gen: u64 = 0
+    pcie_max_width: u64 = 0
+    encoder: u64 = 0
+    decoder: u64 = 0
+}
+
+/// Facts read once per device.
+@derive(Copy)
+priv struct Device {
+    handle: u64
+    address: gpu.kmt.Address
+    core_max: Option<u32>
+    mem_max: Option<u32>
+    pcie_max: Option<(u8, u8)>
+}
+
+/// NVML's session. Not loaded until `Nvml.load`.
+pub struct Nvml {
+    priv lib: u64 = 0
+    priv api: Api = Api {}
+    priv devices: Vec<Device> = []
+    /// "616.92".
+    pub driver: Option<str> = .None
+}
+
+priv fn load_library() -> u64 needs { os.Host } {
+    // System32 only (no current-directory or PATH lookup); older drivers kept it under Program Files.
+    let lib = os.Kernel.load_library(os.wide("nvml.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if lib != 0 { return lib }
+    let programs = os.env("ProgramW6432") ?? os.env("ProgramFiles") ?? ""
+    if programs.is_empty() { return 0 }
+    os.Kernel.load_library(os.wide("$programs\\NVIDIA Corporation\\NVSMI\\nvml.dll"), 0, 0)
+}
+
+/// Loads and initializes NVML; not loaded afterwards if there is no NVIDIA driver or it refused. Slow (tens of
+/// ms): call once.
+pub fn Nvml.load() -> Nvml needs { os.Host } {
+    let lib = load_library()
+    if lib == 0 { return Nvml {} }
+    match move init(lib) {
+        .Some(n) => n
+        .None => {
+            let _ = os.Kernel.free_library(lib)
+            Nvml {}
+        }
+    }
+}
+
+priv fn address_of(lib: u64, name: std.ffi.CStr) -> u64 needs { os.Host } { os.addr(os.Kernel.proc_address(lib, name)) }
+
+priv fn init(lib: u64) -> Option<Nvml> needs { os.Host } {
+    let start = address_of(lib, c"nvmlInit_v2")
+    let shutdown = address_of(lib, c"nvmlShutdown")
+    let count = address_of(lib, c"nvmlDeviceGetCount_v2")
+    let by_index = address_of(lib, c"nvmlDeviceGetHandleByIndex_v2")
+    let pci = address_of(lib, c"nvmlDeviceGetPciInfo_v3")
+    if start == 0 || shutdown == 0 || count == 0 || by_index == 0 || pci == 0 || os.Graphics.nv(start) != 0 { return .None }
+    let reasons = address_of(lib, c"nvmlDeviceGetCurrentClocksEventReasons")
+    let api = Api {
+        shutdown
+        temperature: address_of(lib, c"nvmlDeviceGetTemperature")
+        power: address_of(lib, c"nvmlDeviceGetPowerUsage")
+        power_limit: address_of(lib, c"nvmlDeviceGetEnforcedPowerLimit")
+        fan: address_of(lib, c"nvmlDeviceGetFanSpeed")
+        clock: address_of(lib, c"nvmlDeviceGetClockInfo")
+        max_clock: address_of(lib, c"nvmlDeviceGetMaxClockInfo")
+        pstate: address_of(lib, c"nvmlDeviceGetPerformanceState")
+        reasons: if reasons != 0 { reasons } else { address_of(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons") }
+        pcie_gen: address_of(lib, c"nvmlDeviceGetCurrPcieLinkGeneration")
+        pcie_width: address_of(lib, c"nvmlDeviceGetCurrPcieLinkWidth")
+        pcie_max_gen: address_of(lib, c"nvmlDeviceGetMaxPcieLinkGeneration")
+        pcie_max_width: address_of(lib, c"nvmlDeviceGetMaxPcieLinkWidth")
+        encoder: address_of(lib, c"nvmlDeviceGetEncoderUtilization")
+        decoder: address_of(lib, c"nvmlDeviceGetDecoderUtilization")
+    }
+    let n = Nvml { lib, api: move api }
+
+    let version = address_of(lib, c"nvmlSystemGetDriverVersion")
+    let text: [u8; 96] = [0; 96]
+    if version != 0 && os.Graphics.nv_text(version, mut text, 96) == 0 {
+        let s = c_text(text)
+        if !s.is_empty() { n.driver = .Some(move s) }
+    }
+
+    let found: u32 = 0
+    if os.Graphics.nv_count(count, mut found) != 0 { found = 0 }
+    for i in 0..std.num.min(found, 64) {
+        let h: u64 = 0
+        if os.Graphics.nv_device(by_index, i, mut h) != 0 || h == 0 { continue }
+        let p = os.NvPci {}
+        if os.Graphics.nv_pci(pci, h, mut p) != 0 { continue }
+        n.devices.push(Device {
+            handle: h
+            address: gpu.kmt.Address { bus: p.bus, device: p.device, function: bus_id_function(c_text(p.bus_id)) ?? 0 }
+            core_max: above_zero(read_of(n.api.max_clock, h, CLOCK_GRAPHICS))
+            mem_max: above_zero(read_of(n.api.max_clock, h, CLOCK_MEM))
+            pcie_max: link(read_u32(n.api.pcie_max_gen, h), read_u32(n.api.pcie_max_width, h))
+        })
+    }
+    .Some(move n)
+}
+
+/// NVML before `Nvml.load`.
+pub fn Nvml.unloaded() -> Nvml { Nvml {} }
+
+pub fn Nvml.is_loaded(n: Nvml) -> bool { n.lib != 0 }
+
+/// Ends the session and unloads the library.
+pub fn Nvml.close(mut n: Nvml) needs { os.Host } {
+    if n.lib != 0 {
+        let _ = os.Graphics.nv(n.api.shutdown)
+        let _ = os.Kernel.free_library(n.lib)
+    }
+    n = Nvml {}
+}
+
+/// The NVML device at this place on the PCI bus.
+pub fn Nvml.find(n: Nvml, address: gpu.kmt.Address) -> Option<u64> {
+    for i in 0..n.devices.len() { if n.devices[i].address == address { return .Some(i) } }
+    .None
+}
+
+priv fn above_zero(v: Option<u32>) -> Option<u32> { if v == .Some(0) { .None } else { v } }
+
+priv fn read_u32(f: u64, device: u64) -> Option<u32> needs { os.Host } {
+    let v: u32 = 0
+    if f != 0 && os.Graphics.nv_u32(f, device, mut v) == 0 { .Some(v) } else { .None }
+}
+
+priv fn read_of(f: u64, device: u64, what: u32) -> Option<u32> needs { os.Host } {
+    let v: u32 = 0
+    if f != 0 && os.Graphics.nv_of(f, device, what, mut v) == 0 { .Some(v) } else { .None }
+}
+
+/// A video engine's utilization (the second number is how long it was averaged over).
+priv fn read_use(f: u64, device: u64) -> Option<f32> needs { os.Host } {
+    let v: u32 = 0
+    let period: u32 = 0
+    if f != 0 && os.Graphics.nv_pair(f, device, mut v, mut period) == 0 { .Some(percent(v)) } else { .None }
+}
+
+priv fn percent(v: u32) -> f32 { std.f32.min(v.to_f32(), 100.0) }
+
+priv fn watts(mw: Option<u32>) -> Option<f32> { if mw is .Some(v) { .Some(v.to_f32() / 1000.0) } else { .None } }
+
+/// Fresh readings of device `i` into `s` (a reading NVML can't give is set to None). `full` = everything
+/// the GPU tab shows; otherwise only the cheap readings a summary card needs (temperature, power), and
+/// the rest keep their last values. The fan speed alone can take ~0.2 ms. False if every reading failed
+/// (the device is gone, or NVML's session died with a driver restart).
+pub fn Nvml.read(n: Nvml, i: u64, mut s: gpu.Sensors, full: bool) -> bool needs { os.Host } {
+    if i >= n.devices.len() { return false }
+    let d = n.devices[i]
+    s.temp_c = if read_of(n.api.temperature, d.handle, TEMPERATURE_GPU) is .Some(v) { .Some(v.to_f32()) } else { .None }
+    s.power_w = watts(read_u32(n.api.power, d.handle))
+    s.power_limit_w = watts(above_zero(read_u32(n.api.power_limit, d.handle)))
+    s.power_pct = .None
+    s.fan_rpm = .None
+    s.core_max_mhz = d.core_max
+    s.mem_max_mhz = d.mem_max
+    s.pcie_max = d.pcie_max
+    let extra = full && n.read_extra(i, mut s)
+    extra || s.temp_c is .Some(_) || s.power_w is .Some(_) || s.power_limit_w is .Some(_)
+}
+
+/// The readings only the GPU tab shows (fan, clocks, P-state, why clocks are held back, the PCIe link,
+/// the video engines); the card's own readings stay as they are. False if every one failed.
+pub fn Nvml.read_extra(n: Nvml, i: u64, mut s: gpu.Sensors) -> bool needs { os.Host } {
+    if i >= n.devices.len() { return false }
+    let h = n.devices[i].handle
+    s.fan_pct = if read_u32(n.api.fan, h) is .Some(v) { .Some(percent(v)) } else { .None }
+    s.core_mhz = read_of(n.api.clock, h, CLOCK_GRAPHICS)
+    s.mem_mhz = read_of(n.api.clock, h, CLOCK_MEM)
+    // nvmlPstates_t: 0..=15, 32 = unknown.
+    s.pstate = if read_u32(n.api.pstate, h) is .Some(p) && p <= 15 { .Some(p.to_u8()) } else { .None }
+    let bits: u64 = 0
+    let have_bits = n.api.reasons != 0 && os.Graphics.nv_u64(n.api.reasons, h, mut bits) == 0
+    s.throttle.clear()
+    if have_bits { add_reasons(bits, mut s.throttle) }
+    s.pcie = link(read_u32(n.api.pcie_gen, h), read_u32(n.api.pcie_width, h))
+    s.encoder_pct = read_use(n.api.encoder, h)
+    s.decoder_pct = read_use(n.api.decoder, h)
+    have_bits || s.fan_pct is .Some(_) || s.core_mhz is .Some(_) || s.mem_mhz is .Some(_) || s.pcie is .Some(_) || s.encoder_pct is .Some(_)
+}
+
+/// The NUL-terminated text in a C buffer.
+priv fn c_text(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b[0..n]).trim()
+}
+
+priv fn link(generation: Option<u32>, width: Option<u32>) -> Option<(u8, u8)> {
+    match (generation, width) {
+        (.Some(g), .Some(w)) if g >= 1 && g <= 32 && w >= 1 && w <= 64 => .Some((g.to_u8(), w.to_u8()))
+        _ => .None
+    }
+}
+
+/// The PCI function from an NVML bus id ("00000000:01:00.0" -> 0).
+pub fn bus_id_function(bus_id: str) -> Option<u32> {
+    let .Some(dot) = (try std.text.rfind(bus_id, ".")).ok() else { return .None }
+    let n = try { std.num.parse_u64_radix(bus_id[dot + 1..].trim(), 16)? } catch { _ => { return .None } }
+    if n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }
+}
+
+/// NVML's clock event (throttle) reason bits, in plain words. Bit `i` is `REASONS[i]`.
+priv const REASONS: [str; 9] = [
+    "Idle", "Application clock setting", "Power limit", "Hardware slowdown", "Sync boost", "Temperature"
+    "Temperature (hardware)", "Power brake", "Display clock setting"
+]
+
+/// Adds why clocks are held back, in plain words.
+pub fn add_reasons(bits: u64, mut out: Vec<str>) {
+    for i in 0..REASONS.len() { if (bits >> i) & 1 != 0 { out.push(REASONS[i].clone()) } }
+}

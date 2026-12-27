@@ -1,0 +1,198 @@
+/// What the AI server needs of Windows besides `Sockets` and `Lan`: a door that only this PC can knock on, waiting
+/// for a connection to say something or to hang up, and ways for threads to wait for each other.
+namespace os
+
+priv const POLL_READ: i16 = 0x100
+priv const IPPROTO_TCP: i32 = 6
+priv const TCP_NODELAY: i32 = 1
+priv const MSG_PEEK: i32 = 2
+priv const FD_ACCEPT: i32 = 8
+priv const WAIT_ABANDONED_0: u32 = 0x80
+/// WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+priv const SOCKET_FLAGS: u32 = 0x81
+
+/// A listening socket on 127.0.0.1. `close` it.
+@derive(Copy)
+pub struct Door { priv s: u64, pub port: u16 }
+
+/// Who knocked.
+@derive(Copy)
+pub enum Knock {
+    Nobody
+    /// Windows couldn't hand the connection over.
+    Failed
+    Guest(Tcp, std.sys.SocketAddr)
+}
+
+/// Listens on `port` of 127.0.0.1, where other PCs can't reach it; 0 takes any free port. The error is Windows' own
+/// text, as Rust words it.
+pub fn Door.open(port: u16) -> Result<Door, str> needs { Host } {
+    if !winsock() { return .Err("Windows has no network support.") }
+    let s = Sockets.socket(AF_INET.to_i32(), 1, IPPROTO_TCP, .None, 0, SOCKET_FLAGS)
+    if s == INVALID_HANDLE { return .Err(net_error()) }
+    let at = sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), port, 0)
+    if Lan.bind(s, at, at.len()) != 0 || Secrets.listen(s, 128) != 0 {
+        let why = net_error()
+        let _ = Sockets.close(s)
+        return .Err(why)
+    }
+    let real = port
+    if port == 0 {
+        let me = SockAddr {}
+        let n: i32 = 28
+        if Secrets.own_addr(s, mut me, mut n) != 0 {
+            let why = net_error()
+            let _ = Sockets.close(s)
+            return .Err(why)
+        }
+        real = me.port.swap_bytes()
+    }
+    .Ok(Door { s, port: real })
+}
+
+/// From now on `to` is set when somebody knocks, and `accept` doesn't wait.
+pub fn Door.report_to(d: Door, to: Signal) -> bool needs { Host } { Lan.report(d.s, to.h, FD_ACCEPT) == 0 }
+
+/// Lets the next one in. Waits for somebody unless `report_to` was called.
+pub fn Door.accept(d: Door) -> Knock needs { Host } {
+    let from = SockAddr {}
+    let n: i32 = 28
+    let s = Secrets.accept(d.s, mut from, mut n)
+    if s == INVALID_HANDLE { return if Sockets.last_error() == WSAEWOULDBLOCK { .Nobody } else { .Failed } }
+    // The connection must not report to the door's signal, and its calls wait.
+    let off: u32 = 0
+    let _ = Lan.report(s, 0, 0)
+    let _ = Sockets.control(s, NON_BLOCKING, mut off)
+    let peer: std.sys.SocketAddr = .V4 { ip: ipv4_of(from), port: from.port.swap_bytes() }
+    .Guest(Tcp { s }, peer)
+}
+
+priv fn ipv4_of(a: SockAddr) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(a.body[0].swap_bytes()) }
+
+pub fn Door.close(d: Door) needs { Host } { let _ = Sockets.close(d.s) }
+
+/// Our own end of the connection.
+pub fn Tcp.local(t: Tcp) -> std.sys.SocketAddr needs { Host } {
+    let me = SockAddr {}
+    let n: i32 = 28
+    let _ = Secrets.own_addr(t.s, mut me, mut n)
+    .V4 { ip: ipv4_of(me), port: me.port.swap_bytes() }
+}
+
+/// Sends at once instead of collecting, and gives up when the other side takes nothing for `secs`.
+pub fn Tcp.tune(t: Tcp, secs: f64) needs { Host } {
+    let on = std.os.SockOpt { value: 1 }
+    let limit = std.os.SockOpt { value: (secs * 1000.0).to_i32() }
+    let _ = Sockets.set_option(t.s, IPPROTO_TCP, TCP_NODELAY, on, 4)
+    let _ = Sockets.set_option(t.s, SOL_SOCKET, SO_SNDTIMEO, limit, 4)
+}
+
+/// Waits until `recv` has something to say: bytes, the end of the stream or an error. False after `secs` of silence.
+pub fn Tcp.ready(t: Tcp, secs: f64) -> bool needs { Host } {
+    let p = PollFd { socket: t.s, events: POLL_READ }
+    let ms = std.f64.ceil(std.f64.clamp(secs * 1000.0, 0.0, 2_000_000_000.0)).to_i32()
+    Sockets.poll(mut p, 1, ms) != 0
+}
+
+/// The other side has hung up. Looks without reading and without waiting.
+pub fn Tcp.gone(t: Tcp) -> bool needs { Host } {
+    if !t.ready(0.0) { return false }
+    let b: [u8; 1] = [0]
+    Sockets.recv(t.s, mut b, 1, MSG_PEEK) <= 0
+}
+
+/// Ends the conversation both ways: a `recv` that another thread waits in returns. The socket still has to be closed.
+pub fn Tcp.hang_up(t: Tcp) needs { Host } { let _ = Lan.shutdown(t.s, 2) }
+/// Nothing more will be sent.
+pub fn Tcp.no_more(t: Tcp) needs { Host } { let _ = Lan.shutdown(t.s, 1) }
+
+/// Does `pid` run in this Windows session? With fast user switching, several people's programs run side by side.
+pub fn same_session(pid: u32) -> bool needs { Host } {
+    let a: u32 = 0
+    let b: u32 = 0
+    Secrets.session_of(pid, mut a) != 0 && Secrets.session_of(Kernel.current_process_id(), mut b) != 0 && a == b
+}
+
+/// Wakes everybody who waits for something to change, unlike `Signal`, which wakes one. Lives until the program ends.
+///
+/// `let seen = bell.count()`, look at what you wait for, then `bell.wait(seen, secs)`: a ring in between isn't lost.
+@derive(Copy)
+pub struct Bell { priv at: u64 }
+
+// 8 bytes lock, 8 bytes condition variable, 8 bytes count.
+pub fn Bell.new() -> Bell needs { Host } { Bell { at: alloc(24) } }
+
+pub fn Bell.count(b: Bell) -> u64 needs { Host } {
+    Kernel.lock(ptr(b.at))
+    let n = load_u64(b.at + 16)
+    Kernel.unlock(ptr(b.at))
+    n
+}
+
+pub fn Bell.ring(b: Bell) needs { Host } {
+    Kernel.lock(ptr(b.at))
+    store_u64(b.at + 16, load_u64(b.at + 16) + 1)
+    Kernel.unlock(ptr(b.at))
+    Secrets.wake_all(ptr(b.at + 8))
+}
+
+/// Waits until the count isn't `seen` any more, at most `secs`.
+pub fn Bell.wait(b: Bell, seen: u64, secs: f64) needs { Host } {
+    let end = now().plus(secs)
+    Kernel.lock(ptr(b.at))
+    while load_u64(b.at + 16) == seen {
+        let left = end.since(now())
+        if left <= 0.0 { break }
+        let _ = Secrets.sleep_on(ptr(b.at + 8), ptr(b.at), std.f64.ceil(std.f64.min(left * 1000.0, 4.0e9)).to_u32(), 0)
+    }
+    Kernel.unlock(ptr(b.at))
+}
+
+/// Gives a flag's memory back. Nobody may use the flag afterwards.
+pub fn Flag.free(f: Flag) needs { Kernel } { free(f.at) }
+
+/// A turn that one program of this Windows session has at a time. It passes on by itself when that program ends. Take
+/// it and give it back on the same thread.
+@derive(Copy)
+pub struct Turn { priv h: u64 }
+
+pub fn Turn.new(name: str) -> Turn needs { Host } { Turn { h: Secrets.create_mutex(.None, 0, wide("Local\\$name")) } }
+/// The one called `name` (letters of ASCII) and `n`. Allocates nothing.
+pub fn Turn.numbered(name: str, n: u32) -> Turn needs { Host } { Turn { h: Secrets.create_mutex(.None, 0, numbered(name, n)) } }
+
+/// `name` and then `n`, as Windows takes it.
+priv fn numbered(name: str, n: u32) -> [u16; 64] {
+    let out: [u16; 64] = [0; 64]
+    assert name.len() <= 50
+    let at = name.len()
+    for i in 0..at { out[i] = name.byte(i).to_u16() }
+    let unit: u32 = 1
+    while n / unit >= 10 { unit *= 10 }
+    while unit > 0 {
+        out[at] = (48 + n / unit % 10).to_u16()
+        at += 1
+        unit /= 10
+    }
+    out
+}
+
+pub fn Turn.close(t: Turn) needs { Host } { if t.h != 0 { let _ = Kernel.close(t.h) } }
+
+/// Takes the turn if nobody has it.
+pub fn Turn.take(t: Turn) -> bool needs { Host } {
+    if t.h == 0 { return false }
+    let r = Kernel.wait(t.h, 0)
+    r == WAIT_OBJECT_0 || r == WAIT_ABANDONED_0
+}
+
+pub fn Turn.give_back(t: Turn) needs { Host } { let _ = Secrets.release_mutex(t.h) }
+
+/// Sleeps until the turn is free (and takes it: true) or `or` is set (false), however long that is. `.None` if it
+/// can't be waited for.
+pub fn Turn.wait(t: Turn, or: Signal) -> Option<bool> needs { Host } {
+    let both: [u64; 2] = [or.h, t.h]
+    let r = Lan.wait_any(2, both, 0, WAIT_FOREVER)
+    if r == WAIT_OBJECT_0 { return .Some(false) }
+    if r == WAIT_OBJECT_0 + 1 || r == WAIT_ABANDONED_0 + 1 { return .Some(true) }
+    .None
+}

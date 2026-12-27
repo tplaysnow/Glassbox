@@ -1,0 +1,131 @@
+/// Cleanup opportunities: Recycle Bin, temp files, caches, Downloads, AI models… and the actions that free them.
+/// Port of `src/storage/cleanup.rs`: what there is (`cleanup/discover.blood`), how big it is
+/// (`cleanup/measure.blood`), and what is done about it (here and in `cleanup/delete.blood`).
+///
+/// How "delete old files" stays safe:
+/// - Only files whose creation, last-write and last-access times are all more than a day old are removed.
+/// - Each file is opened exclusively (no sharing) without following reparse points, re-checked through that handle
+///   and deleted through it: files any app has open are skipped, and a file swapped for a link meanwhile is never
+///   followed.
+/// - Folders are pinned open (no delete sharing) while their contents are processed, so no folder on the way down
+///   can be renamed or deleted mid-walk. Links (junctions, symlinks, mount points, cloud folders) are never
+///   entered, measured through or deleted.
+/// - A pinned folder can still be emptied and turned into a mount point by someone else, and a path through it
+///   would then lead elsewhere. So below the root nothing is opened by path: folders are listed through their
+///   pinned handle, every entry is opened inside its pinned folder itself (NtCreateFile relative to the handle),
+///   and before anything is deleted or entered its real path is checked to be exactly that entry of that folder.
+/// - Every path goes through `actions.is_protected`; roots that are, or contain, anything critical are refused;
+///   the item's own root folders are never removed. Empty subfolders go only if untouched for a day too.
+namespace storage.cleanup
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn summary(t: Tally, needs_admin: bool) -> str needs { os.Host } {
+    let s = if t.deleted > 0 { "Freed ${fmt.bytes(t.freed)}" } else { "Nothing to remove right now" }
+    if t.in_use > 0 { s.push(" · ${plural(t.in_use, "file in use was skipped", "files in use were skipped")}") }
+    if t.denied > 0 {
+        let why = if needs_admin && !win.is_admin() { plural(t.denied, "item needs administrator rights", "items need administrator rights") } else { plural(t.denied, "item couldn't be accessed", "items couldn't be accessed") }
+        s.push(" · $why")
+    }
+    if t.deleted == 0 && t.recent > 0 { s.push(" · ${plural(t.recent, "file is less than a day old", "files are less than a day old")}") }
+    s
+}
+
+priv fn delete_old_item(item: storage.CleanItem) -> Result<(u64, str), str> needs { os.Host } {
+    let cutoff = now_ticks().saturating_sub(DAY)
+    let scope = scope_of(item.id)
+    let t = Tally {}
+    for root in item.paths { delete_old(root, scope, cutoff, mut t) }
+    if t.deleted == 0 && t.refused_roots > 0 && t.refused_roots == item.paths.len() {
+        return .Err("${brand.NAME} won't clean this folder: it is a link or holds files that must never be deleted.")
+    }
+    if t.deleted == 0 && t.denied > 0 && item.needs_admin && !win.is_admin() {
+        return .Err("Needs administrator rights. Restart ${brand.NAME} as administrator to clean this.")
+    }
+    .Ok((t.freed, summary(t, item.needs_admin)))
+}
+
+// ------------------------------------------------------------------ other actions
+
+priv fn empty_bin() -> Result<(u64, str), str> needs { os.Host } {
+    let before = storage.actions.recycle_bin_size()
+    if before is .Some(b) && b.1 == 0 { return .Ok((0, "The Recycle Bin is already empty")) }
+    if storage.actions.empty_recycle_bin() is .Err(e) { return .Err(e.clone()) }
+    .Ok(emptied(before ?? (0, 0), storage.actions.recycle_bin_size() ?? (0, 0)))
+}
+
+/// What emptying the Recycle Bin did, from its (bytes, items) before and after.
+priv fn emptied(before: (u64, u64), after: (u64, u64)) -> (u64, str) {
+    let freed = before.0.saturating_sub(after.0)
+    let s = "Freed ${fmt.bytes(freed)} from the Recycle Bin"
+    if after.1 > 0 { s.push(" · ${plural(after.1, "item couldn't be removed", "items couldn't be removed")}") }
+    (freed, s)
+}
+
+/// What of the item's folders goes to the Recycle Bin: their contents, but no links and nothing protected.
+priv fn recyclable(item: storage.CleanItem) -> Vec<str> needs { os.Host } {
+    let targets: Vec<str> = []
+    for root in item.paths {
+        if storage.actions.unsafe_to_empty(root) { continue }
+        let path = storage.actions.long_path(root)
+        let .Some(top) = stat(path) else { continue }
+        if top.is_link() || !top.is_dir() { continue }
+        let base = storage.actions.plain_path(root)
+        list_dir(path) { fd =>
+            if !entry_of(fd).is_link() {
+                let p = join(base, lossy(name_of(fd)))
+                if !storage.actions.is_protected(p) { targets.push(p) }
+            }
+            true
+        }
+    }
+    targets
+}
+
+/// Moves the contents of the item's folders (not the folders) to the Recycle Bin.
+priv fn recycle_contents(item: storage.CleanItem) -> Result<(u64, str), str> needs { os.Host } {
+    let never = os.Flag.new()
+    let before = measure(item, never).0
+    let targets = recyclable(item)
+    if targets.is_empty() { return .Ok((0, "Nothing to move to the Recycle Bin")) }
+    if storage.actions.recycle(targets) is .Err(e) { return .Err(e.clone()) }
+    let moved = before.saturating_sub(measure(item, never).0)
+    .Ok((moved, "Moved ${fmt.bytes(moved)} to the Recycle Bin"))
+}
+
+/// What to tick in Disk Cleanup for an item.
+priv fn disk_cleanup_category(id: str) -> Option<str> {
+    match id {
+        "windows-update" => .Some("Windows Update Cleanup")
+        "delivery-optimization" => .Some("Delivery Optimization Files")
+        "windows-old" => .Some("Previous Windows installation(s)")
+        _ => .None
+    }
+}
+
+priv fn disk_cleanup(item: storage.CleanItem) -> Result<(u64, str), str> needs { os.Host } {
+    let drive = storage.letter_text(storage.actions.system_drive() ?? 'C')
+    // System categories only appear when Disk Cleanup runs elevated.
+    let verb = if win.is_admin() { "open" } else { "runas" }
+    if storage.actions.shell_execute(verb, "cleanmgr.exe", .Some("/d $drive:")) is .Err(e) {
+        return .Err(if e.starts_with("Cancelled") { "Disk Cleanup needs administrator approval, which was declined." } else { e.clone() })
+    }
+    .Ok((0, if disk_cleanup_category(item.id) is .Some(what) { "Disk Cleanup is open: tick “$what” and press OK" } else { "Disk Cleanup is open: choose what to remove and press OK" }))
+}
+
+/// Perform the item's action. Ok((bytes freed, one-line summary for the user)).
+pub fn run(item: storage.CleanItem) -> Result<(u64, str), str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    match item.action {
+        .EmptyRecycleBin => empty_bin()
+        .DeleteOld => delete_old_item(item)
+        .Recycle => recycle_contents(item)
+        .Open => {
+            if item.paths.is_empty() { return .Err("There's no folder to open.") }
+            storage.actions.open(item.paths[0])
+            .Ok((0, "Opened ${item.title} in File Explorer"))
+        }
+        .DiskCleanup => disk_cleanup(item)
+    }
+}

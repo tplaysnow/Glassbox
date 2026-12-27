@@ -1,0 +1,479 @@
+/// A small JSON value with a parser and a writer: all the MCP server needs. Port of src/mcp/json.rs.
+///
+/// Objects keep their order (tool lists should look the same every time) and numbers keep integers exact.
+///
+/// How to build one:
+///
+///     mcp.json.Json.Obj([("pid", .Int(4120)), ("names", .Arr([.Str("a"), .Str("b")]))])
+///     mcp.json.obj().with_str("name", p.name).with("pid", p.pid.json()).with_some("user", p.user)
+///
+/// `x.json()` turns numbers, `bool`, `str`, `Option` and `Vec` of them into a value (Rust's `Json::from(x)`). Blood
+/// refuses it for a borrowed `view str`: write `.Str(s.clone())`, `with_str` or `with_some_str` there.
+namespace mcp.json
+
+/// How deep arrays and objects may nest. Real messages use a handful of levels; this stops a hostile one from
+/// overflowing the stack.
+const MAX_DEPTH: u32 = 64
+
+@derive(Eq, Show)
+pub enum Json {
+    Null
+    Bool(bool)
+    Int(i64)
+    Num(f64)
+    Str(str)
+    Arr(Vec<Json>)
+    /// In order. If a parsed object repeats a key, the last one counts.
+    Obj(Vec<(str, Json)>)
+}
+
+pub fn obj() -> Json { .Obj([]) }
+
+/// The value of `key`; None if this isn't an object or has no such key.
+pub fn Json.get(j: Json, key: str) -> Option<view Json> {
+    if j is .Obj(v) {
+        let i = v.len()
+        while i > 0 {
+            i -= 1
+            if v[i].0 == key { return .Some(v[i].1) }
+        }
+    }
+    .None
+}
+
+/// `get` through two keys.
+pub fn Json.at(j: Json, a: str, b: str) -> Option<view Json> { if j.get(a) is .Some(v) { v.get(b) } else { .None } }
+
+pub fn Json.as_str(j: Json) -> Option<view str> { if j is .Str(s) { .Some(s) } else { .None } }
+
+/// The text under `key`.
+pub fn Json.str_at(j: Json, key: str) -> Option<str> { if j.get(key) is .Some(v) && v is .Str(s) { .Some(s.clone()) } else { .None } }
+
+pub fn Json.as_i64(j: Json) -> Option<i64> {
+    match j {
+        .Int(i) => .Some(i)
+        // 5.0 is an integer too (JavaScript doesn't tell them apart).
+        .Num(f) => if std.f64.floor(f) == f && std.f64.abs(f) < 9.0e15 { .Some(f.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn Json.as_f64(j: Json) -> Option<f64> {
+    match j {
+        .Int(i) => .Some(i.to_f64())
+        .Num(f) => .Some(f)
+        _ => .None
+    }
+}
+
+pub fn Json.as_bool(j: Json) -> Option<bool> { if j is .Bool(b) { .Some(b) } else { .None } }
+pub fn Json.is_obj(j: Json) -> bool { j is .Obj(_) }
+
+/// Sets `key` (replacing it if it is there). Does nothing if this isn't an object.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    match move std.mem.replace(mut j, Json.Null) {
+        .Obj(v) => {
+            let at = v.len()
+            for i in 0..v.len() { if v[i].0 == key { at = i; break } }
+            if at < v.len() { v[at].1 = move value } else { v.push((key.clone(), move value)) }
+            j = .Obj(move v)
+        }
+        other => { j = move other }
+    }
+}
+
+/// `set`, chainable.
+pub fn Json.with(move j: Json, key: str, move value: Json) -> Json { j.set(key, move value); j }
+pub fn Json.with_str(move j: Json, key: str, value: str) -> Json { j.set(key, .Str(value.clone())); j }
+
+/// `with`, only when there is a value: facts Windows or a device doesn't report are left out, not invented.
+pub fn Json.with_some<T: ToJson>(move j: Json, key: str, value: Option<T>) -> Json {
+    if value is .Some(v) { j.set(key, v.json()) }
+    j
+}
+pub fn Json.with_some_str(move j: Json, key: str, value: Option<view str>) -> Json {
+    if value is .Some(v) { set_text(mut j, key, v) }
+    j
+}
+
+priv fn set_text(mut j: Json, key: str, value: str) { j.set(key, .Str(value.clone())) }
+
+/// Compact JSON text (no line breaks, so one message is one line on stdio).
+pub fn Json.text(j: Json) -> str {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    j.write(mut out)
+    text_of(out)
+}
+
+/// `text`, added to `out`.
+pub fn Json.write(j: Json, mut out: Vec<u8>) {
+    match j {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(i) => out.push_i64(i)
+        .Num(f) => write_num(f, mut out)
+        .Str(s) => write_str(s, mut out)
+        .Arr(v) => {
+            out.push('[')
+            for i in 0..v.len() {
+                if i > 0 { out.push(',') }
+                v[i].write(mut out)
+            }
+            out.push(']')
+        }
+        .Obj(v) => {
+            out.push('{')
+            for i in 0..v.len() {
+                if i > 0 { out.push(',') }
+                write_str(v[i].0, mut out)
+                out.push(':')
+                v[i].1.write(mut out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+/// Does `exact` lie right in the middle between `digits` (with `decimals` of them after the point) and the next number
+/// of that length? Both read back the same then; Rust writes the upper one, Blood the even one.
+priv fn on_the_fence(digits: [u8], decimals: i64, exact: f64) -> bool {
+    if decimals < 0 || decimals > 25 || digits.len() > 17 || digits[digits.len() - 1] == '9' { return false }
+    // The middle has exactly one more decimal, a 5: then it also has that many binary places.
+    let m = std.f64.abs(exact)
+    for _ in 0..decimals { m *= 2.0 }
+    if std.f64.floor(m) == m || std.f64.floor(m * 2.0) != m * 2.0 || m >= 1.0e17 { return false }
+    let middle = (m * 2.0).to_u64()
+    for _ in 0..decimals + 1 {
+        if middle > 2_000_000_000_000_000_000 { return false }
+        middle *= 5
+    }
+    let low: u64 = 0
+    for d in digits { low = low * 10 + (d - '0').to_u64() }
+    middle == low * 10 + 5
+}
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// `f` as Rust writes it: the shortest digits that read back the same, never with an exponent. JSON has no NaN or
+/// infinity: "not measured" is null.
+priv fn write_num(f: f64, mut out: Vec<u8>) {
+    if !std.f64.is_finite(f) {
+        out.push_str("null")
+        return
+    }
+    let short: str = ""
+    std.text.push_f64_shortest(mut short, f)
+    write_short(short, f, mut out)
+}
+
+/// Writes `short`, the shortest digits for `exact`, without an exponent.
+priv fn write_short(short: str, exact: f64, mut out: Vec<u8>) {
+    // `short` is [-]digits[.digits][e[-+]digits]: put the point where the exponent says.
+    let digits: Vec<u8> = []
+    let point: i64 = -1
+    let exp: i64 = 0
+    let i: u64 = 0
+    if short.starts_with("-") {
+        out.push('-')
+        i = 1
+    }
+    while i < short.len() {
+        let c = short.byte(i)
+        i += 1
+        if c == '.' { point = digits.len().to_i64() } else if c == 'e' || c == 'E' { break } else { digits.push(c) }
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let minus = i < short.len() && short.byte(i) == '-'
+    while i < short.len() {
+        let c = short.byte(i)
+        if c >= '0' && c <= '9' { exp = exp * 10 + (c - '0').to_i64() }
+        i += 1
+    }
+    point += if minus { -exp } else { exp }
+    // Zeros at either end say nothing.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits[from] == '0' {
+        from += 1
+        point -= 1
+    }
+    let to = digits.len()
+    while to > from + 1 && digits[to - 1] == '0' { to -= 1 }
+    if to == from + 1 && digits[from] == '0' {
+        out.push('0')
+        return
+    }
+    let n = (to - from).to_i64()
+    if on_the_fence(digits[from..to], n - point, exact) { digits[to - 1] += 1 } // never '9': "…90" would be shorter
+    if point <= 0 {
+        out.push_str("0.")
+        let k = point
+        while k < 0 {
+            out.push('0')
+            k += 1
+        }
+        out.push_bytes(digits[from..to])
+    } else if point >= n {
+        out.push_bytes(digits[from..to])
+        let k = n
+        while k < point {
+            out.push('0')
+            k += 1
+        }
+    } else {
+        let mid = from + point.to_u64()
+        out.push_bytes(digits[from..mid])
+        out.push('.')
+        out.push_bytes(digits[mid..to])
+    }
+}
+
+/// A JSON string literal with its quotes.
+pub fn quote(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 2)
+    write_str(s, mut out)
+    text_of(out)
+}
+
+priv fn write_str(s: str, mut out: Vec<u8>) {
+    let b: [u8] = s
+    out.push('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        // U+2028/2029 end a line for some readers, and a message must stay on one line. In UTF-8: E2 80 A8 and E2 80 A9.
+        let line_end = c == 0xE2 && b.len - i > 2 && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9)
+        if c >= 0x20 && c != '"' && c != '\\' && c != 0x7F && !line_end {
+            i += 1
+            continue
+        }
+        out.push_bytes(b[from..i])
+        if line_end {
+            out.push_str(if b[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+        } else {
+            if c == '"' { out.push_str("\\\"") }
+            else if c == '\\' { out.push_str("\\\\") }
+            else if c == '\n' { out.push_str("\\n") }
+            else if c == '\r' { out.push_str("\\r") }
+            else if c == '\t' { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                out.push(HEX.byte((c >> 4).to_u64()))
+                out.push(HEX.byte((c & 15).to_u64()))
+            }
+            i += 1
+        }
+        from = i
+    }
+    out.push_bytes(b[from..])
+    out.push('"')
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// What `x.json()` works for.
+pub trait ToJson { fn json(v: Self) -> Json }
+impl ToJson for bool { fn json(v: Self) -> Json { .Bool(v) } }
+impl ToJson for i64 { fn json(v: Self) -> Json { .Int(v) } }
+impl ToJson for i32 { fn json(v: Self) -> Json { .Int(v.to_i64()) } }
+impl ToJson for u8 { fn json(v: Self) -> Json { .Int(v.to_i64()) } }
+impl ToJson for u16 { fn json(v: Self) -> Json { .Int(v.to_i64()) } }
+impl ToJson for u32 { fn json(v: Self) -> Json { .Int(v.to_i64()) } }
+impl ToJson for u64 { fn json(v: Self) -> Json { if v <= 0x7FFF_FFFF_FFFF_FFFF { .Int(v.to_i64()) } else { .Num(v.to_f64()) } } }
+impl ToJson for f64 { fn json(v: Self) -> Json { .Num(v) } }
+/// Rounded to what an f32 can hold, so 0.1 reads "0.1" and not "0.10000000149011612".
+impl ToJson for f32 { fn json(v: Self) -> Json { from_f32(v) } }
+impl ToJson for str { fn json(v: Self) -> Json { .Str(v.clone()) } }
+impl ToJson for Json { fn json(v: Self) -> Json { v.clone() } }
+impl<T: ToJson> ToJson for Vec<T> { fn json(v: Self) -> Json { .Arr([x.json() for x in v]) } }
+impl<T: ToJson> ToJson for Option<T> { fn json(v: Self) -> Json { match v { .Some(x) => x.json(), .None => .Null } } }
+
+priv fn from_f32(v: f32) -> Json {
+    if !std.f32.is_finite(v) { return .Null }
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, v)
+    let as_rust: Vec<u8> = []
+    write_short(s, v.to_f64(), mut as_rust)
+    .Num((try std.num.parse_f64(text_of(as_rust))).ok() ?? v.to_f64())
+}
+
+/// `v` rounded to `digits` decimals, for readings nobody needs to six places. NaN becomes null.
+pub fn round(v: f64, digits: u64) -> Json {
+    if !std.f64.is_finite(v) { return .Null }
+    let k: f64 = 1.0
+    for _ in 0..digits { k *= 10.0 }
+    let r = std.f64.round(v * k) / k
+    if std.f64.floor(r) == r && std.f64.abs(r) < 9.0e15 { .Int(r.to_i64()) } else { .Num(r) }
+}
+
+// ------------------------------------------------------------------ reading
+
+/// Why a text isn't JSON: "unexpected end at byte 12".
+pub struct Bad { pub why: str }
+
+/// Reads one JSON value; anything after it but white space is an error.
+pub fn parse(text: str) -> Result<Json, str> {
+    match try parse_all(text) {
+        .Ok(j) => .Ok(move j)
+        .Err(e) => .Err(e.why.clone())
+    }
+}
+
+priv fn parse_all(s: str) -> Json fails { Bad } {
+    let i: u64 = 0
+    space(s, mut i)
+    let v = value(s, mut i, 0)?
+    space(s, mut i)
+    if i < s.len() { fail bad("unexpected text after the value", i) }
+    v
+}
+
+priv fn bad(what: str, at: u64) -> Bad { Bad { why: "$what at byte $at" } }
+
+/// The byte at `i`; 0 at the end (a real 0 is never allowed outside a string, and `string` looks for the end itself).
+priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn space(s: str, mut i: u64) {
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return }
+        i += 1
+    }
+}
+
+priv fn eat(s: str, mut i: u64, c: u8) -> bool {
+    if i < s.len() && s.byte(i) == c {
+        i += 1
+        return true
+    }
+    false
+}
+
+priv fn word(s: str, mut i: u64, w: str, move v: Json) -> Json fails { Bad } {
+    let n = w.len()
+    for k in 0..n { if at(s, i + k) != w.byte(k) { fail bad("unexpected character", i) } }
+    i += n
+    v
+}
+
+priv fn value(s: str, mut i: u64, depth: u32) -> Json fails { Bad } {
+    if depth > MAX_DEPTH { fail bad("nested too deeply", i) }
+    if i >= s.len() { fail bad("unexpected end", i) }
+    let c = s.byte(i)
+    if c == 'n' { return word(s, mut i, "null", Json.Null)? }
+    if c == 't' { return word(s, mut i, "true", Json.Bool(true))? }
+    if c == 'f' { return word(s, mut i, "false", Json.Bool(false))? }
+    if c == '"' { return .Str(string(s, mut i)?) }
+    if c == '-' || (c >= '0' && c <= '9') { return number(s, mut i)? }
+    if c == '[' {
+        i += 1
+        let v: Vec<Json> = []
+        space(s, mut i)
+        if eat(s, mut i, ']') { return .Arr(move v) }
+        loop {
+            space(s, mut i)
+            v.push(value(s, mut i, depth + 1)?)
+            space(s, mut i)
+            if eat(s, mut i, ']') { return .Arr(move v) }
+            if !eat(s, mut i, ',') { fail bad("expected , or ]", i) }
+        }
+    }
+    if c == '{' {
+        i += 1
+        let v: Vec<(str, Json)> = []
+        space(s, mut i)
+        if eat(s, mut i, '}') { return .Obj(move v) }
+        loop {
+            space(s, mut i)
+            if at(s, i) != '"' { fail bad("expected a key", i) }
+            let k = string(s, mut i)?
+            space(s, mut i)
+            if !eat(s, mut i, ':') { fail bad("expected :", i) }
+            space(s, mut i)
+            v.push((move k, value(s, mut i, depth + 1)?))
+            space(s, mut i)
+            if eat(s, mut i, '}') { return .Obj(move v) }
+            if !eat(s, mut i, ',') { fail bad("expected , or }", i) }
+        }
+    }
+    fail bad("unexpected character", i)
+}
+
+priv fn digits(s: str, mut i: u64) -> u64 {
+    let from = i
+    while at(s, i) >= '0' && at(s, i) <= '9' { i += 1 }
+    i - from
+}
+
+priv fn number(s: str, mut i: u64) -> Json fails { Bad } {
+    let from = i
+    let _ = eat(s, mut i, '-')
+    let zero = at(s, i) == '0'
+    let n = digits(s, mut i)
+    if n == 0 || (zero && n > 1) { fail bad("bad number", i) }
+    let whole = true
+    if eat(s, mut i, '.') {
+        whole = false
+        if digits(s, mut i) == 0 { fail bad("bad number", i) }
+    }
+    if at(s, i) == 'e' || at(s, i) == 'E' {
+        whole = false
+        i += 1
+        if !eat(s, mut i, '+') { let _ = eat(s, mut i, '-') }
+        if digits(s, mut i) == 0 { fail bad("bad number", i) }
+    }
+    if whole && (try std.num.parse_i64(s[from..i])).ok() is .Some(v) { return .Int(v) }
+    if (try std.num.parse_f64(s[from..i])).ok() is .Some(v) { return .Num(v) }
+    fail bad("bad number", i)
+}
+
+priv fn hex4(s: str, mut i: u64) -> u32 fails { Bad } {
+    let v: u32 = 0
+    for k in 0..4u64 {
+        let c = at(s, i + k)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad("bad \\u escape", i) }
+        v = v * 16 + d.to_u32()
+    }
+    i += 4
+    v
+}
+
+priv fn string(s: str, mut i: u64) -> str fails { Bad } {
+    i += 1 // the opening quote
+    let out: Vec<u8> = []
+    loop {
+        // Copy everything up to the next quote, escape or control character at once.
+        let from = i
+        while i < s.len() && s.byte(i) != '"' && s.byte(i) != '\\' && s.byte(i) >= 0x20 { i += 1 }
+        out.push_str(s[from..i])
+        if i >= s.len() { fail bad("unterminated string", i) }
+        let stop = s.byte(i)
+        if stop == '"' {
+            i += 1
+            return text_of(out)
+        }
+        if stop != '\\' { fail bad("control character in a string", i) }
+        i += 1
+        if i >= s.len() { fail bad("unterminated string", i) }
+        let c = s.byte(i)
+        i += 1
+        if c == '"' || c == '\\' || c == '/' { out.push(c) }
+        else if c == 'b' { out.push(8) }
+        else if c == 'f' { out.push(12) }
+        else if c == 'n' { out.push(10) }
+        else if c == 'r' { out.push(13) }
+        else if c == 't' { out.push(9) }
+        else if c == 'u' {
+            let u = hex4(s, mut i)?
+            // A surrogate pair is one character; half of one is replaced, not an error (JavaScript happily sends them).
+            if u >= 0xD800 && u < 0xDC00 && at(s, i) == '\\' && at(s, i + 1) == 'u' {
+                let back = i
+                i += 2
+                let lo = hex4(s, mut i)?
+                if lo >= 0xDC00 && lo < 0xE000 { u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00) } else { i = back }
+            }
+            let _ = out.push_scalar(if u >= 0xD800 && u < 0xE000 { 0xFFFD } else { u })
+        } else { fail bad("bad escape", i) }
+    }
+}

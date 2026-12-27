@@ -1,0 +1,673 @@
+/// Network: interface info, latency, LAN discovery and this PC's connections. Port of `src/net/mod.rs`.
+///
+/// `NetHub` owns one worker thread that only does work while the Network tab is on screen (or an AI app asked for
+/// its data), plus a crew for scans, pings and lookups. Between samples the worker sleeps until the next one
+/// is due; with nothing to do it sleeps until somebody wakes it. The UI keeps its own copy of the data, brought up
+/// to date by `NetHub.sync`, and never waits for the network.
+namespace net
+
+/// Public address used to measure internet latency (ICMP echo only, while the Overview page is open).
+pub const INTERNET_PROBE: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])
+
+// All in seconds.
+priv const INFO_EVERY: f64 = 1.0
+priv const PING_EVERY: f64 = 2.0
+priv const CONNS_EVERY: f64 = 1.0
+priv const WATCH_EVERY: f64 = 1.0
+priv const RESCAN_EVERY: f64 = 180.0
+
+/// Positions in `NetView.gens`. The first two count in halves: the lower half goes up when only numbers changed (the
+/// samples of every second), the upper half when texts, lists or their order did.
+priv const OVERVIEW: u64 = 0
+priv const DEVICES: u64 = 1
+priv const CONNS: u64 = 2
+priv const WIFI: u64 = 3
+priv const TEXTS: u64 = 0x1_0000_0000
+
+struct State {
+    data: NetView = NetView {}
+    /// The page on screen; None while the Network tab is hidden.
+    visible: Option<Page> = .None
+    /// Pages whose data an AI app asked for, by `Page.index`.
+    wanted: demand.Demand
+    started: bool = false
+    scanning: bool = false
+    /// Running port scans, each with its own stop flag (a new scan must not clear another's Stop).
+    port_jobs: Vec<(std.sys.Ipv4Addr, os.Flag)> = []
+    /// Flags of finished port scans, to use again.
+    flags: Vec<os.Flag> = []
+    /// Device key and address of the device being live-pinged.
+    watch: Option<(str, std.sys.Ipv4Addr)> = .None
+    watch_busy: bool = false
+    ping_busy: bool = false
+    /// What came of the last `Job.RouterMac`.
+    router_mac: Option<[u8; 6]> = .None
+    public_ip_busy: bool = false
+    wifi_busy: bool = false
+    auto_scanned: bool = false
+    last_scan_end: Option<os.Instant> = .None
+}
+
+@derive(Copy)
+pub struct NetHub {
+    priv state: os.Global
+    priv known: known.Store
+    /// Wakes the worker: what it should do has changed.
+    priv news: os.Signal
+    pub waker: os.Waker
+    /// Does the `Job`s.
+    priv crew: os.Crew
+    /// `State.router_mac` is there.
+    priv router_known: os.Signal
+    /// Stops the running LAN scan.
+    priv cancel: os.Flag
+    priv bell: info.ScanBell
+}
+
+priv fn with<R>(h: NetHub, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }
+
+pub fn NetHub.new(waker: os.Waker) -> NetHub needs { os.Host } {
+    NetHub {
+        state: os.Global.new(State { wanted: demand.Demand.new(4) }), known: known.Store.load(), news: os.Signal.new(), waker
+        crew: os.Crew.new<Job>(), router_known: os.Signal.new(), cancel: os.Flag.new(), bell: info.ScanBell.new()
+    }
+}
+
+/// What is done on a thread of its own, because it takes a while.
+enum Job {
+    Scan
+    /// A hand of a scan's crew (`scan.Hand`, in a hot box).
+    Hand(u64)
+    Ports(std.sys.Ipv4Addr, os.Flag)
+    SaveNames
+    PublicIp
+    Wifi
+    Pings(Round)
+    /// The router's MAC, on this interface: asking the wire can take seconds.
+    RouterMac(std.sys.Ipv4Addr, u32)
+    /// Ping the watched device: its key and address.
+    Watch(str, std.sys.Ipv4Addr)
+    /// Look up names for the connections.
+    Names(resolve.Resolver)
+}
+
+struct Errand { hub: NetHub, job: Job }
+
+/// Has `job` done meanwhile. False if Windows has no thread for it.
+fn NetHub.begin(h: NetHub, move job: Job) -> bool needs { os.Host } {
+    let .Some(job) = h.crew.give(move job) else { return true }
+    os.launched(std.sys.Thread.spawn(Errand { hub: h, job: move job }, os.named("net-job")) { move e => do_jobs(e.hub, move e.job) })
+}
+
+/// A thread of the crew: this job, and then whichever comes.
+priv fn do_jobs(h: NetHub, move job: Job) needs { os.Host } {
+    while true {
+        match move job {
+            .Scan => run_scan(h)
+            .Hand(hand) => scan.work_on(std.hot.box_into_inner<scan.Hand>(hand))
+            .Ports(ip, stop) => {
+                scan.port_scan(ip, ScanSink { hub: h }, stop)
+                end_ports(h, ip)
+            }
+            .SaveNames => h.known.save()
+            .PublicIp => put_public_ip(h, match info.public_ip() { .Ok(ip) => .Known(ip), .Err(e) => .Failed(e) })
+            .Wifi => put_wifi(h, info.wifi_scan(h.bell))
+            .Pings(round) => ping_round(h, round)
+            .RouterMac(ip, if_index) => find_router(h, ip, if_index)
+            .Watch(key, ip) => ping_watched(h, key, ip)
+            .Names(r) => resolve.work(r)
+        }
+        job = h.crew.next<Job>()
+    }
+}
+
+// ------------------------------------------------------------------ what the UI reads
+
+/// Brings `v` up to date. Runs every frame: it only copies what changed since the last call.
+pub fn NetHub.sync(h: NetHub, mut v: NetView) needs { os.Host } {
+    with(h) { mut s =>
+        let was = v.gens
+        if was == s.data.gens { return }
+        if was[OVERVIEW] != s.data.gens[OVERVIEW] { copy_overview(mut v.overview, s.data.overview, was[OVERVIEW] / TEXTS != s.data.gens[OVERVIEW] / TEXTS) }
+        if was[DEVICES] != s.data.gens[DEVICES] {
+            if was[DEVICES] / TEXTS != s.data.gens[DEVICES] / TEXTS { v.devices = s.data.devices.clone() } else { copy_pings(mut v.devices, s.data.devices) }
+        }
+        if was[CONNS] != s.data.gens[CONNS] {
+            conns.copy_into(mut v.conns.conns, s.data.conns.conns)
+            v.conns.updated = s.data.conns.updated
+            if v.conns.error != s.data.conns.error { v.conns.error = s.data.conns.error.clone() }
+        }
+        if was[WIFI] != s.data.gens[WIFI] { v.wifi = s.data.wifi.clone() }
+        v.gens = s.data.gens
+    }
+}
+
+/// A copy of everything, for the AI tools.
+pub fn NetHub.view(h: NetHub) -> NetView needs { os.Host } {
+    let v = NetView {}
+    h.sync(mut v)
+    v
+}
+
+/// `texts`: whether the adapters' texts, lists or order changed, or only their numbers.
+priv fn copy_overview(mut to: Overview, from: Overview, texts: bool) {
+    if texts || to.adapters.len() != from.adapters.len() { to.adapters = from.adapters.clone() } else {
+        for i in 0..from.adapters.len() { info.copy_numbers(mut to.adapters[i], from.adapters[i]) }
+    }
+    if to.hostname != from.hostname { to.hostname = from.hostname.clone() }
+    to.primary = from.primary
+    if to.wifi != from.wifi { to.wifi = from.wifi.clone() }
+    to.gateway_mac = from.gateway_mac
+    if to.gateway_vendor != from.gateway_vendor { to.gateway_vendor = from.gateway_vendor.clone() }
+    to.pinged = from.pinged
+    to.ping_run = from.ping_run
+    to.gateway_ms = from.gateway_ms
+    to.dns_ms = from.dns_ms
+    to.internet_ms = from.internet_ms
+    copy_hist(mut to.gateway_hist, from.gateway_hist)
+    copy_hist(mut to.internet_hist, from.internet_hist)
+    copy_hist(mut to.rx_hist, from.rx_hist)
+    copy_hist(mut to.tx_hist, from.tx_hist)
+    if to.public_ip != from.public_ip { to.public_ip = from.public_ip.clone() }
+    to.updated = from.updated
+    if to.error != from.error { to.error = from.error.clone() }
+}
+
+priv fn copy_hist(mut to: Vec<f32>, from: Vec<f32>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+/// The live pings of the watched device; the rest of the table is the same.
+priv fn copy_pings(mut to: DeviceTable, from: DeviceTable) {
+    for i in 0..std.num.min(to.devices.len(), from.devices.len()) {
+        to.devices[i].rtt_ms = from.devices[i].rtt_ms
+        to.devices[i].ttl = from.devices[i].ttl
+        copy_hist(mut to.devices[i].ping_hist, from.devices[i].ping_hist)
+    }
+}
+
+// ------------------------------------------------------------------ what the UI asks for
+
+/// Call every frame: Some(page) while the Network tab is on screen, None otherwise.
+pub fn NetHub.set_visible(h: NetHub, page: Option<Page>) needs { os.Host } {
+    let changed = with(h) { mut s =>
+        let changed = s.visible != page
+        s.visible = page
+        changed
+    }
+    if changed { h.stir(page is .Some(_)) }
+}
+
+/// An AI app asked for this page's data: keep it fresh for `secs`, whatever is on screen.
+pub fn NetHub.want(h: NetHub, page: Page, secs: f64) needs { os.Host } {
+    let now = os.now()
+    with(h) { mut s => s.wanted.want(page.index(), secs, now) }
+    h.stir(true)
+}
+
+/// Makes the worker look again at what it has to do, starting it if it's `needed` and there is none.
+priv fn NetHub.stir(h: NetHub, needed: bool) needs { os.Host } {
+    let start = with(h) { mut s =>
+        let start = needed && !s.started
+        if start { s.started = true }
+        start
+    }
+    if start {
+        if !os.launched(std.sys.Thread.spawn(h, os.named("net")) { move h => work(h) }) { with(h) { mut s => s.started = false } }
+    } else { h.news.set() }
+}
+
+pub fn NetHub.is_scanning(h: NetHub) -> bool needs { os.Host } { with(h) { mut s => s.scanning } }
+
+/// Start LAN discovery. No-op while a scan is already running.
+pub fn NetHub.scan(h: NetHub) needs { os.Host } {
+    let start = with(h) { mut s =>
+        let start = !s.scanning
+        if start {
+            s.scanning = true
+            s.auto_scanned = true
+            h.cancel.set(false)
+        }
+        start
+    }
+    if start && !h.begin(.Scan) { with(h) { mut s => s.scanning = false } }
+}
+
+priv fn run_scan(h: NetHub) needs { os.Host } {
+    let sink = ScanSink { hub: h }
+    // The first scan can be requested before the first interface poll lands.
+    let start = os.now()
+    let ov = sink.overview()
+    while ov.updated is .None && start.elapsed() < 4.0 {
+        os.sleep_ms(100)
+        ov = sink.overview()
+    }
+    match scan.plan(ov) {
+        .Ok(target) => scan.sweep(target, sink, h.known, h.cancel)
+        .Err(e) => sink.with() { mut t =>
+            t.error = .Some(e.clone())
+            t.phase = .Idle
+            t.progress = 0.0
+        }
+    }
+    let now = os.now()
+    with(h) { mut s =>
+        s.last_scan_end = .Some(now)
+        s.scanning = false
+    }
+    // The next scan is due some time after this one.
+    h.news.set()
+    h.waker.wake()
+}
+
+pub fn NetHub.cancel_scan(h: NetHub) needs { os.Host } { h.cancel.set(true) }
+
+/// Full TCP port scan of one device. No-op if that device is already being scanned.
+pub fn NetHub.scan_ports(h: NetHub, ip: std.sys.Ipv4Addr) needs { os.Host } {
+    let job: Option<os.Flag> = with(h) { mut s =>
+        if port_job(s, ip) is .Some(_) { .None } else {
+            let stop = (try s.flags.pop()).ok() ?? os.Flag.new()
+            stop.set(false)
+            s.port_jobs.push((ip, stop))
+            .Some(stop)
+        }
+    }
+    let .Some(stop) = job else { return }
+    if !h.begin(.Ports(ip, stop)) { end_ports(h, ip) }
+}
+
+priv fn port_job(s: State, ip: std.sys.Ipv4Addr) -> Option<u64> { s.port_jobs.find_index() { j => j.0 == ip } }
+
+priv fn end_ports(h: NetHub, ip: std.sys.Ipv4Addr) needs { os.Host } {
+    with(h) { mut s => if port_job(s, ip) is .Some(i) && (try s.port_jobs.remove(i)).ok() is .Some(j) { s.flags.push(j.1) } }
+}
+
+/// Stop every running port scan (results found so far are kept).
+pub fn NetHub.cancel_ports(h: NetHub) needs { os.Host } { with(h) { mut s => for j in s.port_jobs { j.1.set(true) } } }
+
+pub fn NetHub.ports_scanning(h: NetHub, ip: std.sys.Ipv4Addr) -> bool needs { os.Host } { with(h) { mut s => port_job(s, ip) is .Some(_) } }
+
+/// Live-ping one device (the selected one: its key and address) about once a second while the Devices page
+/// is open; None: none. Cheap to call every frame.
+pub fn NetHub.watch(h: NetHub, key: str, ip: Option<std.sys.Ipv4Addr>) needs { os.Host } {
+    let changed = with(h) { mut s =>
+        let same = match (s.watch, ip) { (.Some(w), .Some(to)) => w.1 == to && w.0 == key, (.None, .None) => true, _ => false }
+        if !same { s.watch = if ip is .Some(to) { .Some((key.clone(), to)) } else { .None } }
+        !same
+    }
+    if changed { h.news.set() }
+}
+
+/// Wakes a sleeping device on the scanned network (Wake-on-LAN).
+pub fn NetHub.wake(h: NetHub, mac: [u8; 6]) -> Result<(), str> needs { os.Host } {
+    let subnet = with(h) { mut s => s.data.devices.subnet }
+    scan.wake(mac, if subnet is .Some(n) { .Some(broadcast(n.0, n.1)) } else { .None })
+}
+
+/// The last address of a network.
+fn broadcast(network: std.sys.Ipv4Addr, prefix: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(network.bits() | (addr.mask(prefix.to_u32()) ^ std.u32.MAX)) }
+
+/// Give a device a name (None clears it). Persisted in `devices.tsv`.
+pub fn NetHub.rename(h: NetHub, key: str, name: Option<str>) needs { os.Host } {
+    let clean: Option<str> = .None
+    if name is .Some(n) && !known.trim(n).is_empty() { clean = .Some(known.trim(n)) }
+    let now = os.unix_now()
+    h.known.with() { mut b => b.set_name(key, clean, now) }
+    // Render and write off the UI thread; the store's lock is never held during file I/O.
+    let _ = h.begin(.SaveNames)
+    ScanSink { hub: h }.with() { mut t => for d in mut t.devices { if d.key == key { d.custom_name = clean.clone() } } }
+}
+
+/// Look up the public IP (contacts an outside service; only on the user's request).
+pub fn NetHub.fetch_public_ip(h: NetHub) needs { os.Host } {
+    let start = with(h) { mut s =>
+        let start = !s.public_ip_busy
+        if start {
+            s.public_ip_busy = true
+            s.data.overview.public_ip = .Loading
+            s.data.gens[OVERVIEW] += 1
+        }
+        start
+    }
+    if !start { return }
+    h.waker.wake()
+    if !h.begin(.PublicIp) { put_public_ip(h, .Failed("Couldn't start the lookup.")) }
+}
+
+priv fn put_public_ip(h: NetHub, v: PublicIp) needs { os.Host } {
+    with(h) { mut s =>
+        s.data.overview.public_ip = v.clone()
+        s.data.gens[OVERVIEW] += 1
+        s.public_ip_busy = false
+    }
+    h.waker.wake()
+}
+
+/// Scan for nearby Wi‑Fi networks.
+pub fn NetHub.wifi_scan(h: NetHub) needs { os.Host } {
+    let start = with(h) { mut s =>
+        let start = !s.wifi_busy
+        if start {
+            s.wifi_busy = true
+            s.data.wifi.scanning = true
+            s.data.gens[WIFI] += 1
+        }
+        start
+    }
+    if !start { return }
+    if !h.begin(.Wifi) { put_wifi(h, .Err("Couldn't start the scan.")) }
+}
+
+priv fn put_wifi(h: NetHub, found: Result<Vec<WifiNetwork>, str>) needs { os.Host } {
+    let now = os.now()
+    with(h) { mut s =>
+        s.data.wifi.scanning = false
+        s.data.wifi.at = .Some(now)
+        match found {
+            .Ok(n) => { s.data.wifi.networks = n.clone(); s.data.wifi.error = .None }
+            .Err(e) => s.data.wifi.error = .Some(e.clone())
+        }
+        s.data.gens[WIFI] += 1
+        s.wifi_busy = false
+    }
+    h.waker.wake()
+}
+
+/// Reset a TCP connection (needs administrator).
+pub fn NetHub.close_conn(_h: NetHub, c: Conn) -> Result<(), str> needs { os.Host } { conns.close(c) }
+
+/// Write access to the device table for scan code.
+@derive(Copy)
+pub struct ScanSink { priv hub: NetHub }
+
+/// Changes the table. Holds the lock while `body` runs, so keep it short; repaints the UI.
+pub fn ScanSink.with<R>(s: ScanSink, body: (mut DeviceTable) -> R from { body }) -> R needs { os.Host } {
+    let out = with(s.hub) { mut st =>
+        st.data.gens[DEVICES] += TEXTS
+        body(mut st.data.devices)
+    }
+    s.hub.waker.wake()
+    out
+}
+
+/// Puts one more thread to work on a scan's list of addresses.
+fn ScanSink.hire(s: ScanSink, move h: scan.Hand) needs { os.Host } {
+    match move std.hot.try_box_new_shared<scan.Hand>(move h) {
+        .Ok(hand) => if !s.hub.begin(.Hand(hand)) { scan.drop_hand(std.hot.box_into_inner<scan.Hand>(hand)) }
+        .Err(h) => scan.drop_hand(move h)
+    }
+}
+
+/// Latest interface snapshot (for the scan to know the gateway, this PC's addresses…).
+pub fn ScanSink.overview(s: ScanSink) -> Overview needs { os.Host } { with(s.hub) { mut st => st.data.overview.clone() } }
+
+// ------------------------------------------------------------------ the worker
+
+/// What the worker has to do, as of now.
+struct Task {
+    shown: bool
+    /// By `Page.index`: on screen, or asked for by an AI app.
+    on: [bool; 4]
+    /// When an AI app's wish ends.
+    until: Option<os.Instant>
+    scanning: bool
+    auto_scanned: bool
+    last_scan_end: Option<os.Instant>
+    watched: bool
+}
+
+priv fn task(h: NetHub, now: os.Instant) -> Task needs { os.Host } {
+    with(h) { mut s =>
+        let on: [bool; 4] = [false; 4]
+        for i in 0..4u64 { on[i] = s.wanted.wants(i, now) || s.visible == .Some(PAGES[i]) }
+        Task {
+            shown: s.visible is .Some(_), on, until: s.wanted.next_end(now), scanning: s.scanning, auto_scanned: s.auto_scanned
+            last_scan_end: s.last_scan_end, watched: s.watch is .Some(_)
+        }
+    }
+}
+
+/// A sample taken again and again.
+struct Beat { every: f64, last: Option<os.Instant> = .None }
+
+fn Beat.due(b: Beat, now: os.Instant) -> bool { if b.last is .Some(t) { now >= t.plus(b.every) } else { true } }
+/// When this sample is due again, or `next` if that is sooner.
+fn Beat.next(b: Beat, now: os.Instant, next: os.Instant) -> os.Instant {
+    let mine = if b.last is .Some(t) { t.plus(b.every) } else { now }
+    if mine < next { mine } else { next }
+}
+
+priv fn work(h: NetHub) needs { os.Host } {
+    let poller = info.Poller.new()
+    let resolver = resolve.Resolver.new(h)
+    let reader = conns.Reader.new()
+    // The table being read, swapped with the one on show.
+    let fresh: Vec<Conn> = []
+    let info_beat = Beat { every: INFO_EVERY }
+    let ping_beat = Beat { every: PING_EVERY }
+    let conn_beat = Beat { every: CONNS_EVERY }
+    let watch_beat = Beat { every: WATCH_EVERY }
+
+    while true {
+        let now = os.now()
+        let t = task(h, now)
+        let (overview, devices, connections) = (t.on[0], t.on[1], t.on[2])
+        if !t.shown && t.until is .None {
+            h.news.wait_forever()
+            continue
+        }
+
+        // Interfaces: every page needs them (scan planning, scopes, overview).
+        if info_beat.due(now) {
+            info_beat.last = .Some(now)
+            poller.poll()
+            publish_info(h, poller)
+            // Nobody sees the tab while only an AI app wants its data: no frames for that.
+            if t.shown { h.waker.wake() }
+        }
+
+        // First visit: discover the LAN once so Overview and Devices have something to show.
+        if !t.auto_scanned && (t.shown || devices) { h.scan() }
+        if devices && !t.scanning && t.last_scan_end is .Some(end) && now >= end.plus(RESCAN_EVERY) { h.scan() }
+
+        // Latency to the router, DNS and the internet.
+        if overview && ping_beat.due(now) {
+            ping_beat.last = .Some(now)
+            start_pings(h)
+        }
+
+        // Connections table.
+        if connections && conn_beat.due(now) {
+            conn_beat.last = .Some(now)
+            let result = reader.read(mut fresh)
+            publish_conns(h, mut fresh, result, resolver)
+            if t.shown { h.waker.wake() }
+        }
+
+        // Live ping of the selected device.
+        if devices && t.watched && watch_beat.due(now) {
+            watch_beat.last = .Some(now)
+            start_watch(h)
+        }
+
+        // Sleep until the next of these, or until something changes.
+        let next = info_beat.next(now, now.plus(INFO_EVERY))
+        if overview { next = ping_beat.next(now, next) }
+        if connections { next = conn_beat.next(now, next) }
+        if devices && t.watched { next = watch_beat.next(now, next) }
+        if devices && t.last_scan_end is .Some(end) && now < end.plus(RESCAN_EVERY) && end.plus(RESCAN_EVERY) < next { next = end.plus(RESCAN_EVERY) }
+        if t.until is .Some(end) && end < next { next = end }
+        let _ = h.news.wait(next.since(os.now()))
+    }
+}
+
+/// The primary adapter's index and router: what the router card is about.
+priv fn router(ov: Overview) -> Option<(u32, Option<std.sys.Ipv4Addr>)> { if ov.primary_adapter() is .Some(a) { .Some((a.index, a.gateway_v4())) } else { .None } }
+
+priv fn publish_info(h: NetHub, p: info.Poller) needs { os.Host } {
+    let now = os.now()
+    with(h) { mut s =>
+        let gen = s.data.gens[OVERVIEW]
+        // The router card's MAC belongs to this adapter's gateway: forget it when either changes.
+        let before = router(s.data.overview)
+        let texts = gen / TEXTS != p.version
+        if texts || s.data.overview.adapters.len() != p.adapters.len() { s.data.overview.adapters = p.adapters.clone() } else {
+            for i in 0..p.adapters.len() { info.copy_numbers(mut s.data.overview.adapters[i], p.adapters[i]) }
+        }
+        if s.data.overview.hostname != p.hostname { s.data.overview.hostname = p.hostname.clone() }
+        s.data.overview.primary = p.primary
+        if s.data.overview.wifi != p.wifi { s.data.overview.wifi = p.wifi.clone() }
+        s.data.overview.updated = .Some(now)
+        s.data.overview.error = .None
+        let (rx, tx): (f32, f32) = (0.0, 0.0)
+        if p.primary is .Some(i) { rx = p.adapters[i].rx_ps.to_f32(); tx = p.adapters[i].tx_ps.to_f32() }
+        push_hist(mut s.data.overview.rx_hist, rx)
+        push_hist(mut s.data.overview.tx_hist, tx)
+        if router(s.data.overview) != before {
+            s.data.overview.gateway_mac = .None
+            s.data.overview.gateway_vendor = .None
+            s.data.overview.gateway_hist.clear()
+        }
+        s.data.gens[OVERVIEW] = p.version * TEXTS + (gen + 1) % TEXTS
+    }
+}
+
+/// Shows the table just read into `fresh` (or why it couldn't be), and leaves the previous one in `fresh`.
+priv fn publish_conns(h: NetHub, mut fresh: Vec<Conn>, result: Result<(), str>, resolver: resolve.Resolver) needs { os.Host } {
+    let now = os.now()
+    if result is .Ok(_) {
+        // Names found earlier first, so that only new ones are looked up and copied.
+        with(h) { mut s => conns.carry_names(mut s.data.conns.conns, mut fresh) }
+        // Outside the state lock: lookups may start resolver threads.
+        resolver.fill(mut fresh)
+    }
+    with(h) { mut s =>
+        match result {
+            .Ok(_) => {
+                std.mem.swap(mut s.data.conns.conns, mut fresh)
+                s.data.conns.error = .None
+            }
+            .Err(e) => s.data.conns.error = .Some(e.clone())
+        }
+        s.data.conns.updated = .Some(now)
+        s.data.gens[CONNS] += 1
+    }
+}
+
+// ------------------------------------------------------------------ latency
+
+struct Round {
+    gateway: Option<std.sys.Ipv4Addr>
+    /// Where the gateway and the DNS server were learned.
+    if_index: u32
+    dns: Option<std.sys.IpAddr>
+    need_mac: bool
+}
+
+/// Pings the router, the DNS server and the internet, unless the last round is still going.
+priv fn start_pings(h: NetHub) needs { os.Host } {
+    let round: Option<Round> = with(h) { mut s =>
+        if !s.ping_busy && s.data.overview.primary_adapter() is .Some(a) {
+            s.ping_busy = true
+            let gateway = a.gateway_v4()
+            let dns: Option<std.sys.IpAddr> = .None
+            for d in a.dns {
+                let is_gateway = if gateway is .Some(g) { d == .V4(g) } else { false }
+                if dns is .None && !is_gateway && !addr.is_unspecified(d) { dns = .Some(d) }
+            }
+            .Some(Round { gateway, if_index: a.index, dns, need_mac: s.data.overview.gateway_mac is .None })
+        } else { .None }
+    }
+    let .Some(r) = round else { return }
+    if !h.begin(.Pings(r)) { with(h) { mut s => s.ping_busy = false } }
+}
+
+/// Who a round pings. The router comes last: its answer is the quickest, and by then nothing else is left to be sent.
+fn Round.targets(r: Round) -> Vec<probe.Target> {
+    let to = [probe.Target { ip: .V4(INTERNET_PROBE) }]
+    // A link-local resolver (a router's fe80:: RDNSS address) is only reachable through the primary adapter.
+    if r.dns is .Some(d) { to.push(probe.Target { ip: d, if_index: r.if_index }) }
+    if r.gateway is .Some(g) { to.push(probe.Target { ip: .V4(g) }) }
+    to
+}
+
+priv fn ping_round(h: NetHub, r: Round) needs { os.Host } {
+    let asked = if r.need_mac && r.gateway is .Some(g) { h.begin(.RouterMac(g, r.if_index)) } else { false }
+    let replies = probe.ping_all(r.targets(), 900)
+    let internet = replies[0]
+    let dns: Option<probe.PingReply> = if r.dns is .Some(_) { replies[1] } else { .None }
+    let gateway: Option<probe.PingReply> = if r.gateway is .Some(_) { replies[replies.len() - 1] } else { .None }
+    let gateway_mac: Option<[u8; 6]> = .None
+    if asked {
+        h.router_known.wait_forever()
+        gateway_mac = with(h) { mut s => s.router_mac }
+    }
+    let vendor: Option<str> = if gateway_mac is .Some(m) { oui.vendor(m) } else { .None }
+
+    let now = os.now()
+    with(h) { mut s =>
+        let rested = if s.data.overview.pinged is .Some(t) { now.since(t) > 15.0 } else { true }
+        s.data.overview.ping_run = if rested { 1 } else { s.data.overview.ping_run + 1 }
+        s.data.overview.pinged = .Some(now)
+        s.data.overview.internet_ms = ms_of(internet)
+        push_hist(mut s.data.overview.internet_hist, ms_of(internet) ?? std.f32.NAN)
+        // The router results only apply if the network didn't change while we were probing it.
+        if router(s.data.overview) == .Some((r.if_index, r.gateway)) {
+            s.data.overview.gateway_ms = ms_of(gateway)
+            s.data.overview.dns_ms = if r.dns is .Some(_) { ms_of(dns) } else { ms_of(gateway) }
+            if r.gateway is .Some(_) { push_hist(mut s.data.overview.gateway_hist, ms_of(gateway) ?? std.f32.NAN) }
+            if gateway_mac is .Some(_) {
+                s.data.overview.gateway_mac = gateway_mac
+                s.data.overview.gateway_vendor = vendor.clone()
+            }
+        }
+        s.data.gens[OVERVIEW] += 1
+        s.ping_busy = false
+    }
+    h.waker.wake()
+}
+
+priv fn ms_of(r: Option<probe.PingReply>) -> Option<f32> { if r is .Some(p) { .Some(p.rtt_ms) } else { .None } }
+
+priv fn find_router(h: NetHub, ip: std.sys.Ipv4Addr, if_index: u32) needs { os.Host } {
+    // The primary adapter's entry: another interface can have a neighbor at the same address.
+    let mac = probe.neighbor_mac(if_index, ip)
+    if mac is .None { mac = probe.arp(ip) }
+    with(h) { mut s => s.router_mac = mac }
+    h.router_known.set()
+}
+
+// ------------------------------------------------------------------ the selected device
+
+priv fn start_watch(h: NetHub) needs { os.Host } {
+    let watched: Option<(str, std.sys.Ipv4Addr)> = with(h) { mut s =>
+        if s.watch_busy || s.watch is .None { return .None }
+        s.watch_busy = true
+        s.watch.clone()
+    }
+    let .Some(w) = watched else { return }
+    if !h.begin(.Watch(w.0, w.1)) { with(h) { mut s => s.watch_busy = false } }
+}
+
+priv fn ping_watched(h: NetHub, key: str, ip: std.sys.Ipv4Addr) needs { os.Host } {
+    let reply = probe.ping(.V4(ip), 900)
+    with(h) { mut s =>
+        if record_watch(mut s.data.devices, key, ip, reply) { s.data.gens[DEVICES] += 1 }
+        s.watch_busy = false
+    }
+    h.waker.wake()
+}
+
+/// Record one live ping of the watched device: that device only, and only while it still has that address. An
+/// echo reply proves someone holds the address, not that it is this device (an offline device's address may have
+/// been handed to another), so online state is left to ARP-confirmed sweeps. False if it isn't there any more.
+fn record_watch(mut t: DeviceTable, key: str, ip: std.sys.Ipv4Addr, reply: Option<probe.PingReply>) -> bool {
+    let .Some(i) = t.devices.find_index({ d => d.key == key && d.ip == ip }) else { return false }
+    push_hist(mut t.devices[i].ping_hist, ms_of(reply) ?? std.f32.NAN)
+    if reply is .Some(r) && t.devices[i].online {
+        t.devices[i].rtt_ms = .Some(r.rtt_ms)
+        t.devices[i].ttl = .Some(r.ttl)
+    }
+    true
+}

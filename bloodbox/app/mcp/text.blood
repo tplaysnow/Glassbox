@@ -1,0 +1,100 @@
+/// Text helpers of the AI server. `plain` is from src/mcp/mod.rs; the others are what Rust's `str` has built in and
+/// the server depends on to the letter.
+namespace mcp
+
+/// Text from an AI app or a device, made safe to show: one line, no control or direction-changing characters
+/// (they could make a request read like a different one), not longer than `max` characters.
+pub fn plain(s: str, max: u64) -> str {
+    let out: Vec<u8> = []
+    let gap = false
+    let n: u64 = 0
+    // Where the text must end if it turns out to be too long: `max - 1` characters.
+    let cut: u64 = 0
+    for c: u32 in s.chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            gap = n > 0
+            continue
+        }
+        let control = c < 0x20 || (c >= 0x7F && c < 0xA0)
+        let hidden = (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF
+        if control || hidden { continue }
+        if gap {
+            gap = false
+            out.push(' ')
+            n += 1
+            if n < max { cut = out.len() }
+        }
+        let _ = out.push_scalar(c)
+        n += 1
+        if n < max { cut = out.len() } else if n > max { break }
+    }
+    if n <= max { return std.text.from_utf8_lossy(out) }
+    while cut > 0 && out[cut - 1] == ' ' { cut -= 1 }
+    "${std.text.from_utf8_lossy(out[0..cut])}…"
+}
+
+/// `s` without white space at its ends, as Unicode defines it (`std`'s own `trim` only knows ASCII).
+pub fn trim(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+/// The lines of `s`. A line break is `\n` or `\r\n`; a `\r` anywhere else stays, also at the very end.
+pub fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != '\n' { continue }
+        let end = if i > from && s.byte(i - 1) == '\r' { i - 1 } else { i }
+        out.push(s[from..end].clone())
+        from = i + 1
+    }
+    if from < s.len() { out.push(s[from..].clone()) }
+    out
+}
+
+pub fn bytes(s: str) -> [u8] from { s } { s }
+
+/// What comes before the first `sep` and what comes after it.
+pub fn cut(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() { if s.byte(i) == sep { return .Some((s[0..i].clone(), s[i + 1..].clone())) } }
+    .None
+}
+
+/// `s` up to the first `sep`.
+pub fn before(s: str, sep: u8) -> str {
+    for i in 0..s.len() { if s.byte(i) == sep { return s[0..i].clone() } }
+    s.clone()
+}
+
+pub fn same_fold(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// "chrome.exe" of a full path.
+pub fn file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '\\' && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+/// `n` random bytes as hex, from the system's generator.
+pub fn random_hex(n: u64) -> str needs { os.Disk } {
+    let out: Vec<u8> = Vec.with_capacity(n * 2)
+    for x in os.random_bytes(n) {
+        out.push(HEX.byte((x >> 4).to_u64()))
+        out.push(HEX.byte((x & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const HEX: str = "0123456789abcdef"

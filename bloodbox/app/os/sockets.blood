@@ -1,0 +1,88 @@
+/// Winsock (`ws2_32`): names of addresses and addresses of names, and TCP connections that give up in time.
+/// Where `std` declares the same function, the parameters have the same shapes.
+namespace os
+
+/// `ADDRINFOW`
+@derive(Copy)
+@repr(C)
+pub struct AddrInfo {
+    pub flags: i32 = 0, pub family: i32 = 0, pub kind: i32 = 0, pub protocol: i32 = 0
+    pub addr_len: u64 = 0, pub name: u64 = 0, pub addr: u64 = 0, pub next: u64 = 0
+}
+
+/// `WSAPOLLFD`
+@derive(Copy)
+@repr(C)
+pub struct PollFd { pub socket: u64, pub events: i16 = 0, pub happened: i16 = 0 }
+
+pub shareable extern service Sockets {
+    fn last_error() -> i32 = "WSAGetLastError"
+    fn name_info(of: SockAddr, len: i32, @ptr mut host: [u16], host_n: u32, service: Option<Ptr>, service_n: u32, flags: i32) -> i32 = "GetNameInfoW"
+    fn addr_info(@ptr name: [u16], service: Option<Ptr>, hints: AddrInfo, mut list: u64) -> i32 = "GetAddrInfoW"
+    fn free_addr_info(list: u64) = "FreeAddrInfoW"
+    fn socket(family: i32, kind: i32, protocol: i32, info: Option<Ptr>, group: u32, flags: u32) -> u64 = "WSASocketW"
+    fn close(s: u64) -> i32 = "closesocket"
+    fn control(s: u64, what: u32, mut value: u32) -> i32 = "ioctlsocket"
+    fn connect(s: u64, to: SockAddr, len: i32) -> i32 = "connect"
+    fn poll(mut one: PollFd, n: u32, ms: i32) -> i32 = "WSAPoll"
+    fn set_option(s: u64, level: i32, name: i32, value: std.os.SockOpt, bytes: i32) -> i32 = "setsockopt"
+    fn send(s: u64, @ptr bytes: [u8], n: i32, flags: i32) -> i32 = "send"
+    fn recv(s: u64, @ptr mut into: [u8], n: i32, flags: i32) -> i32 = "recv"
+}
+
+priv const WSAEWOULDBLOCK: i32 = 10035
+/// `FIONBIO`: whether calls wait.
+priv const NON_BLOCKING: u32 = 0x8004_667E
+priv const POLL_WRITE: i16 = 0x10
+priv const SOL_SOCKET: i32 = 0xFFFF
+priv const SO_SNDTIMEO: i32 = 0x1005
+priv const SO_RCVTIMEO: i32 = 0x1006
+
+/// Starts Winsock, once per process. False if it isn't there.
+pub fn winsock() -> bool { (try std.sys.wsa_ensure()).is_ok() }
+
+/// A TCP connection. `close` it.
+@derive(Copy)
+pub struct Tcp { priv s: u64 }
+
+/// Connects within `secs`, or gives up. Later sends and receives give up after `secs` too.
+pub fn Tcp.connect(to: SockAddr, secs: f64) -> Option<Tcp> needs { Sockets } {
+    if !winsock() { return .None }
+    // SOCK_STREAM, IPPROTO_TCP, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+    let s = Sockets.socket(to.family.to_i32(), 1, 6, .None, 0, 0x81)
+    if s == INVALID_HANDLE { return .None }
+    if connected(s, to, (secs * 1000.0).to_i32()) { .Some(Tcp { s }) } else { let _ = Sockets.close(s); .None }
+}
+
+priv fn connected(s: u64, to: SockAddr, ms: i32) -> bool needs { Sockets } {
+    let on: u32 = 1
+    if Sockets.control(s, NON_BLOCKING, mut on) != 0 { return false }
+    if Sockets.connect(s, to, to.len()) != 0 {
+        if Sockets.last_error() != WSAEWOULDBLOCK { return false }
+        let p = PollFd { socket: s, events: POLL_WRITE }
+        if Sockets.poll(mut p, 1, ms) != 1 || p.happened != POLL_WRITE { return false }
+    }
+    on = 0
+    if Sockets.control(s, NON_BLOCKING, mut on) != 0 { return false }
+    let limit = std.os.SockOpt { value: ms }
+    Sockets.set_option(s, SOL_SOCKET, SO_RCVTIMEO, limit, 4) == 0 && Sockets.set_option(s, SOL_SOCKET, SO_SNDTIMEO, limit, 4) == 0
+}
+
+/// Sends all of `bytes`. False if the connection broke or the other end didn't take them in time.
+pub fn Tcp.send(t: Tcp, bytes: [u8]) -> bool needs { Sockets } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Sockets.send(t.s, bytes[at..], (bytes.len() - at).to_i32(), 0)
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Reads what is there into `into` and says how much: 0 at the end, `.None` on an error or when time ran out.
+pub fn Tcp.recv(t: Tcp, mut into: [u8]) -> Option<u64> needs { Sockets } {
+    let n = Sockets.recv(t.s, mut into, into.len().to_i32(), 0)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+pub fn Tcp.close(t: Tcp) needs { Sockets } { let _ = Sockets.close(t.s) }

@@ -1,0 +1,355 @@
+/// The sunburst: which ring segments a folder has, how they move while the user drills in or out, and what is under
+/// the pointer. Port of "sunburst geometry" in src/storui/space.rs.
+namespace storui.space
+
+/// No more segments than this, so huge trees stay cheap to draw.
+priv const MAX_SEGS: u64 = 1500
+/// Children narrower than this (degrees, by ring) become one "Smaller items" segment: 0.4° in the first ring, wider
+/// further out so outer rings never turn into hairlines.
+priv const MIN_SEG_DEG: [f64; 5] = [0.4, 0.75, 1.0, 1.25, 1.5]
+priv const GOLDEN: f32 = 137.50777
+priv const ROOT_HUE: f32 = 212.0
+priv const SAT: [f32; 5] = [0.62, 0.52, 0.46, 0.41, 0.37]
+priv const VAL: [f32; 5] = [0.97, 0.95, 0.93, 0.91, 0.89]
+priv const ALPHA: [f32; 5] = [1.0, 0.92, 0.84, 0.76, 0.68]
+priv const JITTER: [f32; 5] = [0.0, 9.0, -9.0, 17.0, -17.0]
+
+/// A part of a ring.
+@derive(Copy, Show)
+pub struct Seg {
+    /// `NO_NODE` for "Smaller items".
+    pub node: u32
+    pub parent: u32
+    pub depth: u8
+    /// Radians, 0 = 12 o'clock, clockwise.
+    pub a0: f32
+    pub a1: f32
+    pub rgb: gui.Color
+    pub alpha: f32
+    pub size: u64
+    /// Items in "Smaller items".
+    pub count: u32 = 1
+}
+
+priv fn seg_key(s: Seg) -> u64 { if s.node == storage.NO_NODE { (1 << 32) | s.parent.to_u64() } else { s.node.to_u64() } }
+
+/// What a `Sun` was made for. Recycling changes the root's numbers.
+@derive(Copy)
+pub struct SunKey { pub at: u64, pub elapsed: f64, pub current: u32, pub size: u64, pub files: u32, pub dirs: u32, pub rings: u8 }
+
+priv fn same_sun(a: SunKey, b: SunKey) -> bool {
+    a.at == b.at && a.elapsed == b.elapsed && a.current == b.current && a.size == b.size && a.files == b.files && a.dirs == b.dirs && a.rings == b.rings
+}
+
+/// The segments of one folder with so many rings.
+pub struct Sun {
+    pub key: SunKey
+    pub segs: Vec<Seg> = []
+    /// The colours of the first ring by node, so that rows of the list wear the colour of their segment.
+    pub colors: Map<u32, gui.Color> = Map.new()
+    /// The folder's own colour: it tints the orb and lights the card.
+    pub hue: gui.Color
+}
+
+@derive(Copy, Show)
+pub enum Motion {
+    /// Into a folder that was at ring `k` from angle `s0` to `s1` in the old picture.
+    In { k: f32, s0: f32, s1: f32 }
+    /// Up to an ancestor; the old folder is at ring `k` from angle `s0` to `s1` in the new picture.
+    Out { k: f32, s0: f32, s1: f32 }
+    Fade
+}
+
+/// A picture on its way to another.
+pub struct Trans {
+    pub from: u32
+    pub to: u32
+    /// `.None` until the new segments exist.
+    pub motion: Option<Motion>
+    pub old: Vec<Seg> = []
+    pub old_colors: Map<u32, gui.Color> = Map.new()
+    pub old_hue: gui.Color
+    pub id: gui.Id
+}
+
+priv fn root_hue() -> gui.Color { hsv(ROOT_HUE, 0.5, 1.0) }
+
+/// Lists by ring go from ring 1; rings further out than they know are like their last one.
+priv fn ring_ix(depth: u8) -> u64 { std.num.min((std.num.max(depth, 1) - 1).to_u64(), 4) }
+
+priv fn jitter(rank: u64) -> f32 { JITTER[rank % 5] }
+
+/// The folder's hue: each step down shifts it by rank times the golden angle, so the largest child has its parent's.
+priv fn hue_of(mut chain: Vec<u32>, tree: storage.SpaceTree, id: u32) -> f32 {
+    chain_to(mut chain, tree, id)
+    let h = ROOT_HUE
+    for i in 1..chain.len() {
+        let rank: u64 = 0
+        if tree.node(chain[i - 1]) is .Some(n) {
+            for k in 0..n.children.len() { if n.children[k] == chain[i] { rank = k; break } }
+        }
+        h += rank.to_f32() * GOLDEN
+    }
+    std.f32.rem_euclid(h, 360.0)
+}
+
+/// Nearly the whole turn: drawn as a closed ring, without a seam at 12 o'clock, and never lifted sideways.
+priv fn is_full(a0: f32, a1: f32) -> bool { a1 - a0 >= std.f32.TAU - 1.0e-3 }
+
+priv fn seg_color(n: storage.Node, depth: u8, hue: f32) -> (gui.Color, f32) {
+    let d = ring_ix(depth)
+    let a = ALPHA[d]
+    match n.kind {
+        .Dir => if n.denied { (hsv(hue, 0.08, 0.66), a * 0.8) } else { (hsv(hue, SAT[d], VAL[d]), a) }
+        .File => (glass.lerp_color(storui.glyphs.category_color(cat_of(n.name)), gui.WHITE, d.to_f32() * 0.07), a)
+        .SmallFiles => (SMALL_GREY, a * 0.66)
+    }
+}
+
+/// A folder whose children are still to be laid out: the ring they go to, its angles, its hue, and whether they get
+/// hues of their own.
+@derive(Copy)
+priv struct Todo { id: u32, depth: u8, a0: f64, a1: f64, hue: f32, spread: bool }
+
+/// Lays out the rings from the inside, so that the inner ones get what `MAX_SEGS` allows first.
+priv fn build_sun(mut chain: Vec<u32>, tree: storage.SpaceTree, current: u32, key: SunKey) -> Sun {
+    let base = hue_of(mut chain, tree, current)
+    let sun = Sun { key, hue: if current == storage.ROOT { root_hue() } else { hsv(base, 0.6, 1.0) } }
+    let queue: Vec<Todo> = [Todo { id: current, depth: 1, a0: 0.0, a1: std.f64.TAU, hue: base, spread: true }]
+    let next: u64 = 0
+    while next < queue.len() && sun.segs.len() < MAX_SEGS {
+        let q = queue[next]
+        next += 1
+        let .Some(n) = tree.node(q.id) else { continue }
+        if n.size > 0 { lay_out(mut sun, mut queue, tree, n, q) }
+    }
+    sun
+}
+
+/// The children of one folder.
+priv fn lay_out(mut sun: Sun, mut queue: Vec<Todo>, tree: storage.SpaceTree, n: storage.Node, q: Todo) {
+    let total = n.size.to_f64()
+    let span = q.a1 - q.a0
+    let min = MIN_SEG_DEG[ring_ix(q.depth)] * (std.f64.PI / 180.0)
+    let a = q.a0
+    let rest: u64 = 0
+    let rest_n: u32 = 0
+    for rank in 0..n.children.len() {
+        let id = n.children[rank]
+        let .Some(ch) = tree.node(id) else { continue }
+        if ch.removed || ch.size == 0 { continue }
+        let ang = span * ch.size.to_f64() / total
+        if ang < min || sun.segs.len() >= MAX_SEGS {
+            rest = rest.saturating_add(ch.size)
+            rest_n = rest_n.saturating_add(1)
+            continue
+        }
+        // Hues of their own where the picture first splits, shades of the parent's hue below that.
+        let h = if q.spread { q.hue + rank.to_f32() * GOLDEN } else { q.hue + jitter(rank) }
+        let (rgb, alpha) = seg_color(ch, q.depth, h)
+        if q.depth == 1 { let _ = sun.colors.put(id, rgb) }
+        let end = std.f64.min(a + ang, q.a1)
+        sun.segs.push(Seg { node: id, parent: q.id, depth: q.depth, a0: a.to_f32(), a1: end.to_f32(), rgb, alpha, size: ch.size })
+        if ch.kind is .Dir && q.depth < sun.key.rings && ch.children.len() > 0 {
+            queue.push(Todo { id, depth: q.depth + 1, a0: a, a1: end, hue: h, spread: q.spread && ch.size.to_f64() >= total * 0.95 })
+        }
+        a = end
+    }
+    let ang = std.f64.min(span * rest.to_f64() / total, q.a1 - a)
+    if rest_n > 0 && ang > 0.0015 {
+        sun.segs.push(Seg {
+            node: storage.NO_NODE, parent: q.id, depth: q.depth, a0: a.to_f32(), a1: (a + ang).to_f32(), rgb: AGG_GREY
+            alpha: ALPHA[ring_ix(q.depth)] * 0.62, size: rest, count: rest_n
+        })
+    }
+}
+
+// ------------------------------------------------------------------ on the screen
+
+@derive(Copy, Show)
+pub struct Radii { pub c: gui.Pos2, pub orb: f32, pub start: f32, pub ring: f32, pub rings: u8 }
+
+priv fn radii(area: gui.Rect) -> Radii {
+    let outer = std.f32.max(std.f32.min(area.width(), area.height()) * 0.5 - 14.0, 52.0)
+    let orb = std.f32.max(outer * 0.31, 40.0)
+    let start = orb + 7.0
+    let rings = std.f32.clamp(std.f32.floor((outer - start) / 30.0), 2.0, 5.0)
+    Radii { c: area.center(), orb, start, ring: (outer - start) / rings, rings: rings.to_u8() }
+}
+
+/// Inner and outer radius of ring `depth` (between two rings while things move), with a gap of 2 between rings.
+priv fn ring_span(r: Radii, depth: f32) -> (f32, f32) {
+    let i = r.start + (depth - 1.0) * r.ring
+    (i + 1.0, i + r.ring - 1.0)
+}
+
+/// C's sine and cosine, which Rust uses, too: one angle in 800 rounds the other way in every other way to work them
+/// out, and that shows as a pixel once in a while.
+@inline
+priv fn dir_at(a: f32) -> gui.Vec2 needs { os.Crt } { gui.vec2(os.Crt.sinf(a), -os.Crt.cosf(a)) }
+
+/// How many steps an arc is drawn in.
+priv fn arc_steps(a0: f32, a1: f32, r: f32) -> u64 { std.num.clamp(std.f32.ceil((a1 - a0) * r / 4.0).to_u64(), 1, 160) }
+
+/// Part of a ring from `a0` to `a1` between the radii `r0` and `r1`, with half of `gap` cut off at both ends. `n` is
+/// how many corners the open mesh has.
+priv fn band(mut ui: gui.Ui, mut n: u32, c: gui.Pos2, r0: f32, r1: f32, a0: f32, a1: f32, gap: f32, c0: gui.Color, c1: gui.Color) needs { os.Crt } {
+    if r1 <= r0 + 0.1 || !(a1 > a0) { return }
+    let cut: f32 = if is_full(a0, a1) { 0.0 } else { gap }
+    let t0 = cut * 0.5 / std.f32.max(r0, 1.0)
+    let t1 = cut * 0.5 / std.f32.max(r1, 1.0)
+    let (i0, i1) = (a0 + t0, a1 - t0)
+    let (o0, o1) = (a0 + t1, a1 - t1)
+    if i1 <= i0 || o1 <= o0 { return }
+    let steps = arc_steps(a0, a1, r1)
+    for k in 0..steps + 1 {
+        let f = k.to_f32() / steps.to_f32()
+        ui.vertex(c.plus(dir_at(i0 + (i1 - i0) * f).times(r0)), c0)
+        ui.vertex(c.plus(dir_at(o0 + (o1 - o0) * f).times(r1)), c1)
+    }
+    for k in 0..steps.to_u32() {
+        let a = n + 2 * k
+        ui.triangle(a, a + 1, a + 2)
+        ui.triangle(a + 1, a + 3, a + 2)
+    }
+    n += 2 * (steps.to_u32() + 1)
+}
+
+priv fn arc_points(mut out: Vec<gui.Pos2>, c: gui.Pos2, r: f32, a0: f32, a1: f32, back: bool) needs { os.Crt } {
+    let n = arc_steps(a0, a1, r)
+    for k in 0..n + 1 {
+        let f = if back { 1.0 - k.to_f32() / n.to_f32() } else { k.to_f32() / n.to_f32() }
+        out.push(c.plus(dir_at(a0 + (a1 - a0) * f).times(r)))
+    }
+}
+
+/// A segment as it looks in this frame.
+@derive(Copy, Show)
+pub struct Draw { pub a0: f32, pub a1: f32, pub depth: f32, pub alpha: f32, pub rgb: gui.Color }
+
+/// Where angle `a` is when the part from `s0` to `s1` is stretched to the whole turn.
+priv fn stretched(a: f32, s0: f32, s1: f32) -> f32 {
+    std.f32.clamp((a - s0) / std.f32.max(s1 - s0, 1.0e-4) * std.f32.TAU, -std.f32.PI, std.f32.TAU + std.f32.PI)
+}
+
+/// A segment of the new picture, `t` of the way there. `.None` when it doesn't show.
+priv fn moved_new(s: Seg, motion: Option<Motion>, t: f32, rings: u8, old: Option<view Trans>) -> Option<Draw> {
+    let tt = std.f32.clamp(t, 0.0, 1.0)
+    let ring = s.depth.to_f32()
+    let d = Draw { a0: s.a0, a1: s.a1, depth: ring, alpha: s.alpha, rgb: s.rgb }
+    match motion {
+        .None => {}
+        .Some(.In { k, s0, s1 }) => {
+            d.a0 = mix(s0 + s.a0 / std.f32.TAU * (s1 - s0), s.a0, tt)
+            d.a1 = mix(s0 + s.a1 / std.f32.TAU * (s1 - s0), s.a1, tt)
+            d.depth = ring + k * (1.0 - t)
+        }
+        .Some(.Out { k, s0, s1 }) => {
+            let inside = s.a0 >= s0 - 1.0e-3 && s.a1 <= s1 + 1.0e-3 && ring > k
+            d.a0 = mix(stretched(s.a0, s0, s1), s.a0, tt)
+            d.a1 = mix(stretched(s.a1, s0, s1), s.a1, tt)
+            if !inside { d.alpha *= tt * tt }
+            d.depth = ring - k * (1.0 - t)
+        }
+        .Some(.Fade) => d.alpha *= tt
+    }
+    if tt < 1.0 && old is .Some(o) && o.old_colors.get_cloned(s.node) is .Some(was) { d.rgb = glass.lerp_color(was, s.rgb, smooth(tt)) }
+    let over = d.depth - rings.to_f32()
+    if over > 0.0 { d.alpha *= std.f32.clamp(1.0 - over, 0.0, 1.0) }
+    if d.depth >= 0.55 && d.alpha >= 0.01 && d.a1 - d.a0 > 1.0e-4 { .Some(d) } else { .None }
+}
+
+/// A segment of the old picture outside the folder that opens: it swings away and fades.
+priv fn moved_old(s: Seg, k: f32, s0: f32, s1: f32, t: f32) -> Option<Draw> {
+    let tt = std.f32.clamp(t, 0.0, 1.0)
+    let ring = s.depth.to_f32()
+    if s.a0 >= s0 - 1.0e-3 && s.a1 <= s1 + 1.0e-3 && ring >= k { return .None }
+    let d = Draw {
+        a0: mix(s.a0, stretched(s.a0, s0, s1), tt), a1: mix(s.a1, stretched(s.a1, s0, s1), tt)
+        depth: ring - k * t, alpha: s.alpha * std.f32.max(1.0 - tt * 1.7, 0.0), rgb: s.rgb
+    }
+    if d.depth >= 0.55 && d.alpha >= 0.01 && d.a1 > d.a0 { .Some(d) } else { .None }
+}
+
+/// Where a lifted segment is: outward along its middle. Wide ones mostly swell instead of sliding.
+priv fn lifted_center(rad: Radii, d: Draw, lift: f32) -> gui.Pos2 needs { os.Crt } {
+    let mid = (d.a0 + d.a1) * 0.5
+    let slide = std.f32.clamp(1.0 - (d.a1 - d.a0) / std.f32.PI, 0.0, 1.0)
+    rad.c.plus(dir_at(mid).times(5.0 * lift * slide))
+}
+
+/// The halo of a segment. All halos go into one mesh, under the mesh with all bodies.
+priv fn seg_halo(mut ui: gui.Ui, mut n: u32, rad: Radii, d: Draw, lift: f32) needs { os.Crt } {
+    let (_, r1) = ring_span(rad, d.depth)
+    if r1 <= rad.orb + 2.0 { return }
+    r1 += 2.5 * lift
+    band(mut ui, mut n, lifted_center(rad, d, lift), r1 - 1.0, r1 + 7.0 + 7.0 * lift, d.a0, d.a1, 1.6, glass.rgba(d.rgb, (d.alpha * (44.0 + 90.0 * lift)).to_u8()), glass.rgba(d.rgb, 0))
+}
+
+/// Its body: darker inside, bright towards the rim, with a glint along the outer edge.
+priv fn seg_body(mut ui: gui.Ui, mut n: u32, rad: Radii, d: Draw, lift: f32) needs { os.Crt } {
+    let (r0, r1) = ring_span(rad, d.depth)
+    if r1 <= rad.orb + 2.0 { return }
+    r0 = std.f32.max(r0, rad.orb + 4.0)
+    r1 += 2.5 * lift
+    let c = lifted_center(rad, d, lift)
+    let a = d.alpha
+    let bright = glass.lerp_color(d.rgb, gui.WHITE, 0.14 + 0.22 * lift)
+    let deep = glass.lerp_color(d.rgb, gui.BLACK, 0.22 - 0.1 * lift)
+    band(mut ui, mut n, c, r0, r1, d.a0, d.a1, 1.6, glass.rgba(deep, (a * 215.0).to_u8()), glass.rgba(bright, (a * 248.0).to_u8()))
+    band(mut ui, mut n, c, std.f32.max(r1 - 3.0, r0), r1, d.a0, d.a1, 1.6, glass.white(0), glass.white((a * (60.0 + 100.0 * lift)).to_u8()))
+    band(mut ui, mut n, c, r0, std.f32.min(r0 + 2.0, r1), d.a0, d.a1, 1.6, gui.black((a * 50.0).to_u8()), gui.CLEAR)
+}
+
+/// Segments and their lifts, all halos first.
+priv fn paint_segs(mut ui: gui.Ui, rad: Radii, draws: [Draw], lift: f32) needs { os.Crt } {
+    let n: u32 = 0
+    ui.begin_mesh()
+    for d in draws { seg_halo(mut ui, mut n, rad, d, lift) }
+    ui.end_mesh()
+    n = 0
+    ui.begin_mesh()
+    for d in draws { seg_body(mut ui, mut n, rad, d, lift) }
+    ui.end_mesh()
+}
+
+/// A crisp line around a lifted or selected segment.
+priv fn seg_outline(mut ui: gui.Ui, rad: Radii, d: Draw, lift: f32, color: gui.Color) needs { os.Crt } {
+    let (r0, r1) = ring_span(rad, d.depth)
+    r0 = std.f32.max(r0, rad.orb + 4.0)
+    r1 += 2.5 * lift
+    let c = lifted_center(rad, d, lift)
+    let ink = gui.stroke(1.2, color)
+    if is_full(d.a0, d.a1) {
+        ui.ring(c, r1, ink)
+        ui.ring(c, r0, ink)
+        return
+    }
+    let g0 = 0.8 / std.f32.max(r0, 1.0)
+    let g1 = 0.8 / std.f32.max(r1, 1.0)
+    if d.a1 - d.a0 <= 2.0 * g0 { return }
+    let points = ui.take_points()
+    arc_points(mut points, c, r1, d.a0 + g1, d.a1 - g1, false)
+    arc_points(mut points, c, r0, d.a0 + g0, d.a1 - g0, true)
+    ui.closed_line(points, ink)
+    ui.give_points(move points)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Hit { Orb, Seg(u64) }
+
+/// What is under the pointer once everything has settled.
+priv fn hit_test(rad: Radii, segs: [Seg], pos: gui.Pos2) -> Option<Hit> {
+    let d = pos.sub(rad.c)
+    let r = d.length()
+    if r <= rad.orb { return .Some(.Orb) }
+    let depth = std.f32.floor((r - rad.start) / rad.ring) + 1.0
+    if depth < 1.0 || depth > rad.rings.to_f32() { return .None }
+    let a = std.f64.atan2(d.x.to_f64(), -(d.y.to_f64())).to_f32()
+    if a < 0.0 { a += std.f32.TAU }
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.depth.to_f32() == depth && a >= s.a0 && a < s.a1 { return .Some(.Seg(i)) }
+    }
+    .None
+}

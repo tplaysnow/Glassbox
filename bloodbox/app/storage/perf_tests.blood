@@ -1,0 +1,52 @@
+/// Tests of `perf.blood`.
+namespace storage.perf
+
+/// The start of an instance name as `sample` gets it: 8 units.
+priv fn units(name: str) -> [u8; 16] {
+    let b: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(name.len(), 8) { b[i * 2] = name.byte(i) }
+    b
+}
+
+test "instance names" {
+    assert number_in(units("0 C:")) == .Some(0)
+    assert number_in(units("12 D: E:")) == .Some(12)
+    assert number_in(units("2")) == .Some(2)
+    assert number_in(units("_Total")) is .None && number_in(units("")) is .None
+    assert letter_in(units("c:")) == .Some('C')
+    assert letter_in(units("HarddiskVolume7")) is .None && letter_in(units("_Total")) is .None && letter_in(units("C")) is .None && letter_in(units("C:x")) is .None
+}
+
+test "values of one disk" {
+    let p = PerfSample {}
+    note_disk(mut p, .Read, units("1 E:"), .Some(500.0))
+    note_disk(mut p, .Idle, units("1 E:"), .Some(99.5))
+    note_disk(mut p, .Queue, units("1 E:"), .Some(2.0))
+    note_disk(mut p, .Latency, units("1 E:"), .Some(0.004))
+    // Too idle to be true, and nothing at all.
+    note_disk(mut p, .Idle, units("0 C:"), .Some(103.0))
+    note_disk(mut p, .Write, units("0 C:"), .None)
+    note_disk(mut p, .Queue, units("7"), .Some(1.0))
+    assert p.disks == [DiskPerf { number: 1, active: 0.5, read_ps: 500.0, queue: 2.0, latency_ms: 4.0 }, DiskPerf { number: 0 }]
+}
+
+/// Reads the counters of this PC: nothing is read from a disk.
+test "live counters" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let p = Perf.new()
+        p.sample()
+        // Nothing to compare with yet.
+        assert !p.latest.rates
+        assert !p.latest.disks.any({ d => d.read_ps > 0.0 || d.active > 0.0 })
+        os.sleep_ms(300)
+        p.sample()
+        assert p.latest.rates && !p.latest.disks.is_empty() && !p.latest.volumes.is_empty()
+        assert !p.latest.disks.any({ d => d.active < 0.0 || d.active > 100.0 })
+        // A routine sample allocates nothing.
+        os.sleep_ms(100)
+        let before = std.perf.heap_allocs()
+        p.sample()
+        assert std.perf.heap_allocs() == before
+        p.close()
+    } }
+}

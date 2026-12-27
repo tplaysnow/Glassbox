@@ -1,0 +1,312 @@
+/// The page as a user has it: cards, table, details and keys, with made-up processes behind the desk. Nothing here
+/// ends a process or opens anything.
+namespace procui
+
+/// What the page asked for.
+priv struct Asked { ended: u64 = 0, trees: u64 = 0, revealed: u64 = 0, interval: u32 = 1000, refreshed: u64 = 0, given_back: u64 = 0 }
+
+priv layer FakeProcs(sampler: collector.Sampler, asked: os.Global): desk.Procs needs { os.Host } {
+    fn take() -> collector.News { sampler.take() }
+    fn give_back(move old: collector.Snapshot) { asked.with<Asked, ()> { mut a => { a.given_back += 1 } }; sampler.give_back(move old) }
+    fn set_interval_ms(ms: u32) { asked.with<Asked, ()> { mut a => { a.interval = ms } } }
+    fn refresh_now() { asked.with<Asked, ()> { mut a => { a.refreshed += 1 } } }
+    fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> {
+        asked.with<Asked, ()> { mut a => { a.ended += 1; if tree { a.trees += 1 } } }
+        .Ok("Ended it")
+    }
+}
+
+priv layer FakePc(asked: os.Global): desk.Pc needs { os.Host } {
+    fn is_admin() -> bool { false }
+    fn double_click_secs() -> f32 { 0.5 }
+    fn format_start(unix: u64) -> str { "Today 7:23 AM" }
+    fn relaunch_as_admin() -> bool { false }
+    fn set_backdrop(hwnd: u64, frosted: bool) {}
+    fn bring_up(hwnd: u64) {}
+    fn open(what: str) {}
+    fn open_folder(path: str) {}
+    fn reveal(path: str) { asked.with<Asked, ()> { mut a => { a.revealed += 1 } } }
+    fn properties(hwnd: u64, path: str) {}
+    fn optimize_drives() {}
+    fn disk_management() {}
+    fn storage_settings() {}
+    fn location_settings() {}
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { false }
+    fn picked() -> desk.Picked { .Nothing }
+}
+
+/// A window with only this page in it.
+priv struct Page {
+    ui: gui.Ui, input: gui.Input = gui.Input {}, frame: gui.Frame = gui.Frame {}, out: gui.Output = gui.Output {}
+    st: State, cx: pages.Cx = pages.Cx {}, graphics: gpu.GpuView = gpu.GpuView {}, at: gui.Pos2 = gui.Pos2 {}, went: Option<Card> = .None
+}
+
+priv fn page(w: f32, h: f32) -> Page needs { os.Host } { Page { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h) }, st: State.new() } }
+
+priv fn Page.step(mut p: Page) needs { os.Host, desk.All } {
+    p.input.time += 1.0 / 60.0
+    p.ui.begin_frame(mut p.input)
+    p.st.pump(mut p.ui)
+    p.st.keys(mut p.ui, mut p.cx)
+    let go = show(mut p.ui, p.ui.max_rect(), 48.0, mut p.st, p.graphics, mut p.cx)
+    if go is .Some(g) { p.went = .Some(g.0) }
+    p.ui.end_frame(mut p.frame, mut p.out)
+}
+priv fn Page.steps(mut p: Page, n: u64) needs { os.Host, desk.All } { for _ in 0..n { p.step() } }
+priv fn Page.hover(mut p: Page, x: f32, y: f32) needs { os.Host, desk.All } { p.at = gui.pos2(x, y); p.input.events.push(.PointerMoved(p.at)); p.steps(2) }
+priv fn Page.button(mut p: Page, pressed: bool) needs { os.Host, desk.All } { p.input.events.push(.PointerButton { pos: p.at, button: .Primary, pressed, mods: gui.Mods {} }); p.step() }
+priv fn Page.click(mut p: Page, x: f32, y: f32) needs { os.Host, desk.All } { p.hover(x, y); p.button(true); p.button(false) }
+priv fn Page.key(mut p: Page, key: gui.Key) needs { os.Host, desk.All } {
+    p.input.events.push(.Key { key, pressed: true, repeat: false, mods: p.input.mods })
+    p.step()
+    p.input.events.push(.Key { key, pressed: false, repeat: false, mods: p.input.mods })
+    p.step()
+}
+/// The last thing said, and how many there were.
+priv fn Page.said(p: Page) -> str { if p.cx.actions.is_empty() { "" } else { match p.cx.actions[p.cx.actions.len() - 1] { .Toast(t, _) => t.clone(), _ => "?" } } }
+
+priv fn many(n: u32, cpu: f32) -> collector.Snapshot {
+    let s = collector.Snapshot { cpu_total: 42.0, per_core: [40.0f32; 8].to_vec(), logical: 8, physical: .Some(4), cpu_brand: "Marlin 9 7900 12-Core Processor", mem_used: 7 << 30, mem_total: 16 << 30, net_rx_ps: 3.4e6, net_tx_ps: 123456.0, io_read_ps: 23456789.0, io_write_ps: 12345678.0, uptime: 5000 }
+    for i in 0..n {
+        let pid = 8 + i * 4
+        s.procs.push(collector.ProcInfo {
+            pid, ppid: if i % 5 == 0 { .None } else { .Some(pid - i % 5 * 4) }, name: "A program with a long name $i.exe", exe: .Some("C:\\Program Files\\Somewhere Long\\program$i.exe"), cmd: "program$i.exe --with --many --arguments"
+            user: .Some("Somebody With A Name"), cpu: cpu + (i % 7).to_f32() * 0.1, cores: 0.4, mem: (i.to_u64() + 1) << 24, read_ps: 1000.0 * i.to_f64(), write_ps: 10.0, start_time: 1000 + i.to_u64(), create: 7000 + i.to_i64()
+        })
+    }
+    s
+}
+
+priv struct World { sampler: collector.Sampler, asked: os.Global, net: net.NetHub, stor: storage.StorHub, gpu: gpu.GpuHub, runner: desk.Runner }
+priv fn world() -> World needs { os.Host } {
+    let none = os.Waker.none()
+    let (n, s) = (net.NetHub.new(none), storage.StorHub.new(none))
+    World { sampler: collector.Sampler.idle(none), asked: os.Global.new<Asked>(Asked {}), net: n, stor: s, gpu: gpu.GpuHub.new(none), runner: desk.Runner.start(n, s, storage.Picker.new(none)) }
+}
+priv fn asked(w: World) -> Asked needs { os.Host } { w.asked.with<Asked, Asked> { mut a => a.clone() } }
+
+test "stat cards share the row" {
+    // The row of cards at the smallest and the default window widths.
+    for (w, side) in [(748.0f32, false), (968.0, false), (1168.0, true), (2168.0, true)] {
+        let row = gui.rect_at(gui.pos2(16.0, 50.0), w, 124.0)
+        let (rs, s) = card_rects(row)
+        assert s == side
+        assert std.f32.abs(rs[0].min.x - row.min.x) < 0.01 && std.f32.abs(rs[4].max.x - row.max.x) < 0.01
+        for i in 0..4u64 { assert std.f32.abs(rs[i + 1].min.x - rs[i].max.x - CARD_GAP) < 0.01 }
+        assert rs[CARD_CPU].width() > rs[CARD_GPU].width()
+        // Text and chart stay inside their card and apart.
+        for r in rs {
+            let (t, c) = card_split(r, s)
+            assert r.contains_rect(t) && r.contains_rect(c)
+            if s { assert c.min.x > t.max.x && c.width() >= 40.0 } else { assert c.min.y >= r.min.y + 84.0 }
+        }
+    }
+}
+
+test "confirming needs a deliberate second click" {
+    let min = CONFIRM_MIN_SECS
+    // Not armed (or not any more): any click arms, even one that counts as a double-click.
+    assert confirm_click(.None, false, min) == .Arm && confirm_click(.None, true, min) == .Arm
+    // The second click of a double-click comes 100 to 300 ms after arming: ignored, not armed again.
+    assert confirm_click(.Some(0.0), false, min) == .Ignore && confirm_click(.Some(0.2), true, min) == .Ignore && confirm_click(.Some(0.449), false, min) == .Ignore
+    // A double-click is never a confirmation, however late.
+    assert confirm_click(.Some(2.0), true, min) == .Ignore
+    // A separate click after the minimum confirms.
+    assert confirm_click(.Some(0.45), false, min) == .Act && confirm_click(.Some(3.9), false, min) == .Act
+    // The system's double-click time raises the minimum.
+    assert confirm_click(.Some(0.6), false, 0.7) == .Ignore
+}
+
+test "an armed button is for one process and four seconds" {
+    let armed: Option<Armed> = .Some(Armed { pid: 7, create: 70, tree: false, at: 1.0 })
+    assert armed_age(armed, 3.5, 7, 70, false) == .Some(2.5) && armed_age(armed, 5.0, 7, 70, false) is .None
+    assert armed_age(armed, 3.5, 8, 70, false) is .None && armed_age(armed, 3.5, 7, 71, false) is .None && armed_age(armed, 3.5, 7, 70, true) is .None && armed_age(.None, 3.5, 7, 70, false) is .None
+}
+
+test "histories follow their process" {
+    let st = State {}
+    let values: Vec<f32> = []
+    for k in 0..100u32 {
+        let s = many(3, k.to_f32())
+        // The second one is away for a while, and comes back as a new one.
+        if k >= 50 && k < 60 { let _ = s.procs.try_remove(1) }
+        let _ = ingest(mut st, move s)
+    }
+    assert st.cpu_hist.len() == HIST
+    past_values(st.pasts[0], st.samples, mut values)
+    assert values.len() == 90 && values[0] == 10.0 && values[89] == 99.0
+    past_values(st.pasts[1], st.samples, mut values)
+    assert values.len() == 40 && values[0] > 60.0 && values[39] > 99.0
+}
+
+test "a process that ended takes its selection along" {
+    let st = State {}
+    assert ingest(mut st, many(4, 1.0)) is .None
+    st.selected = .Some(12)
+    st.armed = .Some(Armed { pid: 12, create: 7001, tree: false, at: 0.0 })
+    st.folded = [8, 12]
+    assert ingest(mut st, many(4, 2.0)) is .Some(_)
+    assert st.selected == .Some(12) && st.armed is .Some(_)
+    // Its PID belongs to another process now.
+    let s = many(4, 2.0)
+    s.procs[1].create = 9999
+    let _ = ingest(mut st, move s)
+    assert st.selected is .None && st.armed is .None && st.folded == [8u32, 12]
+    st.selected = .Some(16)
+    let _ = ingest(mut st, many(2, 2.0))
+    assert st.selected is .None
+    let _ = ingest(mut st, many(0, 2.0))
+    assert st.folded.is_empty() && st.pasts.is_empty()
+}
+
+test "the page rests, and then allocates nothing" { provide { std.Unsafe } { provide { os.Host } {
+    let w = world()
+    provide { desk.Net.Live(w.net, w.runner), desk.Stor.Live(w.stor, w.runner), desk.Gpu.Live(w.gpu), FakeProcs(w.sampler, w.asked), FakePc(w.asked) } {
+        for (width, tree, selected) in [(1200.0f32, false, true), (780.0, true, true), (780.0, false, false)] {
+            let p = page(width, 780.0)
+            p.graphics = demo.graphics(3.0)
+            p.steps(2)
+            assert p.st.snap is .None
+            w.sampler.publish(many(300, 1.0))
+            if tree { p.st.view = .Tree }
+            if selected { p.st.selected = .Some(16) }
+            p.steps(80)
+            assert p.out.repaint_after == std.f64.INFINITY && p.ui.unbalanced == 0
+            let before = std.perf.heap_allocs()
+            p.steps(10)
+            assert std.perf.heap_allocs() == before
+        }
+    }
+} } }
+
+test "clicks and keys" { provide { std.Unsafe } { provide { os.Host } {
+    let w = world()
+    provide { desk.Net.Live(w.net, w.runner), desk.Stor.Live(w.stor, w.runner), desk.Gpu.Live(w.gpu), FakeProcs(w.sampler, w.asked), FakePc(w.asked) } {
+        let p = page(1200.0, 780.0)
+        w.sampler.publish(many(40, 1.0))
+        p.steps(3)
+        p.key(.ArrowDown)
+        let first = p.st.rows[0].pid
+        assert p.st.selected == .Some(first)
+        p.key(.ArrowDown)
+        assert p.st.selected == .Some(p.st.rows[1].pid)
+        p.key(.End)
+        p.steps(3)
+        assert p.st.selected == .Some(p.st.rows[39].pid) && p.st.scrolled > 100.0
+        p.key(.Home)
+        assert p.st.selected == .Some(first)
+        p.steps(3)
+        // Delete arms, and a second press at once does nothing.
+        p.key(.Delete)
+        assert p.said() == "Press Delete again to end this process"
+        p.key(.Delete)
+        assert asked(w).ended == 0 && p.st.armed is .Some(_)
+        p.key(.Escape)
+        assert p.st.armed is .None && p.st.selected == .Some(first)
+        p.key(.Delete)
+        p.steps(35)
+        p.key(.Delete)
+        assert asked(w).ended == 1 && p.said() == "Ended it" && p.st.selected is .None && asked(w).refreshed == 1
+
+        // A row, then End task with a double-click (never enough), then once more.
+        p.steps(30)
+        p.click(300.0, 292.0)
+        assert p.st.selected == .Some(first)
+        p.steps(30)
+        p.click(940.0, 728.0)
+        p.button(true)
+        p.button(false)
+        assert asked(w).ended == 1 && p.st.armed is .Some(_)
+        p.steps(40)
+        p.click(940.0, 728.0)
+        assert asked(w).ended == 2 && asked(w).trees == 0
+        p.steps(30)
+        p.click(300.0, 292.0)
+        p.steps(30)
+        p.click(1000.0, 690.0)
+        assert asked(w).revealed == 1
+        p.key(.Escape)
+        assert p.st.selected is .None
+
+        // Search, by key and by letter; Escape clears it and leaves the field.
+        p.input.mods = gui.Mods { ctrl: true }
+        p.key(.Char('F'))
+        p.input.mods = gui.Mods {}
+        p.input.events.push(.Text("name 7"))
+        p.steps(3)
+        assert p.st.search == "name 7" && p.st.rows.len() == 1
+        p.key(.Escape)
+        p.steps(2)
+        assert p.st.search == "" && p.st.rows.len() == 40 && !p.ui.wants_keyboard()
+
+        p.click(408.0, 110.0)
+        assert p.went == .Some(.Gpu)
+        p.click(1045.0, 255.0)
+        assert p.st.sort == .Mem && p.st.desc
+        p.click(1045.0, 255.0)
+        assert !p.st.desc && p.ui.unbalanced == 0
+    }
+} } }
+
+test "nothing strange traps" { provide { std.Unsafe } { provide { os.Host } {
+    let w = world()
+    provide { desk.Net.Live(w.net, w.runner), desk.Stor.Live(w.stor, w.runner), desk.Gpu.Live(w.gpu), FakeProcs(w.sampler, w.asked), FakePc(w.asked) } {
+        for size in [gui.vec2(780.0, 520.0), gui.vec2(120.0, 90.0), gui.vec2(3840.0, 2160.0)] {
+            let p = page(size.x, size.y)
+            let s = many(30, 1.0)
+            for i in 0..s.procs.len() {
+                s.procs[i].cpu = if i % 3 == 0 { std.f32.NAN } else if i % 3 == 1 { std.f32.INFINITY } else { -5.0 }
+                s.procs[i].mem = std.u64.MAX - i
+                s.procs[i].read_ps = std.f64.NAN
+                s.procs[i].write_ps = std.f64.INFINITY
+                s.procs[i].start_time = std.u64.MAX
+                s.procs[i].cpu_time_ms = std.u64.MAX
+                s.procs[i].name = if i % 2 == 0 { "" } else { "\u{0}名\n前 é.exe" }
+                s.procs[i].cmd = "\n"
+                s.procs[i].exe = .None
+            }
+            s.procs[4].pid = s.procs[5].pid
+            s.cpu_total = std.f32.NAN
+            s.mem_total = 0
+            s.mem_used = std.u64.MAX
+            s.io_read_ps = std.f64.INFINITY
+            s.net_rx_ps = -1.0
+            s.logical = 0
+            s.per_core.clear()
+            s.uptime = std.u64.MAX
+            w.sampler.publish(move s)
+            p.st.view = .Tree
+            for pid in [8u32, 28, 0xFFFF_FFFF] {
+                p.st.reveal(pid)
+                p.steps(20)
+            }
+            for sort in [SortKey.Name, .User, .Cpu, .Mem, .Io] { p.st.sort = sort; p.st.view = .List; p.steps(2) }
+            assert p.st.busiest(5).len() == 0 && p.ui.unbalanced == 0
+            p.st.fill_procs(mut p.cx)
+            w.sampler.publish(collector.Snapshot {})
+            p.steps(3)
+            p.st.fill_procs(mut p.cx)
+            assert p.cx.procs.is_empty()
+        }
+    }
+} } }
+
+test "what other pages ask" { provide { std.Unsafe } { provide { os.Host } {
+    let st = State {}
+    let cx = pages.Cx {}
+    st.fill_procs(mut cx)
+    let _ = ingest(mut st, many(10, 1.0))
+    st.fill_procs(mut cx)
+    assert cx.procs.len() == 10 && cx.proc_name(12) == "A program with a long name 1.exe"
+    let _ = ingest(mut st, many(5, 1.0))
+    st.fill_procs(mut cx)
+    assert cx.procs.len() == 5 && cx.proc_name(4) == "System"
+    assert st.busiest(2) == [24u32, 20] && st.busiest(100).len() == 5
+    // 24 is below 8: both folds above it open.
+    st.folded = [8, 20]
+    st.search = "x"
+    st.show_process(24)
+    assert st.folded.len() == 2 && st.search == "" && st.selected == .Some(24)
+    st.reveal(24)
+    assert st.folded == [20u32] && st.folds == 1
+} } }

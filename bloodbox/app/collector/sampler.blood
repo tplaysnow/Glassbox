@@ -1,0 +1,240 @@
+/// Background sampler: refreshes system and process numbers on its own thread and hands finished snapshots
+/// (and newly seen exe icons) to the UI. Port of `Control`, `Live` and `spawn` in `src/collector.rs`.
+///
+/// The strings of a process are made once. A routine sample only writes numbers: into `latest`, and into a
+/// snapshot the UI gave back.
+namespace collector
+
+/// Samples we remember.
+priv const RECENT: u64 = 90
+/// Samples kept for a UI that isn't taking them; more than its graphs can show would be a waste.
+priv const MAX_WAITING: u64 = 90
+/// "This process is new" in a list of old positions.
+priv const NEW: u32 = 0xFFFF_FFFF
+
+/// A process and no other: Windows hands freed PIDs to new ones.
+@derive(Copy, Eq)
+priv struct Key { pid: u32, create: i64 }
+
+/// A process's CPU %, one per sample, in a ring that all processes write at the same place.
+@derive(Copy)
+priv struct Past { n: u32 = 0, cpu: [f32; 90] = [0.0; 90] }
+
+@derive(Copy)
+priv struct TimedLoad { at: os.Instant, load: Load }
+
+priv struct State {
+    interval_ms: u32 = 1000
+    refresh_now: bool = false
+    /// The latest sample, and what `latest.procs` are, in the same order.
+    latest: Snapshot = Snapshot {}
+    at: os.Instant = os.Instant { ns: 0 }
+    keys: Vec<Key> = []
+    pasts: Vec<Past> = []
+    loads: Vec<TimedLoad> = []
+    /// Samples and icons the UI hasn't taken yet, oldest first.
+    waiting: Vec<Snapshot> = []
+    icons: Vec<Icon> = []
+    /// A snapshot the UI is done with, to write the next one into.
+    spare: Option<Snapshot> = .None
+    /// Scratch for that: who is in it, and where.
+    spare_keys: Vec<Key> = []
+    spare_from: Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct Sampler { priv state: os.Global, priv wake: os.Signal, pub waker: os.Waker }
+
+priv fn with<R>(h: Sampler, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }
+
+/// A sampler that measures nothing: it has what `publish` gives it (tests, made-up data).
+pub fn Sampler.idle(waker: os.Waker) -> Sampler needs { os.Host } { Sampler { state: os.Global.new<State>(State { loads: Vec.with_capacity<TimedLoad>(RECENT) }), wake: os.Signal.new(), waker } }
+
+/// Starts sampling, once a second.
+pub fn Sampler.start(waker: os.Waker) -> Sampler needs { os.Host } {
+    let h = Sampler.idle(waker)
+    let _ = os.launched(std.sys.Thread.spawn(h, os.named("${brand.ID}-sampler")) { move h => run_sampler(h) })
+    h
+}
+
+/// Time between samples; 0 = paused.
+pub fn Sampler.set_interval_ms(h: Sampler, ms: u32) needs { os.Host } {
+    let changed = with(h) { mut s => std.mem.replace(mut s.interval_ms, ms) != ms }
+    if changed { h.wake.set() }
+}
+
+pub fn Sampler.interval_ms(h: Sampler) -> u32 needs { os.Host } { with(h) { mut s => s.interval_ms } }
+
+/// Takes a sample right away, also while paused.
+pub fn Sampler.refresh_now(h: Sampler) needs { os.Host } {
+    with(h) { mut s => { s.refresh_now = true } }
+    h.wake.set()
+}
+
+/// What is new since the last time: the oldest sample not taken yet, and icons. Ask until there is no snapshot.
+pub fn Sampler.take(h: Sampler) -> News needs { os.Host } {
+    with(h) { mut s => News { snapshot: s.waiting.try_remove(0), icons: std.mem.take(mut s.icons) } }
+}
+
+/// Hands back a snapshot that a newer one replaced. The next sample is written into it instead of new memory.
+pub fn Sampler.give_back(h: Sampler, move old: Snapshot) needs { os.Host } {
+    let mine: Option<Snapshot> = .Some(move old)
+    with(h) { mut s => std.mem.swap(mut s.spare, mut mine) }
+    // An older spare is freed here, outside the lock.
+}
+
+/// The latest sample and how many seconds old it is (it gets older while the refresh is paused).
+pub fn Sampler.latest(h: Sampler) -> Option<(Snapshot, f64)> needs { os.Host } {
+    let (snap, at) = with(h) { mut s => (if s.latest.id == 0 { Snapshot {} } else { s.latest.clone() }, s.at) }
+    if snap.id == 0 { return .None }
+    .Some((move snap, at.elapsed()))
+}
+
+/// The machine's load over the samples remembered, oldest first, and the seconds they span.
+pub fn Sampler.loads(h: Sampler) -> (Vec<Load>, f64) needs { os.Host } {
+    with(h) { mut s =>
+        let n = s.loads.len()
+        let span = if n == 0 { 0.0 } else { s.loads[n - 1].at.since(s.loads[0].at) }
+        ([l.load for l in s.loads], span)
+    }
+}
+
+/// Every process's CPU use over the samples remembered, by PID.
+pub fn Sampler.cpu_past(h: Sampler) -> Map<u32, CpuPast> needs { os.Host } {
+    with(h) { mut s =>
+        let out: Map<u32, CpuPast> = Map.new()
+        for i in 0..s.keys.len() { out.insert(s.keys[i].pid, past_of(s.pasts[i], s.latest.id)) }
+        out
+    }
+}
+
+/// `last`: the number of the newest sample, which is where the ring ends.
+priv fn past_of(p: Past, last: u64) -> CpuPast {
+    let n = p.n.to_u64()
+    let (sum, peak): (f32, f32) = (0.0, 0.0)
+    for i in 0..n {
+        let v = p.cpu[(last + RECENT + 1 + i - n) % RECENT]
+        sum += v
+        peak = std.f32.max(peak, v)
+    }
+    CpuPast { avg: sum / std.num.max(n, 1).to_f32(), peak }
+}
+
+/// Makes `snap` the latest sample, as if it had just been measured.
+pub fn Sampler.publish(h: Sampler, move snap: Snapshot) needs { os.Host } {
+    let now = os.now()
+    with(h) { mut s =>
+        snap.id = s.latest.id
+        std.mem.swap(mut s.latest, mut snap)
+        let keys = [Key { pid: p.pid, create: p.create } for p in s.latest.procs]
+        let from: Vec<u32> = []
+        let same = trace(s.keys, keys, mut from)
+        remember(mut s, keys, from, same, now)
+    }
+    h.waker.wake()
+}
+
+/// Where each of `now` was in `before`: positions into `from`, `NEW` for those that weren't there.
+/// True if nothing started or ended; `from` is empty then. Windows lists processes in the order they
+/// started, so this is one walk along both lists.
+priv fn trace(before: [Key], now: [Key], mut from: Vec<u32>) -> bool {
+    from.clear()
+    if before == now { return true }
+    let at: u64 = 0
+    for k in now {
+        let i = at
+        while i < before.len() && before[i] != k { i += 1 }
+        if i == before.len() {
+            // Not further on: new, unless the order changed.
+            i = 0
+            while i < at && before[i] != k { i += 1 }
+            if i == at { from.push(NEW); continue }
+        }
+        from.push(i.to_u32())
+        at = i + 1
+    }
+    false
+}
+
+/// `v` in the order `from` says, with `blank` for what is new.
+priv fn regroup<T: std.Storable + std.Clone>(mut v: Vec<T>, from: [u32], blank: T) {
+    // Nearly always processes only ended and started: the rest move up, new ones follow, and no memory is needed.
+    let kept: u64 = 0
+    while kept < from.len() && from[kept] != NEW && (kept == 0 || from[kept] > from[kept - 1]) { kept += 1 }
+    let plain = true
+    for i in kept..from.len() { if from[i] != NEW { plain = false } }
+    if plain {
+        for i in 0..kept { if from[i].to_u64() != i { v.swap(i, from[i].to_u64()) } }
+        v.truncate(kept)
+        while v.len() < from.len() { v.push(blank.clone()) }
+        return
+    }
+    let old = std.mem.replace(mut v, Vec.with_capacity<T>(from.len()))
+    for i in from { v.push(if i == NEW { blank.clone() } else { std.mem.replace(mut old[i.to_u64()], blank.clone()) }) }
+}
+
+/// Everything that follows from a new `latest`, whose processes are `keys`: histories, and a copy for the UI.
+/// `same`: they are the ones from before; if not, `from` says where they were.
+priv fn remember(mut s: State, keys: [Key], from: [u32], same: bool, now: os.Instant) {
+    s.latest.id += 1
+    s.at = now
+    if !same {
+        s.keys.clear()
+        for k in keys { s.keys.push(k) }
+        regroup(mut s.pasts, from, Past {})
+    }
+    let slot = s.latest.id % RECENT
+    for i in 0..s.pasts.len() {
+        s.pasts[i].cpu[slot] = s.latest.procs[i].cpu
+        s.pasts[i].n = std.num.min(s.pasts[i].n + 1, RECENT.to_u32())
+    }
+    while s.loads.len() >= RECENT { let _ = s.loads.try_remove(0) }
+    let l = s.latest
+    s.loads.push(TimedLoad { at: now, load: Load { cpu: l.cpu_total, disk: l.io_read_ps + l.io_write_ps, net: l.net_rx_ps + l.net_tx_ps } })
+
+    while s.waiting.len() >= MAX_WAITING { let _ = s.waiting.try_remove(0) }
+    let next = match std.mem.take(mut s.spare) {
+        .Some(old) => refilled(mut s, move old)
+        .None => s.latest.clone()
+    }
+    s.waiting.push(move next)
+}
+
+/// `old` made equal to `s.latest`. Only processes it doesn't have yet are copied whole.
+priv fn refilled(mut s: State, move old: Snapshot) -> Snapshot {
+    s.spare_keys.clear()
+    for p in old.procs { s.spare_keys.push(Key { pid: p.pid, create: p.create }) }
+    if !trace(s.spare_keys, s.keys, mut s.spare_from) {
+        regroup(mut old.procs, s.spare_from, ProcInfo {})
+        for i in 0..s.spare_from.len() { if s.spare_from[i] == NEW { old.procs[i] = s.latest.procs[i].clone() } }
+    }
+    let l = s.latest
+    for i in 0..l.procs.len() { copy_numbers(mut old.procs[i], l.procs[i]) }
+    old.per_core.clear()
+    old.per_core.append_copy(l.per_core)
+    if old.cpu_brand != l.cpu_brand { old.cpu_brand = l.cpu_brand.clone() }
+    old.cpu_total = l.cpu_total
+    old.logical = l.logical
+    old.physical = l.physical
+    old.mem_used = l.mem_used
+    old.mem_total = l.mem_total
+    old.net_rx_ps = l.net_rx_ps
+    old.net_tx_ps = l.net_tx_ps
+    old.io_read_ps = l.io_read_ps
+    old.io_write_ps = l.io_write_ps
+    old.uptime = l.uptime
+    old.id = l.id
+    old
+}
+
+/// What changes while a process lives.
+priv fn copy_numbers(mut to: ProcInfo, p: ProcInfo) {
+    to.ppid = p.ppid
+    to.cpu = p.cpu
+    to.cores = p.cores
+    to.mem = p.mem
+    to.read_ps = p.read_ps
+    to.write_ps = p.write_ps
+    to.start_time = p.start_time
+    to.cpu_time_ms = p.cpu_time_ms
+}

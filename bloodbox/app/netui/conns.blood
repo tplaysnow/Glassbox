@@ -1,0 +1,337 @@
+/// Network ▸ Connections: what this PC is talking to, by app. Port of src/netui/conns.rs.
+///
+/// A virtualized table of every TCP/UDP endpoint (flat, or grouped per app), a detail panel for the selected
+/// connection and a guarded "Close connection" action. Rows are made again only when there is new data or a view
+/// setting changes (`conns/rows.blood`); painting touches only the visible rows.
+///
+/// Test hooks (read once): GLASSBOX_CONN_VIEW=apps, GLASSBOX_CONN_FILTER=active|listening|udp,
+/// GLASSBOX_CONN_SEARCH=<text>, GLASSBOX_CONN_SELECT=<text> (selects the first row matching it).
+namespace netui.conns
+
+priv const ROW_H: f32 = netui.widgets.ROW_H
+priv const CONFIRM_SECS: f32 = 4.0
+priv const SEARCH_ID: str = "conn-search"
+/// Rows listed under "Same app" in the detail panel.
+priv const SIBLINGS: u64 = 6
+
+/// The selected connection as last seen, so the detail panel survives the connection closing and slides out intact.
+priv struct Shown { conn: net.Conn, name: str, inbound: bool, gone: bool = false }
+
+/// The other connections of the selected one's app, for one rebuild and one selection.
+priv struct Siblings { of: Option<ConnKey> = .None, nr: u64 = 0, total: u64 = 0, rows: Vec<u64> = [] }
+
+/// Texts of the frame being painted.
+priv struct Texts { line: str = "", tail: str = "" }
+
+pub struct State {
+    priv search: str = ""
+    /// Compact toolbar: the search capsule is expanded.
+    priv search_open: bool = false
+    /// The search field had focus at the end of the previous frame (Esc clears focus before pages run).
+    priv search_focus: bool = false
+    priv filter: Filter = .All
+    priv mode: Mode = .List
+    priv sort: SortKey = .App
+    priv desc: bool = false
+    priv collapsed: Set<str> = Set.new()
+    priv selected: Option<ConnKey> = .None
+    priv shown: Option<Shown> = .None
+    /// What "Close connection" was clicked for, and when.
+    priv confirm: Option<(ConnKey, f64)> = .None
+    priv scroll_to: Option<u64> = .None
+    /// Scroll the selection into view on the next paint.
+    priv reveal: bool = false
+    /// How far down the table is scrolled, and how high it is.
+    priv scroll_top: f32 = 0.0
+    priv scroll_h: f32 = 0.0
+    /// Selected row and its index at the last paint, to hold it still when a refresh moves it.
+    priv anchor: Option<(ConnKey, u64)> = .None
+    /// The last rebuild came from new data rather than a view change.
+    priv refreshed: bool = false
+    priv detail_w: f32 = netui.widgets.DETAIL_W
+    priv dirty: bool = true
+    priv pass: Option<u64> = .None
+    priv built: Built = Built {}
+    priv work: Work = Work {}
+    priv siblings: Siblings = Siblings {}
+    priv texts: Texts = Texts {}
+    priv pending_select: Option<str> = .None
+}
+
+/// Reads the page's test hooks.
+pub fn State.new() -> State needs { os.Host } {
+    State {
+        search: hook("GLASSBOX_CONN_SEARCH") ?? ""
+        filter: match std.text.lower(hook("GLASSBOX_CONN_FILTER") ?? "") { "active" => .Active, "listening" => .Listening, "udp" => .Udp, _ => .All }
+        mode: if std.text.lower(hook("GLASSBOX_CONN_VIEW") ?? "") == "apps" { .ByApp } else { .List }
+        pending_select: hook("GLASSBOX_CONN_SELECT")
+    }
+}
+
+priv fn hook(name: str) -> Option<str> needs { os.Host } {
+    let .Some(v) = os.env(name) else { return .None }
+    let t = trimmed(v)
+    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+}
+
+pub fn State.find(mut st: State, text: str) {
+    st.search = text.clone()
+    st.dirty = true
+}
+
+pub fn State.search_text(st: State) -> view str { trimmed(st.search) }
+
+// ------------------------------------------------------------------ per-frame bookkeeping
+
+/// Runs once per frame from whichever of toolbar/body comes first.
+priv fn begin_frame(mut ui: gui.Ui, mut st: State, v: net.NetView, cx: pages.Cx) {
+    if st.pass == .Some(ui.frame_nr) { return }
+    st.pass = .Some(ui.frame_nr)
+    let _ = ensure_built(mut st, v, cx)
+    apply_pending_select(mut st, v.conns.conns, cx)
+    handle_keys(mut ui, mut st, v.conns.conns)
+    let _ = ensure_built(mut st, v, cx)
+    sync_shown(mut st, v.conns.conns)
+}
+
+priv fn apply_pending_select(mut st: State, conns: [net.Conn], cx: pages.Cx) {
+    if st.pending_select is .None || conns.len() == 0 || cx.procs.is_empty() { return }
+    let q = std.text.lower(std.mem.take(mut st.pending_select) ?? "")
+    let hit: Option<ConnKey> = .None
+    for item in st.built.items {
+        let .Conn(i) = item else { continue }
+        haystack(mut st.work.hay, st.built.groups[st.built.infos[i].group].key, conns[i])
+        if st.work.hay.contains(q) { hit = .Some(key_of(conns[i])); break }
+    }
+    if hit is .Some(_) {
+        pick(mut st, conns, hit)
+        st.reveal = true
+    }
+}
+
+/// Selects a connection, or none.
+priv fn pick(mut st: State, conns: [net.Conn], key: Option<ConnKey>) {
+    if st.selected != key { st.confirm = .None }
+    st.selected = key
+    sync_shown(mut st, conns)
+}
+
+/// Keep the detail snapshot in step with the selected connection (or mark it closed).
+priv fn sync_shown(mut st: State, conns: [net.Conn]) {
+    let .Some(sel) = st.selected else { return }
+    let at: Option<u64> = .None
+    for i in 0..conns.len() { if conns[i].pid == sel.pid && key_of(conns[i]) == sel { at = .Some(i); break } }
+    let .Some(i) = at else {
+        match std.mem.take(mut st.shown) {
+            .Some(s) => { if key_of(s.conn) == sel { st.shown = .Some(Shown { gone: true, ..s }) } }
+            .None => {}
+        }
+        return
+    }
+    let info = st.built.infos[i]
+    let fresh = false
+    if st.shown is .Some(s) {
+        fresh = !s.gone && key_of(s.conn) == sel && s.conn.state == conns[i].state && s.conn.remote_host == conns[i].remote_host && s.conn.scope == conns[i].scope && s.name == st.built.names[info.who].name
+    }
+    if !fresh { st.shown = .Some(Shown { conn: conns[i].clone(), name: st.built.names[info.who].name.clone(), inbound: info.inbound }) }
+}
+
+/// Where a connection is in the table.
+priv fn item_index(b: Built, conns: [net.Conn], key: ConnKey) -> Option<u64> {
+    for at in 0..b.items.len() { if b.items[at] is .Conn(i) && conns[i].pid == key.pid && key_of(conns[i]) == key { return .Some(at) } }
+    .None
+}
+
+/// The nearest connection from item `from` on, down or up the table.
+priv fn conn_from(items: [Item], from: u64, up: bool) -> Option<u64> {
+    let at = from
+    while at < items.len() {
+        if items[at] is .Conn(_) { return .Some(at) }
+        // Above the first one is a very large number, which ends the loop.
+        at = if up { at.wrapping_sub(1) } else { at + 1 }
+    }
+    .None
+}
+
+priv fn handle_keys(mut ui: gui.Ui, mut st: State, conns: [net.Conn]) {
+    let sid = gui.id(SEARCH_ID)
+    if ui.mods.ctrl && ui.key_pressed(.Char('F')) {
+        st.search_open = true
+        ui.request_focus(sid)
+    }
+    let in_search = st.search_focus || ui.has_focus(sid)
+    // Another text field owns the keyboard.
+    if ui.wants_keyboard() && !in_search { return }
+    if ui.key_pressed(.Escape) {
+        if st.search_focus {
+            if !st.search.is_empty() {
+                st.search.clear()
+                st.dirty = true
+            }
+            st.search_open = false
+            ui.surrender_focus(sid)
+        } else if st.confirm is .Some(_) {
+            st.confirm = .None
+        } else if st.selected is .Some(_) {
+            pick(mut st, conns, .None)
+        } else if !st.search.is_empty() {
+            st.search.clear()
+            st.search_open = false
+            st.dirty = true
+        }
+        return
+    }
+    let (up, down) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown))
+    let (home, end) = (ui.key_pressed(.Home), ui.key_pressed(.End))
+    let jump = !in_search && (home || end)
+    if !(up || down || jump) { return }
+    let last = st.built.items.len().wrapping_sub(1)
+    let cur: Option<u64> = if st.selected is .Some(k) { item_index(st.built, conns, k) } else { .None }
+    let next: Option<u64> = if jump { if home { conn_from(st.built.items, 0, false) } else { conn_from(st.built.items, last, true) } } else {
+        match cur {
+            .None => if up { conn_from(st.built.items, last, true) } else { conn_from(st.built.items, 0, false) }
+            .Some(c) => .Some((if up { conn_from(st.built.items, c.wrapping_sub(1), true) } else { conn_from(st.built.items, c + 1, false) }) ?? c)
+        }
+    }
+    let .Some(to) = next else { return }
+    if st.built.items[to] is .Conn(i) {
+        pick(mut st, conns, .Some(key_of(conns[i])))
+        st.scroll_to = .Some(to)
+    }
+}
+
+// ------------------------------------------------------------------ toolbar
+
+/// A layout of the toolbar: how wide a part of the filter is, whether its labels are short, how wide a part of the
+/// view switch is, whether that shows icons, and how narrow the search field may get.
+@derive(Copy)
+priv struct Tier { filter: f32, short: bool, mode: f32, icons: bool, search: f32 }
+
+/// The widest that fits is taken.
+priv const TIERS: [Tier; 3] = [
+    Tier { filter: 68.0, short: false, mode: 64.0, icons: false, search: 200.0 }
+    Tier { filter: 56.0, short: true, mode: 64.0, icons: false, search: 160.0 }
+    Tier { filter: 56.0, short: true, mode: 36.0, icons: true, search: 150.0 }
+]
+
+@derive(Copy, Eq)
+priv enum Count { Hidden, Full, Short }
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) {
+    begin_frame(mut ui, mut st, v, cx)
+    if rect.width() < 60.0 { return }
+    let sid = gui.id(SEARCH_ID)
+    let gap: f32 = 12.0
+    let w = rect.width()
+    let h = rect.height()
+    let focused = ui.has_focus(sid)
+
+    let compact = true
+    let tier = Tier { filter: std.f32.clamp((w - h - 2.0 * gap - 72.0) / 4.0, 40.0, 56.0), short: true, mode: 36.0, icons: true, search: 0.0 }
+    for t in TIERS { if w + 0.5 >= t.search + gap + 4.0 * t.filter + gap + 2.0 * t.mode { tier = t; compact = false; break } }
+    let (filter_w, view_w) = (4.0 * tier.filter, 2.0 * tier.mode)
+    let seg_h = h - 6.0
+
+    let count = Count.Hidden
+    let x: f32 = 0.0
+    let show_filter = true
+    if compact {
+        if st.search_open || focused || !st.search.is_empty() {
+            let sr = gui.rect_at(rect.min, std.f32.max(w - gap - view_w, 80.0), h)
+            if netui.widgets.search_field(mut ui, sid, sr, mut st.search, "Search") { st.dirty = true }
+            show_filter = false
+            x = rect.right() - view_w - gap
+        } else {
+            let br = gui.rect_at(rect.min, h, h)
+            let resp = ui.interact(br, gui.id("conn-search-btn"), .Click)
+            glass.capsule(mut ui, br, if resp.hovered { 0.5 } else { 0.0 }, .None)
+            glass.magnifier(mut ui, br.center(), if resp.hovered { glass.TEXT } else { glass.text2() })
+            if resp.hovered { ui.set_cursor(.PointingHand) }
+            if resp.clicked {
+                st.search_open = true
+                ui.request_focus(sid)
+            }
+            x = br.right() + gap
+        }
+    } else {
+        let avail = w - filter_w - view_w - 2.0 * gap
+        let sw = std.f32.min(avail, 300.0)
+        for c in [Count.Full, .Short] {
+            let label: view str = if c == .Full { st.built.count_full } else { st.built.count_short }
+            let fit = std.f32.min(avail - ui.line_of(label, gui.font(12.5), glass.text2()).size().x - 24.0, 300.0)
+            if fit >= std.f32.max(tier.search, 210.0) {
+                sw = fit
+                count = c
+                break
+            }
+        }
+        let sr = gui.rect_at(rect.min, sw, h)
+        let hint = if sw >= 230.0 { "Search app, address or port" } else { "Search" }
+        if netui.widgets.search_field(mut ui, sid, sr, mut st.search, hint) { st.dirty = true }
+        x = sr.right() + gap
+    }
+
+    if show_filter {
+        let fr = gui.rect_at(gui.pos2(x, rect.top() + 3.0), filter_w, seg_h)
+        let i: u64 = match st.filter { .All => 0, .Active => 1, .Listening => 2, .Udp => 3 }
+        if glass.segmented(mut ui, gui.id("conn-filter"), fr, ["All", "Active", if tier.short { "Listen" } else { "Listening" }, "UDP"], mut i) {
+            st.filter = FILTERS[i]
+            st.dirty = true
+            st.reveal = true
+        }
+        x = fr.right() + gap
+    }
+
+    let vr = gui.rect_at(gui.pos2(x, rect.top() + 3.0), view_w, seg_h)
+    let i: u64 = if st.mode == .List { 0 } else { 1 }
+    if glass.segmented(mut ui, gui.id("conn-mode"), vr, if tier.icons { ["", ""] } else { ["List", "By app"] }, mut i) {
+        st.mode = if i == 0 { .List } else { .ByApp }
+        st.dirty = true
+        st.reveal = true
+    }
+    if tier.icons {
+        let half = vr.width() / 2.0
+        glyph_list(mut ui, gui.pos2(vr.left() + half / 2.0, vr.center().y), if i == 0 { glass.TEXT } else { glass.text2() })
+        glyph_groups(mut ui, gui.pos2(vr.left() + half * 1.5, vr.center().y), if i == 1 { glass.TEXT } else { glass.text2() })
+    }
+
+    if count != .Hidden {
+        let at = gui.pos2(rect.right(), rect.center().y)
+        let _ = if v.conns.error is .Some(_) {
+            ui.text(at, .RightCenter, "Couldn't refresh", gui.font(12.5), glass.rgba(glass.ORANGE, 230))
+        } else {
+            ui.text(at, .RightCenter, if count == .Full { st.built.count_full } else { st.built.count_short }, gui.font(12.5), glass.text2())
+        }
+    }
+
+    let now = ui.has_focus(sid)
+    if st.search_focus && !now && st.search.is_empty() { st.search_open = false }
+    st.search_focus = now
+}
+
+// ------------------------------------------------------------------ body
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { desk.Net, desk.Pc } {
+    begin_frame(mut ui, mut st, v, cx)
+    let open = st.selected is .Some(_) && st.shown is .Some(_)
+    let target = if open { std.f32.min(netui.widgets.DETAIL_W, rect.width() * 0.45) } else { 0.0 }
+    if open { st.detail_w = target }
+    let dw = ui.animate_value(gui.id("conn-detail-w"), target, 0.2)
+    if dw <= 0.5 && st.selected is .None { st.shown = .None }
+    let gap = 12.0 * std.f32.min(dw / netui.widgets.DETAIL_W, 1.0)
+    let table_rect = gui.ltrb(rect.left(), rect.top(), rect.right() - dw - gap, rect.bottom())
+    netui.widgets.panel(mut ui, table_rect)
+    table(mut ui, table_rect, mut st, v, cx)
+    if dw > 1.0 && st.shown is .Some(_) {
+        let visible = gui.ltrb(rect.right() - dw, rect.top(), rect.right(), rect.bottom())
+        netui.widgets.panel(mut ui, visible)
+        // Laid out at the open width and clipped, so it slides rather than squeezes.
+        let full = gui.rect_at(visible.min, std.f32.max(st.detail_w, dw), rect.height())
+        ui.begin_scope(full)
+        ui.clip = visible.intersect(ui.clip)
+        detail(mut ui, full, mut st, v.conns.conns, mut cx)
+        let _ = ui.end_scope()
+    }
+    // A click after the rows were built (group toggle, "Show all") needs one more frame to show.
+    if st.dirty { ui.request_repaint() }
+}

@@ -1,0 +1,445 @@
+/// Network data model shared by the collectors (`net`) and the UI (`netui`). Port of `src/net/model.rs`.
+///
+/// Workers fill these types; the UI and AI tools only ever get copies (see `NetHub.sync`). Keep
+/// everything here plain data: no handles, no locks. A MAC address is a `[u8; 6]`.
+namespace net
+
+/// Sub-tabs of the Network tab.
+@derive(Copy, Eq, Show, Hash)
+pub enum Page { Overview, Devices, Connections, Interfaces }
+
+pub const PAGES: [Page; 4] = [.Overview, .Devices, .Connections, .Interfaces]
+
+pub fn Page.label(p: Page) -> str {
+    match p { .Overview => "Overview", .Devices => "Devices", .Connections => "Connections", .Interfaces => "Interfaces" }
+}
+
+/// Position in `PAGES`.
+pub fn Page.index(p: Page) -> u64 {
+    match p { .Overview => 0, .Devices => 1, .Connections => 2, .Interfaces => 3 }
+}
+
+/// History length for the network sparklines (one sample per second).
+pub const NET_HIST: u64 = 90
+
+/// "AA:BB:CC:DD:EE:FF"
+pub fn mac_str(m: [u8; 6]) -> str {
+    let parts = [std.text.fmt_hex_u64_upper(b.to_u64(), 2) for b in m]
+    std.text.join(parts, ":")
+}
+
+/// A MAC with the locally-administered bit set: phones and laptops use these as private, randomized addresses.
+pub fn mac_is_random(m: [u8; 6]) -> bool { m[0] & 2 != 0 }
+
+/// Adds the newest sample, dropping the oldest once there are `NET_HIST`.
+pub fn push_hist(mut h: Vec<f32>, v: f32) {
+    while h.len() >= NET_HIST { let _ = try h.remove(0) }
+    h.push(v)
+}
+
+pub fn is_unspecified(ip: std.sys.Ipv4Addr) -> bool { ip.bits() == 0 }
+pub fn is_loopback(ip: std.sys.Ipv4Addr) -> bool { ip.octets()[0] == 127 }
+/// 169.254.0.0/16
+pub fn is_link_local(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 16 == 0xA9FE }
+/// 10/8, 172.16/12, 192.168/16
+pub fn is_private(ip: std.sys.Ipv4Addr) -> bool {
+    let b = ip.bits()
+    b >> 24 == 10 || b >> 20 == 0xAC1 || b >> 16 == 0xC0A8
+}
+
+// ------------------------------------------------------------------ interfaces
+
+@derive(Copy, Eq, Show, Hash)
+pub enum LinkKind { Ethernet, WiFi, Cellular, Vpn, Virtual, Bluetooth, Loopback, Other }
+
+pub fn LinkKind.label(k: LinkKind) -> str {
+    match k {
+        .Ethernet => "Ethernet"
+        .WiFi => "Wi‑Fi"
+        .Cellular => "Cellular"
+        .Vpn => "VPN"
+        .Virtual => "Virtual"
+        .Bluetooth => "Bluetooth"
+        .Loopback => "Loopback"
+        .Other => "Other"
+    }
+}
+
+@derive(Eq)
+pub struct Adapter {
+    /// IfIndex.
+    pub index: u32 = 0
+    pub luid: u64 = 0
+    /// Friendly name, e.g. "Ethernet 2".
+    pub name: str = ""
+    /// Driver description, e.g. "Intel(R) Ethernet Controller (3) I225-V".
+    pub description: str = ""
+    pub kind: LinkKind = .Other
+    /// Operationally up (cable in / associated).
+    pub up: bool = false
+    /// A physical NIC, not a virtual switch, tunnel or VPN adapter.
+    pub hardware: bool = false
+    pub mac: Option<[u8; 6]> = .None
+    /// Unicast addresses with their on-link prefix length.
+    pub ipv4: Vec<(std.sys.Ipv4Addr, u8)> = []
+    pub ipv6: Vec<(std.sys.Ipv6Addr, u8)> = []
+    pub gateways: Vec<std.sys.IpAddr> = []
+    pub dns: Vec<std.sys.IpAddr> = []
+    pub dns_suffix: str = ""
+    pub dhcp: bool = false
+    pub dhcp_server: Option<std.sys.Ipv4Addr> = .None
+    /// Unix seconds.
+    pub lease_obtained: Option<u64> = .None
+    pub lease_expires: Option<u64> = .None
+    pub mtu: u32 = 0
+    /// Negotiated link speed, bits per second.
+    pub link_rx_bps: u64 = 0
+    pub link_tx_bps: u64 = 0
+    /// Byte counters since boot.
+    pub rx_bytes: u64 = 0
+    pub tx_bytes: u64 = 0
+    /// Bytes per second, measured between polls.
+    pub rx_ps: f64 = 0.0
+    pub tx_ps: f64 = 0.0
+    /// IPv4 interface metric (lower wins).
+    pub metric: u32 = 0
+}
+
+pub fn Adapter.first_ipv4(a: Adapter) -> Option<(std.sys.Ipv4Addr, u8)> {
+    for x in a.ipv4 { if !is_link_local(x.0) { return .Some(x) } }
+    a.ipv4.get_cloned(0)
+}
+
+pub fn Adapter.gateway_v4(a: Adapter) -> Option<std.sys.Ipv4Addr> {
+    for g in a.gateways { if g is .V4(v) && !is_unspecified(v) { return .Some(v) } }
+    .None
+}
+
+@derive(Eq)
+pub struct WifiStatus {
+    /// Adapter description, e.g. "Intel(R) Wi-Fi 6E AX210 160MHz".
+    pub interface: str = ""
+    pub connected: bool = false
+    /// None when Windows hides it (location privacy) or when disconnected.
+    pub ssid: Option<str> = .None
+    pub bssid: Option<[u8; 6]> = .None
+    /// Signal quality 0..=100.
+    pub signal: u8 = 0
+    /// dBm, e.g. -54.
+    pub rssi: Option<i32> = .None
+    pub channel: Option<u32> = .None
+    /// 2.4, 5 or 6.
+    pub band_ghz: Option<f32> = .None
+    /// "Wi‑Fi 6E (802.11ax)".
+    pub phy: str = ""
+    /// "WPA3‑Personal".
+    pub security: str = ""
+    pub rx_mbps: Option<f32> = .None
+    pub tx_mbps: Option<f32> = .None
+    /// User-facing hint, e.g. how to allow location access so the network name can be shown.
+    pub note: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WifiNetwork {
+    /// Empty for hidden networks.
+    pub ssid: str = ""
+    pub bssid: [u8; 6] = [0; 6]
+    pub rssi: i32 = 0
+    pub signal: u8 = 0
+    pub channel: u32 = 0
+    pub band_ghz: f32 = 0.0
+    pub security: str = ""
+    /// The network this PC is associated with.
+    pub connected: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WifiScan {
+    pub networks: Vec<WifiNetwork> = []
+    pub scanning: bool = false
+    pub error: Option<str> = .None
+    pub at: Option<os.Instant> = .None
+}
+
+@derive(Eq, Show)
+pub enum PublicIp {
+    /// Not requested. Looking it up contacts an outside service, so it only happens on request.
+    Unknown
+    Loading
+    Known(std.sys.IpAddr)
+    Failed(str)
+}
+
+pub struct Overview {
+    pub hostname: str = ""
+    /// All interfaces, primary first, then up hardware, then the rest.
+    pub adapters: Vec<Adapter> = []
+    /// Index into `adapters` of the physical interface carrying the IPv4 default route (the network "you are
+    /// on"). When that route runs through a VPN/overlay, the physical adapter underneath; never a VPN. A virtual
+    /// switch / bridge that holds the LAN (Hyper-V external switch) when no physical adapter has a gateway.
+    pub primary: Option<u64> = .None
+    /// None = no Wi‑Fi hardware at all.
+    pub wifi: Option<WifiStatus> = .None
+    pub gateway_mac: Option<[u8; 6]> = .None
+    pub gateway_vendor: Option<str> = .None
+    /// When the round-trip times below were last measured.
+    pub pinged: Option<os.Instant> = .None
+    /// Rounds of pings in a row, without a longer break: the histories may go back to long before that.
+    pub ping_run: u64 = 0
+    /// Latest round-trip times in ms (None = timed out / not measured yet).
+    pub gateway_ms: Option<f32> = .None
+    pub dns_ms: Option<f32> = .None
+    pub internet_ms: Option<f32> = .None
+    /// RTT histories, ms; NaN marks a timeout.
+    pub gateway_hist: Vec<f32> = []
+    pub internet_hist: Vec<f32> = []
+    /// Primary adapter throughput history, bytes/s.
+    pub rx_hist: Vec<f32> = []
+    pub tx_hist: Vec<f32> = []
+    pub public_ip: PublicIp = .Unknown
+    pub updated: Option<os.Instant> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn Overview.primary_adapter(o: Overview) -> Option<view Adapter> {
+    if o.primary is .Some(i) { o.adapters.get_view(i) } else { .None }
+}
+
+// ------------------------------------------------------------------ devices
+
+@derive(Copy, Eq, Show, Hash)
+pub enum DeviceKind { ThisPc, Router, Computer, Phone, Tablet, Tv, Speaker, Printer, Camera, Console, Nas, Iot, Unknown }
+
+pub fn DeviceKind.label(k: DeviceKind) -> str {
+    match k {
+        .ThisPc => "This PC"
+        .Router => "Router"
+        .Computer => "Computer"
+        .Phone => "Phone"
+        .Tablet => "Tablet"
+        .Tv => "TV & streaming"
+        .Speaker => "Speaker"
+        .Printer => "Printer"
+        .Camera => "Camera"
+        .Console => "Game console"
+        .Nas => "Storage (NAS)"
+        .Iot => "Smart home"
+        .Unknown => "Device"
+    }
+}
+
+@derive(Eq, Show)
+pub struct OpenPort {
+    pub port: u16
+    /// "http", "ssh", "smb"… ("" when unknown).
+    pub service: str = ""
+    /// First line the service volunteered (SSH version, HTTP Server header…).
+    pub banner: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PortScan {
+    NotScanned
+    Running { done: u16, total: u16 }
+    /// Unix seconds.
+    Done { at: u64 }
+}
+
+@derive(Eq, Show)
+pub struct UpnpInfo {
+    pub friendly_name: Option<str> = .None
+    pub manufacturer: Option<str> = .None
+    pub model: Option<str> = .None
+    /// e.g. "urn:schemas-upnp-org:device:MediaRenderer:1".
+    pub device_type: Option<str> = .None
+}
+
+pub struct Device {
+    /// Stable identity: lowercase MAC "aa:bb:cc:dd:ee:ff", or "ip:192.168.1.20" when the MAC is unknown.
+    pub key: str = ""
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.UNSPECIFIED
+    pub mac: Option<[u8; 6]> = .None
+    pub vendor: Option<str> = .None
+    /// Private (locally administered) MAC: the vendor can't be known.
+    pub randomized_mac: bool = false
+    /// Reverse DNS name.
+    pub hostname: Option<str> = .None
+    /// mDNS / Bonjour name, e.g. "Living-Room.local".
+    pub mdns: Option<str> = .None
+    pub netbios: Option<str> = .None
+    pub upnp: Option<UpnpInfo> = .None
+    /// Advertised services: mDNS service types ("_airplay._tcp") and SSDP device types.
+    pub services: Vec<str> = []
+    /// Name the user gave the device (persisted).
+    pub custom_name: Option<str> = .None
+    /// Name an earlier scan discovered (persisted), shown when this scan hears no name.
+    pub remembered: Option<str> = .None
+    pub kind: DeviceKind = .Unknown
+    pub is_gateway: bool = false
+    pub is_self: bool = false
+    pub online: bool = false
+    pub rtt_ms: Option<f32> = .None
+    pub ttl: Option<u8> = .None
+    /// "Windows", "Linux / Unix", "Apple", "Network device"…
+    pub os_hint: Option<str> = .None
+    /// Evidence for the next classification, not shown: the model in mDNS TXT records ("AppleTV11,1",
+    /// "Chromecast Ultra", "HP LaserJet …") and SSDP's SERVER header ("Linux/4.9 UPnP/1.0 Sonos/63.2").
+    pub model_hint: Option<str> = .None
+    pub server_hint: Option<str> = .None
+    /// Unix seconds (persisted across runs).
+    pub first_seen: u64 = 0
+    pub last_seen: u64 = 0
+    /// Never seen on this network before this session.
+    pub is_new: bool = false
+    pub ports: Vec<OpenPort> = []
+    pub port_scan: PortScan = .NotScanned
+    /// Live RTT while the device is selected (ms; NaN = timeout).
+    pub ping_hist: Vec<f32> = []
+}
+
+/// Trim a discovered name: whitespace, trailing dots and a .local suffix; None when nothing is left.
+priv fn clean_name(s: Option<str>) -> Option<str> {
+    let .Some(raw) = s else { return .None }
+    let t = util.trim(raw).to_owned()
+    while t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with(".local") { t = t[0..t.len() - 6].clone() }
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Best human name: custom > discovered (mDNS > UPnP > NetBIOS > DNS) > remembered > vendor > IP.
+pub fn Device.display_name(d: Device) -> str {
+    if clean_name(d.custom_name) is .Some(n) { return n }
+    if d.discovered_name() is .Some(n) { return n }
+    if clean_name(d.remembered) is .Some(n) { return n }
+    if d.vendor is .Some(v) { return "$v device" }
+    d.ip.text()
+}
+
+/// The best name this scan heard from the device itself (no user name, memory or vendor fallback).
+pub fn Device.discovered_name(d: Device) -> Option<str> {
+    if d.is_self {
+        let own = if d.netbios is .Some(_) { clean_name(d.netbios) } else { clean_name(d.hostname) }
+        if own is .Some(_) { return own }
+    }
+    let mdns = clean_name(d.mdns)
+    if mdns is .Some(_) { return mdns }
+    if d.upnp is .Some(u) {
+        let friendly = clean_name(u.friendly_name)
+        if friendly is .Some(_) { return friendly }
+    }
+    let netbios = clean_name(d.netbios)
+    if netbios is .Some(_) { return netbios }
+    if clean_name(d.hostname) is .Some(h) {
+        // Strip the search domain: "printer.lan" -> "printer", but keep dotted IPs-as-names whole.
+        if (try std.sys.IpAddr.parse(h)).is_err() { return h.split(".").get_cloned(0) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScanPhase {
+    Idle
+    /// Finding who is on the network (ARP / ping).
+    Discovering
+    /// Asking each device who it is (names, services, quick port probe).
+    Identifying
+    Done
+}
+
+pub struct DeviceTable {
+    pub devices: Vec<Device> = []
+    /// Network address and prefix scanned, e.g. (192.168.0.0, 22).
+    pub subnet: Option<(std.sys.Ipv4Addr, u8)> = .None
+    /// Friendly name of the adapter the scan ran on.
+    pub interface: Option<str> = .None
+    pub phase: ScanPhase = .Idle
+    /// 0..=1 while scanning.
+    pub progress: f32 = 0.0
+    pub hosts_total: u32 = 0
+    pub started: Option<os.Instant> = .None
+    /// Unix seconds of the last completed scan.
+    pub finished: Option<u64> = .None
+    /// e.g. "This network has 65,534 addresses; scanned the 1,024 nearest this PC".
+    pub note: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn DeviceTable.scanning(t: DeviceTable) -> bool { t.phase is .Discovering | .Identifying }
+
+pub fn DeviceTable.online(t: DeviceTable) -> u64 {
+    let n: u64 = 0
+    for d in t.devices { if d.online { n += 1 } }
+    n
+}
+
+// ------------------------------------------------------------------ connections
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Proto { Tcp, Udp }
+
+pub fn Proto.label(p: Proto) -> str { match p { .Tcp => "TCP", .Udp => "UDP" } }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum TcpState { Listen, SynSent, SynReceived, Established, FinWait1, FinWait2, CloseWait, Closing, LastAck, TimeWait, DeleteTcb, Closed, Unknown }
+
+pub fn TcpState.label(s: TcpState) -> str {
+    match s {
+        .Listen => "Listening"
+        .SynSent => "Connecting"
+        .SynReceived => "Accepting"
+        .Established => "Established"
+        .FinWait1 | .FinWait2 => "Closing"
+        .CloseWait => "Close wait"
+        .Closing => "Closing"
+        .LastAck => "Last ACK"
+        .TimeWait => "Time wait"
+        .DeleteTcb => "Deleting"
+        .Closed => "Closed"
+        .Unknown => "Unknown"
+    }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Scope {
+    /// 127.0.0.0/8, ::1.
+    Loopback
+    /// Private, link-local or on a local subnet.
+    Lan
+    Internet
+    /// Listening on all addresses / no remote end.
+    Any
+}
+
+pub fn Scope.label(s: Scope) -> str {
+    match s { .Loopback => "This PC", .Lan => "Local network", .Internet => "Internet", .Any => "Any" }
+}
+
+pub struct Conn {
+    pub proto: Proto
+    pub local: std.sys.SocketAddr
+    /// None for UDP endpoints and listening TCP sockets.
+    pub remote: Option<std.sys.SocketAddr> = .None
+    /// None for UDP.
+    pub state: Option<TcpState> = .None
+    pub pid: u32 = 0
+    pub scope: Scope = .Any
+    /// Reverse DNS of the remote address, filled in asynchronously.
+    pub remote_host: Option<str> = .None
+}
+
+pub struct ConnTable {
+    pub conns: Vec<Conn> = []
+    pub updated: Option<os.Instant> = .None
+    pub error: Option<str> = .None
+}
+
+/// Everything the Network tab shows, as the UI keeps it between frames.
+pub struct NetView {
+    pub overview: Overview = Overview {}
+    pub devices: DeviceTable = DeviceTable {}
+    pub conns: ConnTable = ConnTable {}
+    pub wifi: WifiScan = WifiScan {}
+    /// Which version of each part this is (see `NetHub.sync`).
+    pub gens: [u64; 4] = [0; 4]
+}

@@ -1,0 +1,153 @@
+/// The hub's space analyzer: scans, and moving what they found to the Recycle Bin. Port of that part of
+/// `src/storage/mod.rs`.
+namespace storage
+
+priv fn with_scanned<R>(h: StorHub, body: (mut Scanned) -> R from { body }) -> R needs { os.Host } { h.scanned.with<Scanned, R>(body) }
+
+pub fn StorHub.is_analyzing(h: StorHub) -> bool needs { os.Host } { with(h) { mut s => s.space.scanning } }
+
+/// Analyze a folder or drive root (e.g. "C:\\"). Replaces the previous result when done.
+pub fn StorHub.analyze(h: StorHub, root: str) needs { os.Host } {
+    let now = os.now()
+    let expected = with(h) { mut s =>
+        if s.space.scanning { Option<u64>.None } else {
+            let expected = used_of(s.drives, root)
+            s.space.scanning = true
+            s.space.target = .Some(root.clone())
+            s.space.started = .Some(now)
+            s.space.progress = SpaceProgress { expected_bytes: expected }
+            s.space.error = .None
+            space_changed(mut s)
+            Option.Some(expected)
+        }
+    }
+    let .Some(n) = expected else { return }
+    h.cancel.set(false)
+    start(h, "analyze", .Analyze(root.clone(), n))
+}
+
+/// Bytes in use on the volume whose root this is. 0 if it is a folder, or unknown.
+priv fn used_of(d: Drives, root: str) -> u64 {
+    if root.len() > 3 { return 0 }
+    let r = std.text.ascii_upper_str(root)
+    for v in d.volumes { if r.starts_with(std.text.ascii_upper_str(v.root)) { return v.used() } }
+    0
+}
+
+priv fn run_analyzer(h: StorHub, root: str, expected: u64) needs { os.Host } {
+    let res = storage.analyzer.scan(root, expected, { move p => show_progress(h, move p) }, h.cancel)
+    match move res {
+        .Ok(tree) => install(h, move tree)
+        .Err(e) => with(h) { mut s =>
+            s.space.scanning = false
+            s.space.error = .Some(e.clone())
+            space_changed(mut s)
+        }
+    }
+    h.waker.wake()
+}
+
+priv fn show_progress(h: StorHub, move p: SpaceProgress) needs { os.Host } {
+    with(h) { mut s =>
+        s.space.progress = std.mem.replace(mut p, SpaceProgress {})
+        space_changed(mut s)
+    }
+    h.waker.wake()
+}
+
+/// Puts a finished scan in the place of the last one.
+priv fn install(h: StorHub, move tree: SpaceTree) needs { os.Host } {
+    with_scanned(h) { mut t =>
+        // The old tree is freed at the end of `install`, when nobody waits for it.
+        std.mem.swap(mut t.tree, mut tree)
+        t.have = true
+        t.version += 1
+        t.scan += 1
+        with(h) { mut s =>
+            s.space.scanning = false
+            s.space.tree = .Some(t.version)
+            s.space.scan = t.scan
+            space_changed(mut s)
+        }
+    }
+}
+
+pub fn StorHub.cancel_analyze(h: StorHub) needs { os.Host } { h.cancel.set(true) }
+
+/// Lends the analyzed tree. None if there is none. Workers that change it wait meanwhile, so don't recycle from
+/// inside `body`: that would wait for itself.
+pub fn StorHub.with_tree<R>(h: StorHub, body: SpaceTree -> R from { body }) -> Option<R> needs { os.Host } {
+    with_scanned(h) { mut t => if t.have { .Some(body(t.tree)) } else { .None } }
+}
+
+/// The analyzed tree as something to pass on: a service can't take a closure, but it can hand out this.
+@derive(Copy)
+pub struct TreeLoan { priv scanned: os.Global }
+
+/// For the lab and tests: a tree without a hub.
+pub fn TreeLoan.new(move tree: SpaceTree) -> TreeLoan needs { os.Host } { TreeLoan { scanned: os.Global.new<Scanned>(Scanned { tree: move tree, have: true }) } }
+pub fn StorHub.loan(h: StorHub) -> TreeLoan { TreeLoan { scanned: h.scanned } }
+pub fn TreeLoan.with<R>(l: TreeLoan, body: SpaceTree -> R from { body }) -> Option<R> needs { os.Host } {
+    l.scanned.with<Scanned, Option<R>>({ mut t => if t.have { .Some(body(t.tree)) } else { .None } })
+}
+
+/// The same with the scan it belongs to, for `recycle_now`.
+pub fn StorHub.with_scan<R>(h: StorHub, body: (SpaceTree, u64) -> R from { body }) -> Option<R> needs { os.Host } {
+    with_scanned(h) { mut t => if t.have { .Some(body(t.tree, t.scan)) } else { .None } }
+}
+
+/// What the user picked in the tree.
+priv enum Pick {
+    Nothing
+    Outdated
+    /// Scan, path, name.
+    Node(u64, str, str)
+}
+
+/// Move an analyzed file or folder to the Recycle Bin, then update the tree. `seen` is the tree the user
+/// picked `id` from (`SpaceState.tree`): ids belong to one scan, so the request is dropped if a newer scan
+/// replaced it.
+pub fn StorHub.recycle_node(h: StorHub, seen: u64, id: u32) needs { os.Host } {
+    match with_scanned(h, { mut t => pick_of(t, seen, id) }) {
+        .Nothing => {}
+        .Outdated => notify(h, "The scan was just updated — select the item again.", true)
+        .Node(scan, path, name) => start(h, "recycle", .Recycle(scan, id, path.clone(), name.clone()))
+    }
+}
+
+priv fn pick_of(t: Scanned, seen: u64, id: u32) -> Pick {
+    if !t.have { return .Nothing }
+    if t.version != seen { return .Outdated }
+    let .Some(n) = t.tree.node(id) else { return .Nothing }
+    if n.kind is .SmallFiles || id == ROOT || n.removed { return .Nothing }
+    .Node(t.scan, t.tree.path(id), n.name.clone())
+}
+
+/// Moves node `id` of scan `scan`, at `path`, to the Recycle Bin and takes it out of the tree. Blocks until it
+/// is done. Frees no space, so it isn't counted in `freed` (emptying the bin is).
+pub fn StorHub.recycle_now(h: StorHub, scan: u64, id: u32, path: str) -> Result<(), str> needs { os.Host } {
+    h.bin.read()
+    let res = storage.actions.recycle([path.clone()])
+    h.bin.end_read()
+    if res is .Ok(_) { remove_from_tree(h, scan, id) }
+    res
+}
+
+/// Mark `id` removed in the current tree if it still comes from scan `scan`. Recycles can finish in any order:
+/// each edits the newest tree, one at a time, so none is lost.
+priv fn remove_from_tree(h: StorHub, scan: u64, id: u32) needs { os.Host } {
+    let removed = with_scanned(h) { mut t =>
+        // A new scan replaced it (its ids mean other files), or gone already (e.g. its folder was recycled first).
+        let there = t.have && t.scan == scan && if t.tree.node(id) is .Some(n) { !n.removed } else { false }
+        if there {
+            storage.analyzer.remove(mut t.tree, id)
+            t.version += 1
+            with(h) { mut s =>
+                s.space.tree = .Some(t.version)
+                space_changed(mut s)
+            }
+        }
+        there
+    }
+    if removed { h.waker.wake() }
+}

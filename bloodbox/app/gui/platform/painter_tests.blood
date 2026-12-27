@@ -1,0 +1,24 @@
+namespace gui.platform
+
+test "clip rectangles round like egui_glow" {
+    // Half a pixel goes away from zero.
+    assert scissor(gui.ltrb(10.5, 20.5, 30.5, 40.5), 1.0, 100, 100) == [11i32, 59, 20, 20]
+    assert scissor(gui.ltrb(10.0, 20.0, 30.0, 40.0), 1.25, 100, 100) == [13i32, 50, 25, 25]
+    // Everything is the whole window, nothing is nothing.
+    assert scissor(gui.EVERYTHING, 1.5, 640, 480) == [0i32, 0, 640, 480]
+    assert scissor(gui.NOTHING, 1.0, 640, 480) == [640i32, 0, 0, 0]
+    assert scissor(gui.ltrb(-5.0, -5.0, 700.0, 1.0), 1.0, 640, 480) == [0i32, 479, 640, 1]
+}
+
+test "OpenGL versions" {
+    assert gl_version("3.3.0 NVIDIA 566.36") == (3, 3)
+    assert gl_version("4.6.0 - Build 31.0.101.2115") == (4, 6)
+    assert gl_version("2.1") == (2, 1)
+    assert gl_version("1.1.0") == (1, 1)
+    assert gl_version("") == (0, 0)
+}
+
+test "a big picture goes to the card in strips" {
+    assert strip(16384, 64) == 4 && strip(16384, 3) == 3
+    assert strip(16, 16) == 16 && strip(100_000, 5) == 1 && strip(0, 0) == 0
+}

@@ -1,0 +1,668 @@
+/// The program for AI apps: a local MCP server (modelcontextprotocol.io) that lets the user's own AI use what the
+/// window shows and does. It runs only while the program is open, only on this PC, and the user stays in charge:
+/// reading is free, and anything that changes the PC is asked first unless they chose otherwise.
+/// Port of src/mcp/mod.rs (its types are in `model.blood`, its file in `prefs.blood`, a call in `call.blood`, the
+/// made-up data in `demo.blood`).
+///
+/// - `server` listens on 127.0.0.1 and checks who is asking; `bridge` is `Bloodbox.exe --mcp`, the small stand-in
+///   that AI apps start and that passes their messages on.
+/// - `rpc` speaks the protocol, both the current stateless revision and the older ones with a handshake.
+/// - `tool` and `tools` are what the AI can do; `guide` is what it is told about it.
+/// - `McpHub` holds the user's choices, the requests waiting for an answer and the activity list. The window keeps
+///   its own copy, brought up to date by `McpHub.sync`.
+namespace mcp
+
+// All in seconds.
+/// How long a call waits for the user before it says "still waiting" (some AI apps give up after 30 s).
+const ASK_WAIT: f64 = 25.0
+/// A request nobody answers goes away after this.
+const ASK_LIFE: f64 = 300.0
+/// The outcome of a request is kept this long for the AI to collect.
+const ANSWER_LIFE: f64 = 900.0
+/// Asking again for what the user just declined is answered for them within this.
+const NO_MEANS_NO: f64 = 120.0
+/// How often a waiting call looks whether its app has hung up.
+const LOOK_UP: f64 = 0.25
+
+const MAX_WAITING: u64 = 5
+const LOG_LEN: u64 = 200
+const MAX_CLIENTS: u64 = 12
+/// Calls at once, over all AI apps; and per second, with some room for bursts.
+const MAX_RUNNING: u32 = 16
+const RATE: f64 = 20.0
+const BURST: f64 = 60.0
+
+/// What is done once a request is allowed. Plain data, so it can wait: it is carried out on a thread of its own, long
+/// after the call that asked may have returned.
+pub enum Act {
+    /// A tool's own (see `mcp/tools.blood`).
+    Tool(mcp.tools.Act)
+    /// Nothing at all, for made-up requests and tests: takes `secs`, then says `done` or fails with `trouble`.
+    Pretend { done: str, secs: f64 = 0.0, trouble: Option<str> = .None }
+}
+
+pub enum AskState { Waiting(Act), Running, Done(Result<mcp.tool.Output, str>), Declined, Expired }
+
+pub struct AskSlot {
+    id: u64
+    client: str
+    program: Option<str>
+    tool: str
+    /// What was asked for (see `Args.same`).
+    what: str
+    at: os.Instant
+    /// The activity line about it.
+    entry: u64
+    state: AskState
+}
+
+/// What the user declined lately.
+pub struct Refusal { client: str, tool: str, what: str, at: os.Instant }
+
+pub struct State {
+    prefs: Prefs
+    view: McpView
+    asks: Vec<AskSlot> = []
+    declined: Vec<Refusal> = []
+    ui: Vec<UiCmd> = []
+    notices: Vec<(str, bool)> = []
+    window: WindowState = WindowState {}
+    next: u64 = 1
+    /// Calls left in the bucket, and when it was last filled.
+    bucket: f64 = BURST
+    filled: os.Instant
+    /// Bumped to make the server look at the choices again.
+    epoch: u64 = 1
+    /// The server's thread has been started (it stays, asleep, when AI access is switched off).
+    serving: bool = false
+    /// Pictures of the window that a call waits for, and those that have come.
+    shots: Vec<(u64, Option<Result<Vec<u8>, str>>)> = []
+}
+
+/// The AI server and everything about it. A plain copy: hand it to every thread that needs it.
+@derive(Copy)
+pub struct McpHub {
+    priv state: os.Global
+    /// One save at a time, each of the newest choices.
+    priv disk: os.Global
+    /// Rung whenever a request is answered or done, and when a picture has come.
+    priv bell: os.Bell
+    /// The threads that do what was allowed.
+    priv crew: os.Crew
+    /// Wakes the server's thread: somebody knocked, or the user switched it on or off.
+    priv door: os.Signal
+    /// The AI page is on screen: draw every change right away.
+    priv seen: os.Flag
+    priv waker: os.Waker
+    pub back: Backend
+    /// Nothing is served or saved (tests and screenshots of the app).
+    priv quiet: bool
+    priv ask_wait: f64
+}
+
+pub fn McpHub.with<R>(h: McpHub, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }
+
+/// Draws a change: right away with `now`, otherwise only if the AI page is on screen.
+pub fn McpHub.draw(h: McpHub, now: bool) needs { os.Host } { if now || h.seen.is_set() { h.waker.wake() } }
+
+/// Starts serving AI apps, unless the user switched that off. (Automated runs of the app, which set the
+/// GLASSBOX_OFFSCREEN or GLASSBOX_SNAPSHOT test hooks, don't serve or save anything unless they also say where, with
+/// GLASSBOX_MCP_DIR.)
+pub fn McpHub.new(waker: os.Waker, back: Backend) -> McpHub needs { os.Host } {
+    let hidden = os.env("GLASSBOX_OFFSCREEN") is .Some(_) || os.env("GLASSBOX_SNAPSHOT") is .Some(_)
+    let h = McpHub.quietly(waker, back, hidden && os.env("GLASSBOX_MCP_DIR") is .None)
+    h.start()
+    h
+}
+
+/// A hub whose server hasn't been started; a `quiet` one never will be.
+pub fn McpHub.quietly(waker: os.Waker, back: Backend, quiet: bool) -> McpHub needs { os.Host } {
+    let saved: Option<Prefs> = if quiet { .None } else { Prefs.load() }
+    // Also what was taken over from the Rust app is saved: from now on both go their own way.
+    let ours = quiet || (saved is .Some(_) && Prefs.have_own())
+    let prefs = saved.take() ?? Prefs.fresh()
+    if !ours { prefs.save() }
+    let on = prefs.on && !quiet
+    let view = McpView { on, status: if on { .Starting } else { .Off }, access: prefs.access, admin: back.admin, gen: 1 }
+    McpHub {
+        state: os.Global.new<State>(State { prefs: move prefs, view: move view, filled: os.now() })
+        disk: os.Global.new<u64>(0), bell: os.Bell.new(), crew: os.Crew.new<Job>(), door: os.Signal.new(), seen: os.Flag.new(), waker, back, quiet, ask_wait: ASK_WAIT
+    }
+}
+
+/// Starts the server's thread if it is needed and isn't there yet, and tells it to look at the choices again.
+pub fn McpHub.start(h: McpHub) needs { os.Host } {
+    if h.quiet { return }
+    let first = h.with() { mut s =>
+        let first = s.view.on && !s.serving
+        if first { s.serving = true }
+        first
+    }
+    if first {
+        let ok = os.launched(std.sys.Thread.spawn(mcp.server.Desk.new(h), os.small("${brand.ID}-mcp")) { move d => mcp.server.serve(d) })
+        if !ok { h.with() { mut s => s.serving = false } }
+    } else { h.door.set() }
+}
+
+// ------------------------------------------------------------------ for the window
+
+/// Brings the window's own copy up to date. Costs next to nothing while nothing changes: call it every frame.
+pub fn McpHub.sync(h: McpHub, mut view: McpView) needs { os.Host } {
+    let gen = view.gen
+    let news: Option<McpView> = h.with() { mut s => if s.view.gen == gen { .None } else { .Some(s.view.clone()) } }
+    if news is .Some(v) { view = move v }
+}
+
+/// A copy of everything there is to show.
+pub fn McpHub.view(h: McpHub) -> McpView needs { os.Host } { h.with() { mut s => s.view.clone() } }
+
+/// Call every frame: whether the AI page is on screen, and what the window shows.
+pub fn McpHub.frame(h: McpHub, ai_page: bool, move window: WindowState) needs { os.Host } {
+    if h.seen.is_set() != ai_page { h.seen.set(ai_page) }
+    let now = os.now()
+    let expired = h.with() { mut s =>
+        if s.window != window { s.window = window.clone() }
+        expire(mut s, now)
+    }
+    if expired { h.bell.ring() }
+}
+
+/// What AI apps asked the window to do since the last call, in order.
+pub fn McpHub.take_ui(h: McpHub) -> Vec<UiCmd> needs { os.Host } { h.with() { mut s => std.mem.replace(mut s.ui, []) } }
+
+/// Messages for the user (text, is it an error) since the last call.
+pub fn McpHub.take_notices(h: McpHub) -> Vec<(str, bool)> needs { os.Host } { h.with() { mut s => std.mem.replace(mut s.notices, []) } }
+
+pub fn McpHub.set_on(h: McpHub, on: bool) needs { os.Host } {
+    h.with() { mut s =>
+        s.prefs.on = on
+        s.view.on = on
+        s.view.status = if on { .Starting } else { .Off }
+        if !on {
+            s.view.running = 0
+            drop_waiting(mut s)
+        }
+        s.epoch += 1
+        s.view.gen += 1
+    }
+    h.keep()
+    h.draw(true)
+    h.bell.ring()
+    h.start()
+}
+
+pub fn McpHub.set_access(h: McpHub, access: Access) needs { os.Host } {
+    h.with() { mut s =>
+        s.prefs.access = access
+        s.view.access = access
+        // "Look only" means it from now on: what was allowed for this session, and what is still waiting.
+        if access == .Look {
+            s.view.grants.clear()
+            drop_waiting(mut s)
+        }
+        s.view.gen += 1
+    }
+    h.keep()
+    h.draw(true)
+    h.bell.ring()
+}
+
+/// Everything still waiting for an answer is declined.
+priv fn drop_waiting(mut s: State) {
+    for i in 0..s.asks.len() {
+        if s.asks[i].state is .Waiting(_) { settle(mut s, s.asks[i].id, .Declined, .Declined) }
+    }
+}
+
+pub fn McpHub.revoke(h: McpHub, g: Grant) needs { os.Host } {
+    h.with() { mut s =>
+        s.view.grants.retain({ x => x != g })
+        s.view.gen += 1
+    }
+    h.draw(true)
+}
+
+pub fn McpHub.clear_log(h: McpHub) needs { os.Host } {
+    h.with() { mut s =>
+        s.view.log.retain({ e => e.outcome == .Running })
+        s.view.gen += 1
+    }
+    h.draw(true)
+}
+
+/// The address and key for AI apps that connect by themselves instead of through the bridge.
+pub fn McpHub.address(h: McpHub) -> (str, str) needs { os.Host } {
+    h.with() { mut s =>
+        let port = if s.view.status is .On { port: p } { p } else { s.prefs.port }
+        ("http://127.0.0.1:$port/mcp", s.prefs.key.clone())
+    }
+}
+
+/// Makes a new key: apps set up with the old one can't connect any more (the bridge reads the new one).
+pub fn McpHub.new_key(h: McpHub) needs { os.Host } {
+    let key = random_hex(24)
+    h.with() { mut s =>
+        s.prefs.key = key.clone()
+        s.view.gen += 1
+    }
+    h.keep()
+    h.draw(true)
+}
+
+/// Saves the choices as they are now.
+pub fn McpHub.keep(h: McpHub) needs { os.Host } {
+    if h.quiet { return }
+    h.disk.with<u64, ()>() { mut saves =>
+        let p = h.with() { mut s => s.prefs.clone() }
+        p.save()
+        saves += 1
+    }
+}
+
+/// The user's answer to a request.
+pub fn McpHub.answer(h: McpHub, id: u64, a: Answer) needs { os.Host } {
+    let now = os.now()
+    let act = h.with() { mut s => decide(mut s, id, a, now) }
+    h.draw(true)
+    h.bell.ring()
+    if act is .Some(act) { h.carry_out(id, move act, .None) }
+}
+
+/// Takes the answer down. What was allowed comes back, to be carried out.
+priv fn decide(mut s: State, id: u64, a: Answer, now: os.Instant) -> Option<Act> {
+    let i = find_ask(s, id) ?? s.asks.len()
+    if i == s.asks.len() || !(s.asks[i].state is .Waiting(_)) { return .None }
+    s.view.gen += 1
+    if a == .Deny {
+        s.declined.push(Refusal { client: s.asks[i].client.clone(), tool: s.asks[i].tool.clone(), what: s.asks[i].what.clone(), at: now })
+        settle(mut s, id, .Declined, .Declined)
+        return .None
+    }
+    let .Waiting(act) = move std.mem.replace(mut s.asks[i].state, AskState.Running) else { return .None }
+    s.view.requests.retain({ r => r.id != id })
+    if a == .Always && !s.view.admin {
+        let tool = s.asks[i].tool.clone()
+        let what = if mcp.tools.find(tool) is .Some(t) { t.title.clone() } else { tool.clone() }
+        let g = Grant { client: s.asks[i].client.clone(), program: s.asks[i].program.clone(), tool: move tool, what: move what }
+        if !s.view.grants.contains(g) { s.view.grants.push(move g) }
+    }
+    .Some(move act)
+}
+
+priv fn find_ask(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.asks.len() { if s.asks[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Something allowed, on its way to be done.
+struct Job { hub: McpHub, id: u64, act: Act, tell: Option<(str, str)> }
+
+/// Does what was allowed as request `id`, on a thread of the crew: it may take longer than the app that asked for it
+/// waits. `tell` (app, title): nobody was asked, so a message says what happened.
+pub fn McpHub.carry_out(h: McpHub, id: u64, move act: Act, move tell: Option<(str, str)>) needs { os.Host } {
+    let .Some(job) = h.crew.give(Job { hub: h, id, act: move act, tell: move tell }) else { return }
+    if os.launched(std.sys.Thread.spawn(move job, os.named("${brand.ID}-mcp-act")) { move j => work(move j) }) { return }
+    let why = "Windows is too busy to start this. Try again in a minute."
+    h.with() { mut s =>
+        settle(mut s, id, .Done(.Err(why.clone())), .Failed(why.clone()))
+        s.view.gen += 1
+    }
+    h.draw(true)
+    h.bell.ring()
+}
+
+priv fn work(move j: Job) needs { os.Host } {
+    let h = j.hub
+    while true { j.run(); j = h.crew.next<Job>() }
+}
+
+priv fn Job.run(move j: Job) needs { os.Host } {
+    let Job { hub: h, id, act, tell } = move j
+    let reply = perform(move act, h)
+    if tell is .Some((client, title)) && reply is .Ok(out) {
+        let done = if out.data.str_at("done") is .Some(d) { plain(d, 140) } else { plain(title, 140) }
+        h.notice("$client: $done", false)
+    }
+    let outcome = outcome_of(reply)
+    let kept: Option<Result<mcp.tool.Output, str>> = .Some(move reply)
+    h.with() { mut s =>
+        settle(mut s, id, .Done(kept.take() ?? .Err("")), outcome.clone())
+        s.view.gen += 1
+    }
+    h.draw(true)
+    h.bell.ring()
+}
+
+priv fn perform(move act: Act, h: McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match move act {
+        .Tool(a) => mcp.tools.perform(move a, h)
+        .Pretend { done, secs, trouble } => {
+            if secs > 0.0 { os.sleep_ms((secs * 1000.0).to_u64()) }
+            if trouble is .Some(why) { .Err(move why) } else { mcp.tool.ok(.Obj([("done", .Str(move done))])) }
+        }
+    }
+}
+
+priv fn outcome_of(reply: Result<mcp.tool.Output, str>) -> Outcome {
+    match reply {
+        .Ok(_) => .Done
+        .Err(e) => .Failed(plain(e, 160))
+    }
+}
+
+/// Ends a request with `state` and says so in the activity list.
+priv fn settle(mut s: State, id: u64, move state: AskState, move outcome: Outcome) {
+    let i = find_ask(s, id) ?? s.asks.len()
+    if i == s.asks.len() { return }
+    s.asks[i].state = move state
+    let entry = s.asks[i].entry
+    s.view.requests.retain({ r => r.id != id })
+    for k in 0..s.view.log.len() {
+        if s.view.log[k].id == entry {
+            s.view.log[k].outcome = move outcome
+            break
+        }
+    }
+}
+
+/// Lets go of requests nobody answered and of outcomes nobody collected. True if a request ran out of time: the bell
+/// has to ring then.
+priv fn expire(mut s: State, now: os.Instant) -> bool {
+    if s.asks.is_empty() && s.declined.is_empty() { return false }
+    let any = false
+    for i in 0..s.asks.len() {
+        if s.asks[i].state is .Waiting(_) && now.since(s.asks[i].at) >= ASK_LIFE {
+            any = true
+            settle(mut s, s.asks[i].id, .Expired, .Failed("Nobody answered in time."))
+        }
+    }
+    s.asks.retain({ a => a.state is .Waiting(_) || a.state is .Running || now.since(a.at) < ANSWER_LIFE })
+    s.declined.retain({ d => now.since(d.at) < NO_MEANS_NO })
+    if any { s.view.gen += 1 }
+    any
+}
+
+// ------------------------------------------------------------------ for the server
+
+/// Does the user want AI apps served, and for which choices (see `State.epoch`)?
+pub fn McpHub.wanted(h: McpHub) -> (bool, u64) needs { os.Host } { h.with() { mut s => (s.view.on, s.epoch) } }
+
+pub fn McpHub.epoch(h: McpHub) -> u64 needs { os.Host } { h.with() { mut s => s.epoch } }
+pub fn McpHub.key(h: McpHub) -> str needs { os.Host } { h.with() { mut s => s.prefs.key.clone() } }
+pub fn McpHub.last_port(h: McpHub) -> u16 needs { os.Host } { h.with() { mut s => s.prefs.port } }
+
+/// Says how the server for `epoch` is doing. Nothing happens if the user has changed their mind since.
+pub fn McpHub.set_status(h: McpHub, epoch: u64, move status: Status) needs { os.Host } {
+    let news = h.with() { mut s =>
+        let news = s.epoch == epoch && s.view.status != status
+        if news {
+            s.view.status = status.clone()
+            s.view.gen += 1
+        }
+        news
+    }
+    if news { h.waker.wake() }
+}
+
+/// Remembers the port in use, for the bridge and for the next start.
+pub fn McpHub.set_port(h: McpHub, port: u16) needs { os.Host } {
+    let news = h.with() { mut s =>
+        let news = s.prefs.port != port
+        s.prefs.port = port
+        news
+    }
+    if news { h.keep() }
+}
+
+pub fn McpHub.notice(h: McpHub, text: str, error: bool) needs { os.Host } {
+    h.with() { mut s => s.notices.push((text.clone(), error)) }
+    h.draw(true)
+}
+
+/// Runs a tool for an AI app: checks the user's choices, keeps the activity list, limits the pace.
+pub fn McpHub.call(h: McpHub, move from: Caller, move t: mcp.tool.Tool, args: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let kind = t.run
+    h.call_as(move from, move t, args, { cx => mcp.tools.run(kind, cx, args) })
+}
+
+/// `call` with the tool's work given (tests have their own).
+pub fn McpHub.call_as(h: McpHub, move from: Caller, move t: mcp.tool.Tool, args: mcp.tool.Args, work: (Ctx) -> Result<mcp.tool.Output, str>) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let start = h.starts(from, t, args)
+    if start.refused is .Some(why) { return .Err(why.clone()) }
+    let id = start.id
+    let reason: Option<str> = if args.text("reason") is .Some(r) { .Some(plain(r, 220)) } else { .None }
+    let reply = work(Ctx { hub: h, back: h.back, from: move from, tool: move t, what: args.same(), entry: id, reason: move reason })
+    h.ends(id, outcome_of(reply))
+    reply
+}
+
+/// May the tool run? Notes the call.
+pub fn McpHub.starts(h: McpHub, from: Caller, t: mcp.tool.Tool, args: mcp.tool.Args) -> Start needs { os.Host } {
+    let say = t.doing
+    let doing = plain(say(args), 120)
+    let now = os.now()
+    let unix = os.unix_now()
+    let start = h.with() { mut s => begin(mut s, from, t, doing, now, unix) }
+    h.draw(start.new)
+    if start.expired { h.bell.ring() }
+    start
+}
+
+/// Notes how the call with activity line `id` ended.
+pub fn McpHub.ends(h: McpHub, id: u64, outcome: Outcome) needs { os.Host } {
+    let end = os.now()
+    h.with() { mut s =>
+        s.view.running = s.view.running.saturating_sub(1)
+        s.view.last_call = .Some(end)
+        s.view.gen += 1
+        // A request that is still open (or was declined) has its own say about the line.
+        if s.asks.any({ a => a.entry == id }) { return }
+        for k in 0..s.view.log.len() {
+            if s.view.log[k].id != id { continue }
+            if s.view.log[k].outcome == .Running { s.view.log[k].outcome = outcome.clone() }
+            break
+        }
+    }
+    h.draw(false)
+}
+
+/// How a call begins: `id` is its activity line, unless it is `refused`.
+pub struct Start { id: u64 = 0, refused: Option<str> = .None, new: bool = false, expired: bool = false }
+
+/// The first half of `call`: may the tool run?
+priv fn begin(mut s: State, from: Caller, t: mcp.tool.Tool, doing: str, now: os.Instant, unix: u64) -> Start {
+    let out = Start { expired: expire(mut s, now) }
+    out.new = greet(mut s, from, now)
+    s.view.gen += 1
+    if out.new { s.notices.push(("${from.name} is using ${brand.NAME}", false)) }
+    // The pace: a bucket that refills steadily.
+    s.bucket = std.f64.min(s.bucket + now.since(s.filled) * RATE, BURST)
+    s.filled = now
+    if s.bucket < 1.0 || s.view.running >= MAX_RUNNING {
+        out.refused = .Some("${brand.NAME} is getting too many calls at once. Wait a moment, then go on one call at a time.")
+        return out
+    }
+    s.bucket -= 1.0
+
+    let blocked = s.view.access == .Look && t.risk != .Look
+    let id = s.next
+    s.next += 1
+    out.id = id
+    s.view.last_call = .Some(now)
+    let outcome: Outcome = if blocked { .Blocked } else { .Running }
+    // The same look again right after itself (an AI keeping an eye on something) stays one line.
+    let again = t.risk == .Look && s.view.log.len() > 0 && s.view.log[0].client == from.name && s.view.log[0].text == doing && s.view.log[0].outcome == .Done
+    if again {
+        s.view.log[0].id = id
+        s.view.log[0].at = unix
+        s.view.log[0].times += 1
+        s.view.log[0].outcome = move outcome
+    } else {
+        put_first(mut s.view.log, Entry { id, at: unix, client: from.name.clone(), text: doing.clone(), risk: t.risk, outcome: move outcome })
+    }
+    while s.view.log.len() > LOG_LEN { let _ = s.view.log.try_pop() }
+    if blocked {
+        out.refused = .Some("The user set ${brand.NAME} to \"${Access.Look.label()}\" for AI apps, so ${t.name} isn't available. Tell them what you wanted to do; they can do it themselves or change the setting on ${brand.NAME}'s AI page.")
+        return out
+    }
+    s.view.running += 1
+    out
+}
+
+priv fn put_first<T>(mut v: Vec<T>, move x: T) { let _ = try v.insert(0, move x) }
+
+/// Notes that an app is here. True the first time.
+priv fn greet(mut s: State, from: Caller, now: os.Instant) -> bool {
+    let calls: u32 = 0
+    let new = true
+    for i in 0..s.view.clients.len() {
+        if s.view.clients[i].name == from.name && s.view.clients[i].program == from.program {
+            calls = s.view.clients[i].calls
+            new = false
+            let _ = try s.view.clients.remove(i)
+            break
+        }
+    }
+    put_first(mut s.view.clients, Client { name: from.name.clone(), program: from.program.clone(), last: now, calls: calls.saturating_add(1) })
+    while s.view.clients.len() > MAX_CLIENTS { let _ = s.view.clients.try_pop() }
+    new
+}
+
+/// What came of putting a request to the user.
+enum Asked {
+    Refused(str)
+    /// It is on the user's screen.
+    Shown(u64)
+    /// They allowed it ahead.
+    Granted(u64, Act)
+}
+
+/// Asks the user, then does it. Returns when it is done or declined, or after `ask_wait` with "still waiting": then
+/// the request stays on screen, and `check_request` has the outcome.
+pub fn McpHub.ask(h: McpHub, cx: Ctx, move ask: Ask, move act: Act) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let now = os.now()
+    let title = plain(ask.title, 120)
+    let given: Option<(Ask, Act)> = .Some((move ask, move act))
+    let asked: Asked = h.with() { mut s => match move given.take() { .Some((ask, act)) => put_request(mut s, cx, title, move ask, move act, now), .None => Asked.Refused("") } }
+    h.draw(true)
+    let id = match move asked {
+        .Refused(why) => return .Err(move why)
+        .Granted(id, act) => {
+            h.carry_out(id, move act, .Some((cx.from.name.clone(), title.clone())))
+            id
+        }
+        .Shown(id) => {
+            // The taskbar button glows until the user comes to the window; nothing happens if they are there.
+            if h.back.hwnd != 0 { gui.flash_window(h.back.hwnd) }
+            id
+        }
+    }
+    h.await_answer(cx, id, h.ask_wait, true)
+}
+
+priv fn put_request(mut s: State, cx: Ctx, title: str, move ask: Ask, move act: Act, now: os.Instant) -> Asked {
+    let me = cx.from.name.clone()
+    let tool = cx.tool.name.clone()
+    s.view.gen += 1
+    // As administrator every single request is asked: "Always" was said to an app, but any program can start the
+    // bridge and call itself like one, and would get rights that Windows never gave it.
+    let granted = !s.view.admin && s.view.grants.any({ g => g.client == me && g.program == cx.from.program && g.tool == tool })
+    if granted || (s.view.access == .Full && !s.view.asks_anyway()) {
+        if s.asks.count({ a => a.state is .Running }) >= MAX_RUNNING.to_u64() {
+            return .Refused("${brand.NAME} is still busy with what was asked before. Wait for that with check_request.")
+        }
+        let id = s.next
+        s.next += 1
+        s.asks.push(slot(cx, id, now, .Running))
+        return .Granted(id, move act)
+    }
+    if s.declined.any({ d => d.client == me && d.tool == tool && d.what == cx.what && now.since(d.at) < NO_MEANS_NO }) { return .Refused(declined()) }
+    if s.asks.any({ a => a.client == me && a.tool == tool && a.what == cx.what && a.state is .Waiting(_) }) {
+        return .Refused("The user is already looking at this very request in ${brand.NAME}. Wait for their answer with check_request.")
+    }
+    if s.view.requests.len() >= MAX_WAITING {
+        return .Refused("$MAX_WAITING requests are already waiting for the user in ${brand.NAME}. Let them answer those first.")
+    }
+    let id = s.next
+    s.next += 1
+    s.asks.push(slot(cx, id, now, .Waiting(move act)))
+    let Ask { title: _, detail, items, cost, always } = move ask
+    s.view.requests.push(Request {
+        id, client: move me, program: cx.from.program.clone(), title: title.clone(), detail: plain(detail, 200), items: [plain(i, 260) for i in items]
+        reason: cx.reason.clone(), cost: move cost, always: always && !s.view.admin, at: now
+    })
+    .Shown(id)
+}
+
+priv fn slot(cx: Ctx, id: u64, at: os.Instant, move state: AskState) -> AskSlot {
+    AskSlot { id, client: cx.from.name.clone(), program: cx.from.program.clone(), tool: cx.tool.name.clone(), what: cx.what.clone(), at, entry: cx.entry, state: move state }
+}
+
+/// One look at a request: its outcome, or whether it still waits for the user.
+enum Look { Over(Result<mcp.tool.Output, str>), Open { waiting: bool } }
+
+/// Takes the outcome of request `id` out if there is one. (Another app's request is none of its business.)
+priv fn look_at(mut s: State, id: u64, client: str) -> Look {
+    let i = find_ask(s, id) ?? s.asks.len()
+    if i == s.asks.len() || s.asks[i].client != client { return .Over(.Err(UNKNOWN_REQUEST)) }
+    if s.asks[i].state is .Waiting(_) { return .Open { waiting: true } }
+    if s.asks[i].state is .Running { return .Open { waiting: false } }
+    let state = std.mem.replace(mut s.asks[i].state, AskState.Running)
+    let _ = try s.asks.remove(i)
+    match move state {
+        .Done(reply) => .Over(move reply)
+        .Expired => .Over(.Err("The user didn't answer in time, so nothing was done. Ask them in the chat before you try again."))
+        _ => .Over(.Err(declined()))
+    }
+}
+
+/// Waits for request `id`, at most `time` seconds. `mine`: the call that made the request is waiting; if its app hangs
+/// up, the request is withdrawn.
+pub fn McpHub.await_answer(h: McpHub, cx: Ctx, id: u64, time: f64, mine: bool) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let start = os.now()
+    let said = start
+    loop {
+        let seen = h.bell.count()
+        let now = os.now()
+        let expired = h.with() { mut s => expire(mut s, now) }
+        if expired { h.bell.ring() }
+        let look = h.with() { mut s => look_at(mut s, id, cx.from.name) }
+        let waiting = match move look {
+            .Over(reply) => return move reply
+            .Open { waiting } => waiting
+        }
+        if start.elapsed() >= time {
+            let status = if waiting { "waiting_for_user" } else { "running" }
+            let message = if waiting {
+                "${brand.NAME} is asking the user about this on their screen. Tell them to look at the ${brand.NAME} window, then call check_request with this request number."
+            } else { "It is still running. Call check_request with this request number for the outcome." }
+            return mcp.tool.ok(.Obj([("status", .Str(status.clone())), ("request", .Int(id.to_i64())), ("message", .Str(message.clone()))]))
+        }
+        if cx.gone() {
+            if mine && waiting {
+                h.with() { mut s =>
+                    settle(mut s, id, .Expired, .Failed("The app stopped asking."))
+                    s.view.gen += 1
+                }
+                h.draw(true)
+            }
+            return .Err("The app hung up.")
+        }
+        if said.elapsed() >= 5.0 {
+            said = os.now()
+            cx.progress(start.elapsed(), .None, if waiting { "Waiting for the user to answer in ${brand.NAME}" } else { "Working on it" })
+        }
+        h.bell.wait(seen, std.f64.min(LOOK_UP, time - start.elapsed() + 0.001))
+    }
+}
+
+/// The picture of the window that was asked for with number `id`.
+pub fn McpHub.deliver(h: McpHub, id: u64, move picture: Result<Vec<u8>, str>) needs { os.Host } {
+    let got: Option<Result<Vec<u8>, str>> = .Some(move picture)
+    // Nobody may be waiting any more; then it goes nowhere.
+    h.with() { mut s => for i in 0..s.shots.len() { if s.shots[i].0 == id { s.shots[i].1 = got.take(); break } } }
+    h.bell.ring()
+}
+
+priv fn declined() -> str { "The user said no to this in ${brand.NAME}. Don't try it again or look for a way around it; tell them it wasn't done and ask what they'd like instead." }
+const UNKNOWN_REQUEST: str = "There is no such request (any more). Its outcome may already have been collected."

@@ -1,0 +1,427 @@
+/// The second phase of a sweep: asks every device who it is, in all the ways there are at once. Port of
+/// `identify` in `src/net/scan.rs`.
+///
+/// One thread looks after every socket: it sleeps until a socket has something, a time limit is reached or it is
+/// time to show progress. Pings and name lookups have crews (see `crew.blood`).
+namespace net.scan
+
+/// Expected identification time in seconds (drives the progress bar between finished passes).
+priv const IDENTIFY_EXPECTED: f64 = 3.0
+/// Longest the sweep waits for reverse DNS; later answers still land in the table.
+priv const DNS_BUDGET: f64 = 3.0
+/// How long devices get to answer a direct NetBIOS or mDNS question.
+priv const ANSWER_WAIT: f64 = 1.2
+/// DNS-SD browse listening time, and how long to wait after asking a service type for its instances.
+priv const BROWSE: f64 = 1.5
+priv const INSTANCE_WAIT: f64 = 1.0
+/// SSDP listening time: devices answer within MX = 2 s.
+priv const SSDP_LISTEN: f64 = 2.2
+/// UPnP descriptions fetched at once, the longest wait for one step of it, for all of it, and the most to read.
+priv const FETCHES: u64 = 6
+priv const FETCH_STEP: f64 = 1.5
+priv const FETCH_ALL: f64 = 3.0
+priv const FETCH_CAP: u64 = 64 * 1024
+/// Most connect attempts the quick port probe makes in one sweep (~3 s at 48 in flight).
+priv const QUICK_PROBE_BUDGET: u64 = 480
+priv const DIALS: u64 = 48
+priv const DIAL_WAIT: f64 = 0.3
+/// Results are applied in batches so the table is written a few times a second, not once per answer.
+priv const FLUSH: f64 = 0.15
+/// The passes that count as one unit of progress each.
+priv const PASSES: u64 = 5
+priv const BROWSE_NAME: str = "_services._dns-sd._udp.local"
+
+/// A change to one device, waiting for the next flush.
+priv enum Edit {
+    Ping(net.probe.PingReply)
+    NetBios(str)
+    /// The answer to an mDNS reverse lookup.
+    HostName(str)
+    /// What DNS-SD said.
+    Bonjour { name: Option<str>, host: Option<str>, model: Option<str> }
+    Service(str)
+    Services(Vec<str>)
+    Server(str)
+    Upnp(net.UpnpInfo)
+    Port(u16)
+    /// All that are open of the ports probed on every device.
+    Ports(Vec<Open>)
+}
+
+/// A UDP question that is out. `s` is 0 when it is over.
+priv struct Ask { s: u64 = 0, until: os.Instant, waiting: Vec<std.sys.Ipv4Addr> = [] }
+
+priv fn Ask.sooner(a: Ask, due: os.Instant) -> os.Instant { if a.s != 0 { earlier(a.until, due) } else { due } }
+
+/// A connection attempt.
+@derive(Copy)
+priv struct Dial { s: u64, ip: std.sys.Ipv4Addr, port: u16, until: os.Instant }
+
+/// A UPnP description on its way.
+priv struct Fetch {
+    s: u64
+    ip: std.sys.Ipv4Addr
+    port: u16
+    path: str
+    open: bool = false
+    /// When this step takes too long, and when all of it does.
+    until: os.Instant
+    end: os.Instant
+    data: Vec<u8> = []
+}
+
+priv struct Study {
+    ips: Vec<std.sys.Ipv4Addr>
+    event: u64
+    started: os.Instant
+    edits: Vec<(std.sys.Ipv4Addr, Edit)> = []
+    /// Passes that are through.
+    passes: u64 = 0
+    buf: Vec<u8>
+
+    netbios: Ask
+    reverse: Ask
+
+    browse: Ask
+    /// Service types already asked for their instances.
+    asked: Vec<str> = []
+    seen: Vec<Seen> = []
+
+    ssdp: Ask
+    ssdp_over: bool = false
+    /// Who already said where its description is, and the device types each named.
+    located: Vec<std.sys.Ipv4Addr> = []
+    types: Vec<(std.sys.Ipv4Addr, str)> = []
+    places: Vec<(std.sys.Ipv4Addr, str)> = []
+    fetches: Vec<Fetch> = []
+
+    /// Ports to probe on every device, and the next (device, port) pair.
+    ports: u64
+    next_dial: u64 = 0
+    dials: Vec<Dial> = []
+    open: Vec<(std.sys.Ipv4Addr, u16)> = []
+    quick_over: bool = false
+}
+
+priv fn identify(r: Run, ips: Vec<std.sys.Ipv4Addr>) needs { os.Host } {
+    if ips.is_empty() { return }
+    let started = os.now()
+    let others = [ip for ip in ips if !r.self_ips.contains(ip)]
+    let names = start_crew(others, .Name, 8, r.sink, r.cancel, 0)
+    let pings = start_crew(others, .Ping, 1, r.sink, r.cancel, 0)
+    let event = os.Kernel.create_event(.None, 0, 0, .None)
+    let x = Study {
+        ips: ips.clone(), event, started, buf: Vec.filled(9000, 0u8)
+        browse: ask_types(r), ssdp: ask_upnp(r), netbios: ask_netbios(r, ips), reverse: ask_names(r, ips)
+        // Port-major order spreads each burst across devices; big networks get fewer ports per device.
+        ports: std.num.clamp(QUICK_PROBE_BUDGET / ips.len(), 6, net.ports.QUICK_LIST.len())
+    }
+    for a in [x.browse.s, x.ssdp.s, x.netbios.s, x.reverse.s] { if a == 0 { x.passes += 1 } else { listen(a, event) } }
+    x.ssdp_over = x.ssdp.s == 0
+
+    // Units: a ping and a reverse lookup per device, plus the protocol passes.
+    let units = ips.len() + others.len() + PASSES
+    let named: u64 = 0
+    let tick = os.now().plus(FLUSH)
+    while !r.cancel.is_set() {
+        let due = earlier(tick, x.step(r))
+        if os.now() < tick { wait_until(event, due); continue }
+        let (replies, pinged, pings_over) = collect(pings)
+        for a in replies { if a.ping is .Some(p) { x.edits.push((a.ip, .Ping(p))) } }
+        // Reverse DNS goes on without us so a slow resolver can't hold the scan; wait for it only so long.
+        let (_all, looked_up, names_over) = collect(names)
+        let in_time = started.elapsed() < DNS_BUDGET
+        if in_time { named = looked_up }
+        flush(r, mut x, (ips.len() - others.len() + pinged + named + x.passes).to_f32() / units.to_f32())
+        if x.passes == PASSES && pings_over && (names_over || !in_time || looked_up == others.len()) { break }
+        tick = os.now().plus(FLUSH)
+    }
+    x.end_browse()
+    flush(r, mut x, 1.0)
+    for s in [x.browse.s, x.ssdp.s, x.netbios.s, x.reverse.s] { if s != 0 { close_socket(s) } }
+    for d in x.dials { close_socket(d.s) }
+    for f in x.fetches { close_socket(f.s) }
+    let _ = os.Kernel.close(event)
+    let _ = part_with(move pings)
+    let _ = part_with(move names)
+}
+
+/// Everything that can be done without waiting. Returns when a time limit needs the next look.
+priv fn Study.step(mut x: Study, r: Run) -> os.Instant needs { os.Host } {
+    x.hear_netbios()
+    x.hear_names()
+    x.hear_types(r)
+    x.hear_upnp()
+    x.fetch(r)
+    x.dial_ports()
+    let due = x.netbios.sooner(x.reverse.sooner(x.browse.sooner(x.ssdp.sooner(os.now().plus(1.0)))))
+    for f in x.fetches { due = earlier(due, f.until) }
+    for d in x.dials { due = earlier(due, d.until) }
+    due
+}
+
+/// Is this question's time up? Then it is over.
+priv fn Study.closes(mut x: Study, a: Ask) -> bool needs { os.Host } {
+    if a.s == 0 || !(a.waiting.is_empty() || os.now() >= a.until) { return false }
+    close_socket(a.s)
+    true
+}
+
+/// Datagrams handled in one go, so a chatty device can't keep the others waiting.
+priv const BATCH: u64 = 64
+
+// ------------------------------------------------------------------ NetBIOS and mDNS reverse lookups
+
+/// NetBIOS node status (UDP 137) to every device from one socket.
+priv fn ask_netbios(r: Run, ips: Vec<std.sys.Ipv4Addr>) -> Ask needs { os.Host } {
+    let s = udp_on(r.t.local_ip, .None)
+    if s != 0 { for i in 0..ips.len() { let _ = send_to(s, proto.netbios_query((0x4700 + i).to_u16()), ips[i], 137) } }
+    Ask { s, until: os.now().plus(ANSWER_WAIT), waiting: ips.clone() }
+}
+
+/// mDNS reverse lookup ("x.x.x.x.in-addr.arpa" PTR) sent unicast to each device's port 5353.
+/// The ephemeral source port makes it a legacy query, so the device answers us directly.
+priv fn ask_names(r: Run, ips: Vec<std.sys.Ipv4Addr>) -> Ask needs { os.Host } {
+    let s = udp_on(r.t.local_ip, .None)
+    if s != 0 {
+        for i in 0..ips.len() { let _ = send_to(s, proto.dns_query((0x6d00 + i).to_u16(), [proto.reverse_name(ips[i])]), ips[i], proto.MDNS_PORT) }
+    }
+    Ask { s, until: os.now().plus(ANSWER_WAIT), waiting: ips.clone() }
+}
+
+/// True if `ip` was in `list`.
+priv fn strike(mut list: Vec<std.sys.Ipv4Addr>, ip: std.sys.Ipv4Addr) -> bool {
+    for i in 0..list.len() { if list[i] == ip { let _ = try list.remove(i); return true } }
+    false
+}
+
+priv fn Study.hear_netbios(mut x: Study) needs { os.Host } {
+    if x.netbios.s == 0 { return }
+    for _i in 0..BATCH {
+        let .Some((from, n)) = receive(x.netbios.s, mut x.buf) else { break }
+        if strike(mut x.netbios.waiting, from) && proto.netbios_name(x.buf.view_of()[0..n]) is .Some(name) { x.edits.push((from, .NetBios(name))) }
+    }
+    if x.closes(x.netbios) { x.netbios.s = 0; x.passes += 1 }
+}
+
+priv fn Study.hear_names(mut x: Study) needs { os.Host } {
+    if x.reverse.s == 0 { return }
+    for _i in 0..BATCH {
+        let .Some((from, n)) = receive(x.reverse.s, mut x.buf) else { break }
+        if !x.ips.contains(from) { continue }
+        let mine = proto.reverse_name(from)
+        for rec in proto.dns_records(x.buf.view_of()[0..n]) ?? [] {
+            let .Ptr(target) = rec.data else { continue }
+            if !std.text.eq_ignore_ascii_case(proto.join(rec.name), mine) { continue }
+            let host = proto.join(target)
+            if clean_host(host) is .None { continue }
+            let _ = strike(mut x.reverse.waiting, from)
+            x.edits.push((from, .HostName(host)))
+        }
+    }
+    if x.closes(x.reverse) { x.reverse.s = 0; x.passes += 1 }
+}
+
+// ------------------------------------------------------------------ DNS-SD
+
+/// One DNS-SD browse for the service types each device offers. Each new type is asked for its instances
+/// right away; those carry friendly names, models and host names.
+priv fn ask_types(r: Run) -> Ask needs { os.Host } { ask_all(r, 255, proto.dns_query(0, [BROWSE_NAME]), proto.MDNS_GROUP, proto.MDNS_PORT, BROWSE) }
+
+/// Asks a multicast group.
+priv fn ask_all(r: Run, ttl: i32, query: [u8], group: std.sys.Ipv4Addr, port: u16, secs: f64) -> Ask needs { os.Host } {
+    let s = udp_on(r.t.local_ip, .Some(ttl))
+    if s != 0 && !send_to(s, query, group, port) { close_socket(s); s = 0 }
+    // It has all its time: nobody knows how many will answer.
+    Ask { s, until: os.now().plus(secs), waiting: [group] }
+}
+
+priv fn Study.hear_types(mut x: Study, r: Run) needs { os.Host } {
+    if x.browse.s == 0 { return }
+    for _i in 0..BATCH {
+        let .Some((from, n)) = receive(x.browse.s, mut x.buf) else { break }
+        let recs = proto.dns_records(x.buf.view_of()[0..n]) ?? []
+        let (offers, fresh): (Vec<str>, Vec<str>) = ([], [])
+        for rec in recs {
+            let .Ptr(target) = rec.data else { continue }
+            if !std.text.eq_ignore_ascii_case(proto.join(rec.name), BROWSE_NAME) { continue }
+            let .Some(ty) = service_type(target) else { continue }
+            if x.asked.len() < 32 && !x.asked.contains(ty) { x.asked.push(ty.clone()); fresh.push("$ty.local") }
+            offers.push(ty)
+        }
+        if !offers.is_empty() && x.ips.contains(from) { x.edits.push((from, .Services(offers))) }
+        let i: u64 = 0
+        while i < fresh.len() {
+            let to = std.num.min(i + 8, fresh.len())
+            if send_to(x.browse.s, proto.dns_query(0, fresh.view_of()[i..to]), proto.MDNS_GROUP, proto.MDNS_PORT) {
+                let until = os.now().plus(INSTANCE_WAIT)
+                if x.browse.until < until { x.browse.until = until }
+            }
+            i = to
+        }
+        collect_instances(recs, from, x.ips, mut x.seen)
+    }
+    if x.closes(x.browse) { x.browse.s = 0; x.passes += 1; x.end_browse() }
+}
+
+priv fn Study.end_browse(mut x: Study) {
+    for s in x.seen { x.edits.push((s.ip, .Bonjour { name: s.name.clone(), host: s.host.clone(), model: s.model.clone() })) }
+    x.seen.clear()
+}
+
+// ------------------------------------------------------------------ SSDP and UPnP descriptions
+
+/// One SSDP M-SEARCH. Each responder's UPnP description is fetched as soon as its LOCATION arrives.
+priv fn ask_upnp(r: Run) -> Ask needs { os.Host } { ask_all(r, 2, proto.ssdp_search(), proto.SSDP_GROUP, proto.SSDP_PORT, SSDP_LISTEN) }
+
+priv fn Study.hear_upnp(mut x: Study) needs { os.Host } {
+    if x.ssdp.s == 0 { return }
+    for _i in 0..BATCH {
+        let .Some((from, n)) = receive(x.ssdp.s, mut x.buf) else { break }
+        if !x.ips.contains(from) { continue }
+        let .Some(reply) = proto.ssdp_parse(x.buf.view_of()[0..n]) else { continue }
+        if reply.location is .Some(at) && !x.located.contains(from) {
+            x.located.push(from)
+            x.places.push((from, at))
+        }
+        if reply.st is .Some(st) && std.text.ascii_lower_str(st).contains(":device:") && !named_type(x.types, from, st) {
+            x.types.push((from, st.clone()))
+            x.edits.push((from, .Service(st)))
+        }
+        if reply.server is .Some(server) { x.edits.push((from, .Server(server))) }
+    }
+    if x.closes(x.ssdp) { x.ssdp.s = 0 }
+}
+
+priv fn named_type(all: Vec<(std.sys.Ipv4Addr, str)>, ip: std.sys.Ipv4Addr, ty: str) -> bool {
+    for (a, t) in all { if a == ip && t == ty { return true } }
+    false
+}
+
+/// Moves every description along: starts waiting ones, sends the request once connected, reads.
+priv fn Study.fetch(mut x: Study, r: Run) needs { os.Host } {
+    if x.ssdp_over { return }
+    for f in mut x.fetches {
+        if advance(mut f, mut x.buf) {
+            close_socket(f.s)
+            f.s = 0
+            if described(f) is .Some(info) {
+                if info.device_type.clone() is .Some(ty) { x.edits.push((f.ip, .Service(ty))) }
+                x.edits.push((f.ip, .Upnp(info.clone())))
+            }
+        }
+    }
+    x.fetches.retain() { f => f.s != 0 }
+    while x.fetches.len() < FETCHES && (try x.places.remove(0)).ok() is .Some(place) {
+        // Only from the responding device itself.
+        let (ip, url) = place
+        let .Some((host, port, path)) = proto.parse_http_url(url) else { continue }
+        if host != ip || !in_subnet(r, host) { continue }
+        let s = dial(host, port, x.event)
+        if s != 0 { x.fetches.push(Fetch { s, ip, port, path, until: os.now().plus(FETCH_STEP), end: os.now().plus(FETCH_ALL) }) }
+    }
+    if x.ssdp.s == 0 && x.fetches.is_empty() { x.ssdp_over = true; x.passes += 1 }
+}
+
+/// True when this fetch is through, for better or worse (then `data` is empty).
+priv fn advance(mut f: Fetch, mut buf: Vec<u8>) -> bool needs { os.Host } {
+    if !f.open {
+        match dialed(f.s) {
+            .Waiting => return os.now() >= f.until
+            .Failed => return true
+            .Open => {}
+        }
+        if !say(f.s, proto.http_request(f.ip, f.port, f.path)) { return true }
+        f.open = true
+        f.until = earlier(os.now().plus(FETCH_STEP), f.end)
+    }
+    while true {
+        match hear(f.s, mut buf) {
+            .Nothing => return os.now() >= f.until
+            .Closed => return true
+            .Bytes(n) => {
+                f.data.push_bytes(buf.view_of()[0..std.num.min(n, FETCH_CAP - f.data.len())])
+                if f.data.len() == FETCH_CAP { return true }
+                // Still talking when all of its time is up: a trickle that never ends.
+                if os.now() >= f.end { f.data.clear(); return true }
+                f.until = earlier(os.now().plus(FETCH_STEP), f.end)
+            }
+        }
+    }
+    true
+}
+
+priv fn described(f: Fetch) -> Option<net.UpnpInfo> {
+    let info = proto.upnp_info(proto.http_body(f.data)?)?
+    if info.friendly_name is .Some(n) { info.friendly_name = clean_upnp_name(n, f.ip) }
+    .Some(info)
+}
+
+// ------------------------------------------------------------------ a few telltale ports
+
+/// Connect probe of a few telltale ports on every device.
+priv fn Study.dial_ports(mut x: Study) needs { os.Host } {
+    if x.quick_over { return }
+    for d in mut x.dials {
+        let done = match dialed(d.s) {
+            .Open => { x.open.push((d.ip, d.port)); x.edits.push((d.ip, .Port(d.port))); true }
+            .Failed => true
+            .Waiting => os.now() >= d.until
+        }
+        if done { close_socket(d.s); d.s = 0 }
+    }
+    x.dials.retain() { d => d.s != 0 }
+    let n = x.ips.len()
+    while x.dials.len() < DIALS && x.next_dial < n * x.ports {
+        let (ip, port) = (x.ips[x.next_dial % n], net.ports.QUICK_LIST[x.next_dial / n])
+        x.next_dial += 1
+        let s = dial(ip, port, x.event)
+        if s != 0 { x.dials.push(Dial { s, ip, port, until: os.now().plus(DIAL_WAIT) }) }
+    }
+    if !x.dials.is_empty() { return }
+    x.quick_over = true
+    x.passes += 1
+    // Authoritative for the probed ports: drop ones a previous scan saw open that are closed now.
+    for ip in x.ips { x.edits.push((ip, .Ports([Open { port: o.1 } for o in x.open if o.0 == ip]))) }
+}
+
+// ------------------------------------------------------------------ into the table
+
+/// Apply queued changes and move the progress bar: finished work (`done`, 0 to 1) and elapsed time against the
+/// expected duration, half and half, so it keeps moving between finished passes.
+priv fn flush(r: Run, mut x: Study, done: f32) needs { os.Host } {
+    let by_time = std.f32.min(x.started.elapsed().to_f32() / IDENTIFY_EXPECTED.to_f32(), 1.0)
+    let f = std.f32.min(0.5 * std.f32.min(done, 1.0) + 0.5 * by_time, 0.97)
+    let p = DISCOVERY_SHARE + (1.0 - DISCOVERY_SHARE) * f
+    r.sink.with() { mut tab =>
+        let touched: Vec<u64> = []
+        for (ip, edit) in x.edits {
+            let .Some(i) = online_at(tab, ip) else { continue }
+            change(mut tab.devices[i], edit, net.ports.QUICK_LIST[0..x.ports])
+            if !touched.contains(i) { touched.push(i) }
+        }
+        for i in touched { classify.apply(mut tab.devices[i]) }
+        tab.progress = std.f32.max(tab.progress, p)
+    }
+    x.edits.clear()
+}
+
+priv fn change(mut d: net.Device, e: Edit, probed: [u16]) {
+    match e {
+        .Ping(p) => { d.rtt_ms = .Some(p.rtt_ms); d.ttl = .Some(p.ttl) }
+        .NetBios(name) => { d.netbios = .Some(name.clone()) }
+        // A friendly Bonjour name from DNS-SD may already be there; keep it.
+        .HostName(host) => if (d.mdns ?? ".local").ends_with(".local") { d.mdns = .Some(host.clone()) }
+        .Bonjour { name, host, model } => {
+            if model is .Some(_) { d.model_hint = model.clone() }
+            // Friendly Bonjour names beat host names ("John's MacBook Pro" vs "Johns-MacBook-Pro.local").
+            if name is .Some(_) { d.mdns = name.clone() } else if d.mdns is .None { d.mdns = host.clone() }
+        }
+        .Service(s) => merge_services(mut d.services, [s.clone()])
+        .Services(all) => merge_services(mut d.services, all)
+        .Server(s) => if d.server_hint is .None { d.server_hint = .Some(s.clone()) }
+        .Upnp(info) => { d.upnp = .Some(info.clone()) }
+        .Port(port) => merge_ports(mut d, [Open { port }], [])
+        .Ports(open) => merge_ports(mut d, open, probed)
+    }
+}

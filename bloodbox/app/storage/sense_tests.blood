@@ -1,0 +1,119 @@
+/// Tests of `sense.blood`.
+namespace storage.sense
+
+priv fn raw(user: [(str, u32)], policy: [(str, u32)]) -> Raw { Raw { user: user.to_vec(), policy: policy.to_vec() } }
+
+/// The values of a PC on which Settings shows: on, when space is low, temporary files on, Recycle Bin 30 days,
+/// Downloads never, cloud 30 days.
+priv const TYPICAL: [(str, u32); 10] = [("01", 1), ("2048", 0), ("04", 1), ("08", 1), ("256", 30), ("32", 0), ("512", 0), ("02", 1), ("128", 30), ("1024", 1)]
+
+test "interprets a typical PC" {
+    let s = interpret(raw(TYPICAL, []))
+    assert s.available && !s.managed && s.enabled && s.delete_temp_files
+    assert (s.cadence_days, s.recycle_bin_days, s.downloads_days, s.cloud_days) == (0, 30, 0, 30)
+}
+
+test "switches and defaults" {
+    // Switch off ⇒ never, whatever the days say.
+    let s = interpret(raw([("08", 0), ("256", 60), ("32", 1), ("512", 14)], []))
+    assert (s.recycle_bin_days, s.downloads_days) == (0, 14)
+    // Nothing configured: Windows' defaults.
+    let s = interpret(raw([], []))
+    assert !s.enabled && s.delete_temp_files
+    assert (s.cadence_days, s.recycle_bin_days, s.downloads_days, s.cloud_days) == (0, 30, 0, 0)
+}
+
+test "policies override" {
+    let s = interpret(raw(TYPICAL, [(POL_ALLOW, 1), (POL_CADENCE, 7), (POL_DOWNLOADS, 60), (POL_TEMP, 0)]))
+    assert s.managed && s.enabled && !s.delete_temp_files
+    assert (s.cadence_days, s.downloads_days, s.recycle_bin_days) == (7, 60, 30)
+    // Disabled globally: off, and the other policies don't apply.
+    let s = interpret(raw(TYPICAL, [(POL_ALLOW, 0), (POL_CADENCE, 1)]))
+    assert s.managed && !s.enabled
+    assert s.cadence_days == 0
+    // A single threshold policy also makes it managed.
+    let s = interpret(raw(TYPICAL, [(POL_RECYCLE, 0)]))
+    assert s.managed && s.enabled
+    assert s.recycle_bin_days == 0
+}
+
+test "an unreadable registry says so" {
+    let r = raw([], [])
+    r.error = .Some(5)
+    let s = interpret(r)
+    assert !s.available && s.error == .Some("Storage Sense settings couldn't be read (error 5).")
+}
+
+test "writes only changes" {
+    let cur = interpret(raw(TYPICAL, []))
+    assert changes(cur, cur) == ([], [])
+    let new = cur.clone()
+    new.recycle_bin_days = 0
+    new.cadence_days = 7
+    new.cloud_days = 60
+    let (top, cloud) = changes(cur, new)
+    assert top == [("2048", 7), ("08", 0), ("256", 0), ("02", 1), ("128", 60)]
+    assert cloud == [("02", 1), ("128", 60)]
+}
+
+/// A value changed in Windows Settings after the app read the settings is never written back.
+test "writes only the user's edit" {
+    // The app read Downloads = 30 days; the user then set it to Never in Settings.
+    let base = interpret(raw([("01", 1), ("04", 1), ("32", 1), ("512", 30), ("08", 1), ("256", 30)], []))
+    let fresh = interpret(raw([("01", 1), ("04", 1), ("32", 0), ("512", 0), ("08", 1), ("256", 60)], []))
+    assert (base.downloads_days, fresh.downloads_days) == (30, 0)
+    // Back in the app (stale copy on screen) the user turns temporary-file cleanup off.
+    let new = base.clone()
+    new.delete_temp_files = false
+    let want = rebase(fresh, base, new)
+    assert changes(fresh, want) == ([("04", 0)], [])
+    assert (want.downloads_days, want.recycle_bin_days) == (0, 60)
+    // Unchanged settings write nothing, whatever the registry holds now.
+    assert changes(fresh, rebase(fresh, base, base)) == ([], [])
+    // An edit that matches the registry already writes nothing either.
+    let new = base.clone()
+    new.recycle_bin_days = 60
+    assert changes(fresh, rebase(fresh, base, new)) == ([], [])
+    // Several queued edits on the same base are all applied, and only they are.
+    let new = base.clone()
+    new.cadence_days = 7
+    new.cloud_days = 14
+    let (top, cloud) = changes(fresh, rebase(fresh, base, new))
+    assert top == [("2048", 7), ("02", 1), ("128", 14)]
+    assert cloud == [("02", 1), ("128", 14)]
+}
+
+/// The read-back check looks only at the values that were written.
+test "kept checks written values only" {
+    let cur = interpret(raw(TYPICAL, []))
+    let want = cur.clone()
+    want.delete_temp_files = false
+    // Written value kept, another one changed meanwhile by Settings: still kept.
+    let after = want.clone()
+    after.downloads_days = 14
+    assert rebase(after, cur, want) == after
+    // Written value not kept.
+    assert rebase(cur, cur, want) != cur
+}
+
+/// The values the app may write that exist now.
+priv fn existing() -> Vec<(str, u32)> needs { os.Host } {
+    let out: Vec<(str, u32)> = []
+    for n in USER_VALUES { if get_dword(os.HKEY_CURRENT_USER, USER_KEY, n) is .Ok(.Some(v)) { out.push((n.clone(), v)) } }
+    out
+}
+
+@skip("writes the real Storage Sense values back, unchanged: only when the user asks for it")
+test "identical round trip" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert read_raw().error is .None
+        // The public API with unchanged settings writes nothing.
+        let s = read()
+        assert write(s, s) is .Ok(_)
+        // Write back exactly the top-level values that exist.
+        let before = existing()
+        assert write_values(USER_KEY, before) is .Ok(_)
+        assert existing() == before
+        assert read() == s
+    } }
+}

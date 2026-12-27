@@ -1,0 +1,209 @@
+namespace gpuui.overview
+
+/// The lab's GPUs `t` seconds in.
+priv fn demo(t: f32, scenario: str) -> gpu.GpuView needs { os.Host } { gpu.demo_view(t, scenario, os.Instant { ns: 5 }) }
+priv fn missing() -> Vec<f32> { Vec.filled(gpu.HIST, std.f32.NAN) }
+priv fn stats_of(g: gpu.Gpu) -> Vec<Stat> { let s = stat_list(g); s.of[0..s.n].to_vec() }
+
+test "stat cards adapt to what is reported" { provide { std.Unsafe } { provide { os.Host } {
+    let v = demo(2.0, "")
+    assert stats_of(v.gpus[0]) == [.Memory, .Temp, .Power, .Clocks]
+    // An integrated GPU without sensors still gets a full row, ending with the explanation.
+    assert stats_of(v.gpus[1]) == [.Memory, .OtherMemory, .Video, .NoSensors]
+    // Only a temperature: the row is filled with the other memory and video.
+    let g = v.gpus[0].clone()
+    g.sensors = gpu.Sensors { temp_c: .Some(50.0) }
+    g.power_hist = missing()
+    assert stats_of(g) == [.Memory, .Temp, .OtherMemory, .Video]
+    // Nothing but memory.
+    g.sensors.temp_c = .None
+    g.temp_hist = missing()
+    g.engines.clear()
+    g.shared_total = .None
+    assert stats_of(g) == [.Memory, .NoSensors]
+} } }
+
+test "engine tiles balance their rows" {
+    assert tile_grid(500.0, 5) == (3, 2)
+    // 4 + 1 reads worse than 3 + 2.
+    assert tile_grid(700.0, 5) == (3, 2)
+    assert tile_grid(160.0, 5) == (1, 5)
+    assert tile_grid(900.0, 3) == (3, 1)
+    assert tile_grid(900.0, 0) == (1, 1)
+    assert tile_grid(330.0, 4) == (2, 2)
+    assert tile_grid(-40.0, 4) == (1, 4)
+}
+
+test "engine tiles fill spare height" {
+    // Five engines in a tall half-width panel: two wide columns (the last tile spans the row).
+    let t = tile_fill(496.0, 300.0, 5) ?? Tiles { cols: 0, rows: 0, h: 0.0 }
+    assert t.cols == 2 && t.rows == 3 && std.f32.abs(3.0 * t.h + 2.0 * TILE_GAP - 300.0) < 1.0
+    // Three engines fill the height in two rows instead of one short row.
+    let t = tile_fill(496.0, 300.0, 3) ?? Tiles { cols: 0, rows: 0, h: 0.0 }
+    assert t.cols == 2 && t.rows == 2
+    // A short, wide panel keeps one row; tiles never pass the height cap.
+    assert tile_fill(900.0, 140.0, 3) == .Some(Tiles { cols: 3, rows: 1, h: 140.0 })
+    assert tile_fill(900.0, 400.0, 1) == .Some(Tiles { cols: 1, rows: 1, h: TILE_FILL_MAX })
+    // Nothing fits: too short for even one row.
+    assert tile_fill(496.0, 40.0, 5) is .None
+    // The last row's tiles share its width.
+    let c = gui.ltrb(0.0, 0.0, 500.0, 300.0)
+    assert tile_rect(c, 4, 5, 2, 90.0).width() == 500.0
+    assert tile_rect(c, 3, 5, 2, 90.0).width() == 245.0 && tile_rect(c, 3, 5, 2, 90.0).min.x == 255.0
+}
+
+test "details leave out what is unknown" { provide { std.Unsafe } { provide { os.Host } {
+    let v = demo(0.0, "")
+    let (driver, hardware) = (Rows {}, Rows {})
+    // The rows of another GPU before them leave nothing behind.
+    detail_rows(v.gpus[0], mut driver, mut hardware)
+    detail_rows(v.gpus[1], mut driver, mut hardware)
+    let keys = [k.key.clone() for k in shown(driver)]
+    for k in shown(hardware) { keys.push(k.key.clone()) }
+    assert keys.contains("Driver version") && keys.contains("Shared memory")
+    for k in ["Core clock", "Fan", "Power draw", "Power limit", "PCIe link", "Vendor driver", "Temperature"] { assert !keys.contains(k) }
+    for k in shown(driver) { if k.key == "Sensors" { assert k.val == "None reported" && !k.copy } }
+    let text = summary(v.gpus[0])
+    assert text.starts_with("GPU: NVIDIA GeForce RTX 4080\n")
+    assert text.contains("PCIe link: PCIe 4.0 x16\n")
+    assert text.contains("Driver date: October 21, 2026\n")
+    assert text.contains("Temperature: ") && text.contains("Engines: 3D ") && !text.contains("·")
+} } }
+
+test "activity words" { provide { std.Unsafe } { provide { os.Host } {
+    let g = demo(0.0, "").gpus[0].clone()
+    let s = ""
+    g.util = std.f32.NAN
+    let _ = activity(g, mut s)
+    assert s == "Measuring…"
+    g.util = 0.5
+    for e in mut g.engines { e.util = 0.2 }
+    let _ = activity(g, mut s)
+    assert s == "Idle"
+    g.util = 40.0
+    g.engines[0].util = 40.0
+    let _ = activity(g, mut s)
+    assert s == "In use · 3D"
+} } }
+
+test "why clocks are held back" { provide { std.Unsafe } { provide { os.Host } {
+    let g = demo(0.0, "").gpus[0].clone()
+    let l = Lines {}
+    g.sensors.throttle = ["Idle", "", "Power limit", "Temperature"]
+    throttle_line(g, mut l)
+    assert l.n == 2 && l.of[0] == "Held back by power limit, temperature" && l.of[1] == "Clocks held back"
+    g.sensors.throttle = ["idle"]
+    g.sensors.pstate = .Some(0)
+    clear_lines(mut l)
+    throttle_line(g, mut l)
+    assert l.n == 2 && l.of[0] == "P0 · full performance"
+    g.sensors.pstate = .Some(8)
+    clear_lines(mut l)
+    throttle_line(g, mut l)
+    assert l.n == 1 && l.of[0] == "Power state P8"
+    g.sensors.pstate = .None
+    clear_lines(mut l)
+    throttle_line(g, mut l)
+    assert l.n == 0
+} } }
+
+/// The page in a window for tests.
+priv struct Lab { ui: gui.Ui, input: gui.Input, frame: gui.Frame = gui.Frame {}, out: gui.Output = gui.Output {}, st: State, cx: pages.Cx = pages.Cx {} }
+
+priv fn lab(w: f32, h: f32) -> Lab needs { os.Host } { Lab { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h) }, st: State.new() } }
+
+priv fn Lab.draw(mut l: Lab, v: gpu.GpuView) {
+    l.input.time += 0.016666666666666666
+    l.ui.begin_frame(mut l.input)
+    let screen = l.input.screen
+    let at = pages.places(gui.ltrb(16.0, 54.0, screen.max.x - 16.0, screen.max.y - 16.0), 220.0)
+    toolbar(mut l.ui, at.right, mut l.st, v, mut l.cx)
+    body(mut l.ui, at.body, mut l.st, v, mut l.cx)
+    l.ui.end_frame(mut l.frame, mut l.out)
+}
+
+test "every scenario at every size" { provide { std.Unsafe } { provide { os.Host } {
+    for (w, h) in [(780.0f32, 520.0f32), (1200.0, 780.0), (2200.0, 1200.0), (300.0, 200.0), (60.0, 60.0)] {
+        for name in ["", "one", "three", "long", "error", "reading", "nogpu", "nan", "idle", "measuring", "noprocs"] {
+            let l = lab(w, h)
+            for i in 0..4u64 {
+                let v = demo(i.to_f32() * 7.0, name)
+                if v.gpus.len() > 0 { l.st.sel = .Some(v.gpus[i % v.gpus.len()].key) }
+                l.draw(v)
+                assert l.ui.unbalanced == 0 && (l.frame.calls.len() > 0 || w < 100.0)
+            }
+        }
+    }
+} } }
+
+test "a driver that says impossible things" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab(900.0, 700.0)
+    for odd in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -5.0e30, 5.0e30] {
+        let v = demo(1.0, "")
+        for g in mut v.gpus {
+            g.util = odd
+            g.util_hist = [odd, 5.0, odd, -3.0, 5000.0]
+            g.temp_hist = [odd, 5.0, odd]
+            g.power_hist = [1.0, odd]
+            g.mem_hist = [odd]
+            g.dedicated_used = .Some(std.u64.MAX)
+            g.shared_used = .Some(std.u64.MAX)
+            g.shared_total = .Some(1)
+            g.driver_date = .Some("Ünknown-9-99")
+            for e in mut g.engines { e.util = odd; e.name = ""; e.hist = [odd, odd] }
+            g.sensors = gpu.Sensors {
+                temp_c: .Some(odd), power_w: .Some(odd), power_limit_w: .Some(odd), fan_pct: .Some(odd), fan_rpm: .Some(std.u32.MAX)
+                core_mhz: .Some(std.u32.MAX), core_max_mhz: .Some(0), mem_mhz: .Some(0), mem_max_mhz: .Some(0), pstate: .Some(255)
+                throttle: ["", "", ""], pcie: .Some((255, 255)), pcie_max: .Some((0, 0))
+            }
+        }
+        for g in v.gpus { l.st.sel = .Some(g.key); l.draw(v); assert summary(g).len() > 0 }
+        v.gpus[0].engines = []
+        v.gpus[0].name = ""
+        v.gpus[0].sensors = gpu.Sensors { power_pct: .Some(odd), fan_rpm: .Some(1), core_max_mhz: .Some(7) }
+        l.st.sel = .Some(v.gpus[0].key)
+        l.draw(v)
+        assert l.ui.unbalanced == 0
+    }
+} } }
+
+test "the picked GPU goes away" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab(1200.0, 780.0)
+    let v = demo(1.0, "three")
+    l.st.hook = .Some(2)
+    assert selected(mut l.st, v) == .Some(2) && selected(mut l.st, v) == .Some(2)
+    let one = demo(1.0, "one")
+    assert selected(mut l.st, one) == .Some(0) && selected(mut l.st, demo(1.0, "nogpu")) is .None && selected(mut l.st, v) == .Some(2)
+    l.st.hook = .Some(9)
+    assert selected(mut l.st, v) == .Some(0)
+} } }
+
+test "a rested page asks for nothing" { provide { std.Unsafe } { provide { os.Host } {
+    for name in ["", "three", "long", "nan", "reading", "nogpu"] {
+        let l = lab(1200.0, 780.0)
+        let v = demo(12.0, name)
+        for at in 0..std.num.max(v.gpus.len(), 1) {
+            if v.gpus.len() > 0 { l.st.sel = .Some(v.gpus[at].key) }
+            for _ in 0..120 { l.draw(v) }
+            let before = std.perf.heap_allocs()
+            for _ in 0..20 { l.draw(v) }
+            assert std.perf.heap_allocs() == before
+            assert l.out.repaint_after == std.f64.INFINITY
+        }
+    }
+} } }
+
+test "copy details and a value" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab(1200.0, 780.0)
+    let v = demo(12.0, "one")
+    l.draw(v)
+    for (x, y) in [(1200.0f32 - 16.0 - 60.0, 54.0f32 + 17.0)] {
+        l.input.events.push(.PointerMoved(gui.pos2(x, y)))
+        l.draw(v)
+        l.input.events.push(.PointerButton { pos: gui.pos2(x, y), button: .Primary, pressed: true, mods: gui.Mods {} })
+        l.draw(v)
+        l.input.events.push(.PointerButton { pos: gui.pos2(x, y), button: .Primary, pressed: false, mods: gui.Mods {} })
+        l.draw(v)
+        assert l.out.copied == .Some(summary(v.gpus[0])) && l.cx.actions.len() == 1
+    }
+} } }

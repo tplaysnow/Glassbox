@@ -1,0 +1,10 @@
+namespace desk
+priv fn page(mut v: gpu.GpuView) needs { os.Host, Gpu } { Gpu.set_visible(false, .None); Gpu.sync(mut v) }
+test "a page talks to whoever is behind the desk" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let hub = gpu.GpuHub.new(os.Waker.none())
+        let v = gpu.GpuView {}
+        provide { Gpu.Live(hub) } { page(mut v) }
+        assert v.gpus.is_empty()
+    } }
+}

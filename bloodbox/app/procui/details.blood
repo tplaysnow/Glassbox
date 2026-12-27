@@ -1,0 +1,218 @@
+/// The panel beside the table: one process in detail, and the buttons that end it. Port of `detail`, `detail_body`,
+/// `end_clicked`, `end_process`, `arm` and `confirm_click` in src/app.rs.
+namespace procui
+
+priv const DETAIL_W: f32 = 340.0
+priv const CONFIRM_SECS: f32 = 4.0
+/// A confirming click (or Delete press) must come at least this long after arming, so a double-click can't arm and
+/// confirm in one go. Raised to the system's double-click time.
+priv const CONFIRM_MIN_SECS: f32 = 0.45
+
+/// An armed End task or End tree: the process it was armed for, and when.
+@derive(Copy)
+priv struct Armed {
+    pid: u32
+    /// The process's CreateTime when armed, so a reused PID is never the one ended.
+    create: i64
+    tree: bool
+    at: f64
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConfirmClick { Arm, Ignore, Act }
+
+/// What a click on a two-click confirm does. `age` is how long ago it was armed for this target (None if it wasn't, or
+/// that was too long ago); `multi_click` is a double or triple click.
+priv fn confirm_click(age: Option<f32>, multi_click: bool, min_age: f32) -> ConfirmClick {
+    let .Some(a) = age else { return .Arm }
+    // Too soon after arming, or part of a double-click: neither confirm nor arm again.
+    if multi_click || a < min_age { .Ignore } else { .Act }
+}
+
+priv fn confirm_min_secs() -> f32 needs { os.Host, desk.All } { std.f32.clamp(desk.Pc.double_click_secs(), CONFIRM_MIN_SECS, 1.0) }
+
+/// Seconds from `then` to `now`, counted in nanoseconds as Rust does.
+priv fn age_of(then: f64, now: f64) -> f32 {
+    let ns = std.f64.round(now * 1.0e9).to_u64().saturating_sub(std.f64.round(then * 1.0e9).to_u64())
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9
+}
+
+/// Seconds since End task (`tree`: End tree) was armed for this process, unless it wasn't or that is over.
+priv fn armed_age(armed: Option<Armed>, now: f64, pid: u32, create: i64, tree: bool) -> Option<f32> {
+    let .Some(c) = armed else { return .None }
+    if c.pid != pid || c.create != create || c.tree != tree { return .None }
+    let age = age_of(c.at, now)
+    if age < CONFIRM_SECS { .Some(age) } else { .None }
+}
+
+/// Ends the process armed as (`pid`, `create`), and with `tree` everything it started (see `tasks.end`).
+priv fn end_process(mut st: State, s: collector.Snapshot, pid: u32, create: i64, tree: bool, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    st.armed = .None
+    match desk.Procs.end(s, pid, create, tree) {
+        .Ok(done) => {
+            cx.toast(done, false)
+            if st.selected == .Some(pid) { st.selected = .None }
+        }
+        .Err(e) => cx.toast(e, true)
+    }
+    desk.Procs.refresh_now()
+}
+
+/// A click on End task or End tree arms it, confirms it, or (too soon after arming, or part of a double-click) is
+/// ignored.
+priv fn end_clicked(ui: gui.Ui, resp: gui.Response, mut st: State, s: collector.Snapshot, pid: u32, create: i64, tree: bool, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if !resp.clicked { return }
+    match confirm_click(armed_age(st.armed, ui.time, pid, create, tree), resp.double_clicked || resp.triple_clicked, confirm_min_secs()) {
+        .Act => end_process(mut st, s, pid, create, tree, mut cx)
+        .Arm => { st.armed = .Some(Armed { pid, create, tree, at: ui.time }) }
+        .Ignore => {}
+    }
+}
+
+priv fn has_children(s: collector.Snapshot, p: collector.ProcInfo) -> u64 {
+    let n: u64 = 0
+    for c in s.procs { if c.ppid == .Some(p.pid) && c.pid != p.pid && c.start_time >= p.start_time { n += 1 } }
+    n
+}
+
+/// The selected process in `rect`, of which the part inside `ui.clip` shows.
+priv fn detail(mut ui: gui.Ui, rect: gui.Rect, s: collector.Snapshot, mut st: State, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let .Some(pid) = st.selected else { return }
+    let .Some(at) = s.find(pid) else { return }
+    let p = s.procs[at]
+    let inner = rect.shrink2(18.0, 16.0)
+    let shown = ui.clip
+    ui.clip = rect.intersect(shown)
+
+    let icon = gui.rect_at(inner.min.add(0.0, 2.0), 40.0, 40.0)
+    paint_icon(mut ui, st.icons, icon, p)
+    let tx = icon.max.x + 12.0
+    let g = glass.elided(mut ui, p.name, inner.max.x - tx - 30.0, gui.font_sb(17.0), glass.TEXT)
+    ui.galley(gui.pos2(tx, icon.min.y - 1.0), g)
+    start_lines(mut st.lines)
+    if p.user is .Some(u) { put_line(mut st.lines, "PID ", "$pid", DOT, u) } else { put_line(mut st.lines, "PID ", "$pid", DOT, "unknown user") }
+    let g = glass.elided(mut ui, st.lines.texts[0], inner.max.x - tx - 4.0, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(tx, icon.min.y + 23.0), g)
+    let cross = gui.rect_around(gui.pos2(inner.max.x - 8.0, inner.min.y + 10.0), 24.0, 24.0)
+    ui.clip = shown
+    let close = ui.interact(cross, gui.id("detail-close"), .Click)
+    ui.clip = rect.intersect(shown)
+    glass.close_glyph(mut ui, cross.center(), close.hovered)
+    ui.clip = shown
+    if close.clicked { st.selected = .None; return }
+
+    let kids = has_children(s, p)
+    let btn_h: f32 = 32.0
+    let buttons_top = inner.max.y - (btn_h * 2.0 + 8.0)
+    let body = gui.ltrb(inner.min.x, icon.max.y + 16.0, inner.max.x + 8.0, buttons_top - 12.0)
+    if body.height() > 20.0 {
+        ui.begin_scope(body)
+        ui.clip = body.intersect(rect)
+        ui.begin_scroll(ui.id().with("detail-scroll"))
+        detail_body(mut ui, p, s, kids, mut st, mut cx)
+        let _ = ui.end_scroll()
+        let _ = ui.end_scope()
+    }
+
+    let row1 = gui.rect_at(gui.pos2(inner.min.x, buttons_top), inner.width(), btn_h)
+    let row2 = gui.rect_at(gui.pos2(inner.min.x, buttons_top + btn_h + 8.0), inner.width(), btn_h)
+    if p.exe is .Some(exe) {
+        if glass.pill_button(mut ui, gui.id("open-loc"), row1, "Open file location", .Glass, false).clicked { desk.Pc.reveal(exe) }
+    } else {
+        glass.capsule(mut ui, row1, 0.0, .None)
+        let _ = ui.text(row1.center(), .Center, "Location hidden (needs admin)", gui.font(12.5), glass.text3())
+    }
+    let create = p.create
+    let task_armed = armed_age(st.armed, ui.time, pid, create, false) is .Some(_)
+    let tree_armed = armed_age(st.armed, ui.time, pid, create, true) is .Some(_)
+    if st.armed is .Some(c) {
+        let left = CONFIRM_SECS - age_of(c.at, ui.time)
+        if left > 0.0 { ui.request_repaint_after((left + 0.05).to_f64()) }
+    }
+    let half = (row2.width() - 8.0) / 2.0
+    let task = if kids > 0 { gui.rect_at(row2.min, half, btn_h) } else { row2 }
+    let resp = glass.pill_button(mut ui, gui.id("end-task"), task, if task_armed { "Click again to end" } else { "End task" }, .Danger, task_armed)
+    end_clicked(ui, resp, mut st, s, pid, create, false, mut cx)
+    if kids > 0 {
+        let tree = gui.rect_at(row2.min.add(half + 8.0, 0.0), half, btn_h)
+        let resp = glass.pill_button(mut ui, gui.id("end-tree"), tree, if tree_armed { "Confirm tree" } else { "End tree" }, .Danger, tree_armed)
+        end_clicked(ui, resp, mut st, s, pid, create, true, mut cx)
+    }
+}
+
+/// A line of the details: what it is on the left, `value` on the right. True if it was clicked, which only a link
+/// can be.
+priv fn fact(mut ui: gui.Ui, w: f32, key: str, value: str, link: bool) -> bool {
+    let (r, resp) = ui.allocate(w, 24.0, if link { .Click } else { .Hover })
+    let _ = ui.text(r.left_center(), .LeftCenter, key, gui.font(12.5), glass.text2())
+    let color = if link { netui.widgets.LINK } else { glass.TEXT }
+    let g = glass.elided(mut ui, value, w * 0.62, gui.font_sb(12.5), color)
+    let (vx, gy, gw) = (r.max.x - g.size().x, r.center().y - g.size().y / 2.0, g.size().x)
+    ui.galley(gui.pos2(vx, gy), g)
+    if link && resp.hovered {
+        ui.segment(gui.pos2(vx, gy + 16.0), gui.pos2(vx + gw, gy + 16.0), gui.stroke(1.0, color))
+        ui.set_cursor(.PointingHand)
+    }
+    link && resp.clicked
+}
+
+/// A longer text under its label; a click copies it. True if it did.
+priv fn copy_block(mut ui: gui.Ui, w: f32, label: str, text: str, f: gui.Font, rows: u64) -> bool {
+    let (lr, _) = ui.allocate(w, 18.0, .Hover)
+    let _ = glass.caps(mut ui, lr.min, label, glass.text2())
+    let g = glass.wrapped(mut ui, text, w, f, glass.TEXT, rows)
+    let (r, resp) = ui.allocate(w, g.size().y + 4.0, .Click)
+    if resp.hovered {
+        ui.rect(r.expand(3.0), 6.0, glass.white(10))
+        ui.set_cursor(.Copy)
+    }
+    ui.galley(r.min, g)
+    ui.add_space(10.0)
+    if resp.clicked { ui.copy_text(text) }
+    resp.clicked
+}
+
+priv fn detail_body(mut ui: gui.Ui, p: collector.ProcInfo, s: collector.Snapshot, kids: u64, mut st: State, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let w = ui.available_width() - 8.0
+    // CPU, with this process's own history.
+    let (r, _) = ui.allocate(w, 96.0, .Hover)
+    let _ = glass.caps(mut ui, r.min, "CPU", glass.text2())
+    let _ = glass.big_value(mut ui, r.min.add(-1.0, 16.0), fmt.f1(p.cpu), "%", 24.0)
+    let _ = ui.text(gui.pos2(r.max.x, r.min.y + 34.0), .RightCenter, "${fmt.f2(p.cores)} cores", gui.font_sb(13.0), if p.cores >= 1.0 { glass.heat(std.f32.min(p.cpu * 2.5, 100.0)) } else { glass.text2() })
+    if st.index.get_cloned(p.pid) is .Some(i) {
+        past_values(st.pasts[i.to_u64()], st.samples, mut st.values)
+        let max: f32 = 5.0
+        for v in st.values { max = std.f32.max(max, v) }
+        glass.sparkline(mut ui, gui.ltrb(r.min.x, r.min.y + 54.0, r.max.x, r.max.y - 2.0), st.values, max * 1.2, HIST, glass.BLUE)
+    }
+    ui.add_space(10.0)
+    netui.widgets.divider(mut ui, w)
+
+    let _ = fact(mut ui, w, "Memory", fmt.bytes(p.mem), false)
+    let _ = fact(mut ui, w, "Disk read", fmt.rate(p.read_ps), false)
+    let _ = fact(mut ui, w, "Disk write", fmt.rate(p.write_ps), false)
+    let _ = fact(mut ui, w, "CPU time", fmt.duration(p.cpu_time_ms / 1000), false)
+    let _ = fact(mut ui, w, "Started", desk.Pc.format_start(p.start_time), false)
+    let _ = fact(mut ui, w, "Running for", if p.start_time > 0 { fmt.duration(os.unix_now().saturating_sub(p.start_time)) } else { "Unknown" }, false)
+    start_lines(mut st.lines)
+    if tasks.parent(s, p) is .Some(up) {
+        put_line(mut st.lines, up.name, " (", "${up.pid}", ")")
+        if fact(mut ui, w, "Parent", st.lines.texts[0], true) {
+            st.selected = .Some(up.pid)
+            if row_of(st.rows, st.selected) is .Some(i) { st.scroll_to = .Some(i) }
+        }
+    } else {
+        let _ = fact(mut ui, w, "Parent", if p.ppid is .Some(pp) { "Exited ($pp)" } else { "None" }, false)
+    }
+    let _ = fact(mut ui, w, "Children", "$kids", false)
+    netui.widgets.divider(mut ui, w)
+
+    let no_cmd = trimmed(p.cmd).is_empty()
+    if p.exe is .Some(exe) && copy_block(mut ui, w, "Location", exe, gui.font(12.0), 4) { cx.toast("Path copied", false) }
+    if !no_cmd && copy_block(mut ui, w, "Command line", p.cmd, gui.mono(11.5), 10) { cx.toast("Command line copied", false) }
+    if p.exe is .None && no_cmd {
+        let g = glass.wrapped(mut ui, "Windows hides this process's path and command line from non-admin apps. Run as administrator to see them.", w, gui.font(12.0), glass.text3(), 4)
+        let (r, _) = ui.allocate(g.size().x, g.size().y, .Hover)
+        ui.galley(r.min, g)
+    }
+}

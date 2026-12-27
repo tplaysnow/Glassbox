@@ -1,0 +1,80 @@
+/// Places between characters, for text fields. Port of the cursor half of epaint 0.33.3's
+/// `text_layout_types.rs`. A cursor is the number of characters before it (egui's `CCursor`); a `\n`
+/// counts as one. Where a row was broken inside a paragraph, the cursor is at the end of the upper row.
+namespace gui
+
+/// How many characters the text has.
+pub fn Fonts.chars(f: Fonts, g: Galley) -> u64 {
+    let n: u64 = 0
+    for r in f.store.slots[g.ix].rows { n += r.characters() }
+    n
+}
+
+fn GalleyRow.characters(r: GalleyRow) -> u64 { if r.newline { r.count + 1 } else { r.count } }
+
+/// `layout_from_cursor`: the row and the place in it.
+fn Fonts.place(f: Fonts, g: Galley, i: u64) -> (u64, u64) {
+    let start: u64 = 0
+    let n = f.store.slots[g.ix].rows.len()
+    for ri in 0..n {
+        let r = f.store.slots[g.ix].rows[ri]
+        if start <= i && i <= start + r.count { return (ri, i - start) }
+        start += r.characters()
+    }
+    if n == 0 { (0, 0) } else { (n - 1, f.store.slots[g.ix].rows[n - 1].characters()) }
+}
+
+/// `Row::x_offset`: where character `column` of a row starts, or the row's end.
+fn Fonts.x_offset(f: Fonts, g: Galley, r: GalleyRow, column: u64) -> f32 { if column < r.count { f.store.slots[g.ix].letters[r.first + column].x } else { r.size.x } }
+
+/// `pos_from_cursor`: a rectangle without width where the cursor is.
+pub fn Fonts.cursor_rect(f: Fonts, g: Galley, i: u64) -> Rect {
+    if f.store.slots[g.ix].rows.len() == 0 { return ZERO_RECT }
+    let (ri, column) = f.place(g, i)
+    let r = f.store.slots[g.ix].rows[ri]
+    let x = f.x_offset(g, r, column)
+    ltrb(x, r.pos.y, x, r.pos.y + r.size.y)
+}
+
+/// The row the cursor is in.
+pub fn Fonts.row_of(f: Fonts, g: Galley, i: u64) -> u64 {
+    let (row, _) = f.place(g, i)
+    row
+}
+
+/// `cursor_from_pos`: the cursor nearest to `at`, measured from where the text is painted.
+pub fn Fonts.cursor_at(f: Fonts, g: Galley, at: Vec2) -> u64 {
+    let n = f.store.slots[g.ix].rows.len()
+    if n == 0 { return 0 }
+    // Well above the text is its start, well below it its end.
+    if at.y < f.store.slots[g.ix].rows[0].pos.y - 5.0 { return 0 }
+    let last = f.store.slots[g.ix].rows[n - 1]
+    if last.pos.y + last.size.y + 5.0 < at.y { return f.chars(g) }
+
+    let best = std.f32.INFINITY
+    let cursor: u64 = 0
+    let start: u64 = 0
+    for ri in 0..n {
+        let r = f.store.slots[g.ix].rows[ri]
+        let top = r.pos.y
+        let bottom = r.pos.y + r.size.y
+        let inside = top <= at.y && at.y <= bottom
+        let distance = std.f32.min(std.f32.abs(top - at.y), std.f32.abs(bottom - at.y))
+        if inside || distance < best {
+            best = distance
+            cursor = start + f.char_at(g, r, at.x - r.pos.x)
+            if inside { return cursor }
+        }
+        start += r.characters()
+    }
+    cursor
+}
+
+/// `Row::char_at`: the first character whose middle is right of `x`.
+priv fn Fonts.char_at(f: Fonts, g: Galley, r: GalleyRow, x: f32) -> u64 {
+    for i in 0..r.count {
+        let l = f.store.slots[g.ix].letters[r.first + i]
+        if x < (l.x + (l.x + l.advance)) / 2.0 { return i }
+    }
+    r.count
+}

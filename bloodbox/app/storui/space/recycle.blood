@@ -1,0 +1,304 @@
+/// What can be done with the selected item, by button and by key; above all "Move to Recycle Bin", which wants two
+/// deliberate presses. Port of "actions" and "keyboard" in src/storui/space.rs.
+namespace storui.space
+
+/// An armed "Move to Recycle Bin" waits this long for the second press, in seconds.
+priv const CONFIRM_SECS: f32 = 4.0
+
+/// The second press counts only this long after the first: the user's own double-click time, so that a double-click
+/// can never arm and confirm in one go. In nanoseconds.
+priv fn confirm_min() -> u64 needs { desk.Pc } { (std.f32.clamp(desk.Pc.double_click_secs(), 0.45, 1.0).to_f64() * 1.0e9).to_u64() }
+
+/// Nanoseconds since it was armed.
+priv fn age_of(ui: gui.Ui, a: Armed) -> u64 { std.f64.max(std.f64.round(ui.time * 1.0e9) - std.f64.round(a.at * 1.0e9), 0.0).to_u64() }
+
+/// Nanoseconds as seconds, rounded as Rust's `Duration::as_secs_f32` does it.
+priv fn short_secs(ns: u64) -> f32 { (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9 }
+
+/// Why an item can't go to the Recycle Bin, if it can't.
+priv fn recycle_block(tree: storage.SpaceTree, id: u32, path: str) -> Option<str> needs { os.Host } {
+    let .Some(n) = tree.node(id) else { return .None }
+    if id == storage.ROOT { return .Some(if rootless(path).len() <= 2 { "Drive roots can't be recycled" } else { "This is the folder you analyzed" }) }
+    if n.kind is .SmallFiles { return .Some("These are many small files — open the folder to review them") }
+    if n.removed { return .Some("Already moved to the Recycle Bin") }
+    if storage.actions.is_protected(path) { return .Some("Windows or your profile needs this — ${brand.NAME} won't remove it") }
+    .None
+}
+
+/// The same for the item on screen, asked once per tree and item.
+priv fn check_block(mut st: State, tree: storage.SpaceTree, id: u32, path: str) needs { os.Host } {
+    if st.block is .Some(b) && b.version == st.version && b.node == id { return }
+    st.block = .Some(Block { version: st.version, node: id, why: recycle_block(tree, id, path) })
+}
+
+priv fn blocked(st: State) -> Option<view str> {
+    if st.block is .Some(b) && b.why is .Some(w) { .Some(w) } else { .None }
+}
+
+/// What a deliberate click or Delete does.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// Not armed (or no longer): arm it.
+    Arm
+    /// Armed too short a time ago: ignore it, and don't arm it again.
+    Wait
+    /// Recycle.
+    Go
+}
+
+/// `armed`: how long ago it was armed, if it still is.
+priv fn confirm_step(armed: Option<u64>) -> Step needs { desk.Pc } {
+    match armed { .None => .Arm, .Some(age) => if age < confirm_min() { .Wait } else { .Go } }
+}
+
+priv fn armed(ui: gui.Ui, st: State, id: u32) -> Option<u64> {
+    let .Some(c) = st.confirm else { return .None }
+    let age = age_of(ui, c)
+    if c.node == id && short_secs(age) < CONFIRM_SECS { .Some(age) } else { .None }
+}
+
+/// A deliberate press for `id`: arms it, is ignored, or says that it can go (then the caller recycles and disarms).
+priv fn confirm_press(ui: gui.Ui, mut st: State, id: u32) -> Step needs { desk.Pc } {
+    let step = confirm_step(armed(ui, st, id))
+    if step is .Arm { st.confirm = .Some(Armed { node: id, at: ui.time }) }
+    step
+}
+
+/// A click that may arm or confirm: a single one, or a fresh Space or Enter on the button. The other clicks of a double
+/// or triple click and the repeats of a held key never count.
+priv fn deliberate(ui: gui.Ui, resp: gui.Response) -> bool {
+    if !resp.clicked { return false }
+    if resp.clicked_by_mouse { return !(resp.double_clicked || resp.triple_clicked) }
+    !ui.events.any({ e => match e { .Key { key, pressed, repeat, .. } => pressed && repeat && (key == .Space || key == .Enter), _ => false } })
+}
+
+priv fn recycle(mut st: State, tree: storage.SpaceTree, id: u32) needs { os.Host } {
+    st.confirm = .None
+    // Asked afresh, not the answer the strip remembers: this is what guards the actual move.
+    if recycle_block(tree, id, tree.path(id)) is .Some(_) { return }
+    st.recycling = .Some(id)
+    // Keep the place: the next row takes over once the item is gone (see `keys`).
+    if st.selected == .Some(id) { remember_neighbour(mut st, tree, id) }
+}
+
+priv fn remember_neighbour(mut st: State, tree: storage.SpaceTree, id: u32) {
+    let rows: Vec<u32> = match st.tab {
+        .Folders => folder_rows(tree, st.current, st.sort, st.desc)
+        .Largest => largest_rows(tree, st.cat_filter)
+        .Types => []
+    }
+    for i in 0..rows.len() {
+        if rows[i] != id { continue }
+        st.reselect = if i + 1 < rows.len() { .Some((id, rows[i + 1])) } else if i > 0 { .Some((id, rows[i - 1])) } else { .None }
+        return
+    }
+}
+
+// ------------------------------------------------------------------ the strip below the list
+
+priv fn action_strip(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, mut cx: pages.Cx, root_label: str, tight: bool) needs { os.Host, desk.All } {
+    let target = st.current
+    if st.selected is .Some(s) && alive(tree, s) { target = s }
+    let .Some(n) = tree.node(target) else { return }
+    let path = taken(mut st.scratch)
+    push_path(mut path, mut st.scratch, tree, if n.kind is .SmallFiles { n.parent } else { target })
+    facts(mut ui, r, mut st, tree, target, n, root_label)
+    if !tight {
+        let pr = gui.ltrb(r.left() + 38.0 - 4.0, r.top() + 37.0, r.right(), r.top() + 55.0)
+        let resp = ui.interact(pr, gui.id("space-path"), .Click)
+        let g = elide_middle(mut ui, mut st.scratch, path, pr.width() - 8.0, gui.font(11.5), glass.text3())
+        if resp.hovered {
+            ui.rect(gui.rect_at(pr.min, g.size().x + 8.0, pr.height()), 6.0, glass.white(12))
+            ui.set_cursor(.Copy)
+        }
+        ui.galley(gui.pos2(r.left() + 38.0, pr.center().y - g.size().y / 2.0), g)
+        if resp.clicked { copy_path(mut ui, mut cx, path) }
+    }
+    buttons(mut ui, r, mut st, tree, mut cx, target, n, path)
+    give(mut st.scratch, move path)
+}
+
+priv fn copy_path(mut ui: gui.Ui, mut cx: pages.Cx, path: str) {
+    ui.copy_text(path)
+    cx.toast("Path copied", false)
+}
+
+/// What the item is: its sign, its name, and its size and date.
+priv fn facts(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, target: u32, n: storage.Node, root_label: str) needs { os.Host } {
+    let x = r.left() + 2.0
+    let gc = gui.pos2(x + 13.0, r.top() + 15.0)
+    let color = match n.kind {
+        .File => storui.glyphs.category_color(cat_of(n.name))
+        .SmallFiles => SMALL_GREY
+        .Dir => ring_color(st, target) ?? glass.BLUE
+    }
+    let light = glass.rgba(glass.lerp_color(color, gui.WHITE, 0.3), 255)
+    match n.kind {
+        .Dir => storui.glyphs.folder(mut ui, gc, 24.0, light)
+        .File => storui.glyphs.category(mut ui, gc, 24.0, cat_of(n.name), light)
+        .SmallFiles => small_files_glyph(mut ui, gc, 24.0, glass.text2())
+    }
+    let tx = x + 36.0
+    let s = taken(mut st.scratch)
+    s.push(pct(n.size, std.num.max(size_of(tree, storage.ROOT), 1)))
+    s.push(" of ")
+    s.push(root_label)
+    let sw = ui.line_of(s, gui.font(11.5), glass.text3()).size().x
+    let show_share = r.right() - tx > sw + 160.0
+    let title = taken(mut st.scratch)
+    push_label(mut title, tree, target, root_label)
+    let g = glass.elided(mut ui, title, std.f32.max(if show_share { r.right() - tx - sw - 12.0 } else { r.right() - tx }, 40.0), gui.font_sb(14.5), glass.TEXT)
+    ui.galley(gui.pos2(tx, r.top() + 1.0), g)
+    give(mut st.scratch, move title)
+    if show_share { let _ = ui.text(gui.pos2(r.right(), r.top() + 10.0), .RightCenter, s, gui.font(11.5), glass.text3()) }
+    s.clear()
+    match n.kind {
+        .Dir => {
+            s.push("Folder · ")
+            s.push(fmt.bytes(n.size))
+            s.push(" · ")
+            s.push(if n.denied { "access denied" } else { plural(items_of(n), "item", "items") })
+        }
+        .File => {
+            let ext = std.text.upper(ext_of(n.name))
+            s.push(ext)
+            s.push(if ext.is_empty() { "File · " } else { " file · " })
+            s.push(fmt.bytes(n.size))
+            s.push(" · modified ")
+            s.push(fmt.ago(n.modified))
+        }
+        .SmallFiles => {
+            s.push(util.thousands(n.files.to_u64()))
+            s.push(" small files · ")
+            s.push(fmt.bytes(n.size))
+        }
+    }
+    let g = glass.elided(mut ui, s, std.f32.max(r.right() - tx, 40.0), gui.font(12.0), glass.text2())
+    ui.galley(gui.pos2(tx, r.top() + 21.0), g)
+    give(mut st.scratch, move s)
+}
+
+/// The four buttons in long, shorter and shortest words; the last word of each is for an armed Recycle.
+priv const LABELS: [[str; 5]; 3] = [
+    ["Reveal in Explorer", "Open", "Copy path", "Move to Recycle Bin", "Click again to recycle"]
+    ["Reveal", "Open", "Copy path", "Recycle", "Click again"]
+    ["Reveal", "Open", "Copy", "Recycle", "Confirm"]
+]
+priv const GAP: f32 = 8.0
+
+/// Reveal, Open, Copy path, Move to Recycle Bin.
+priv fn buttons(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, mut cx: pages.Cx, target: u32, n: storage.Node, path: str) needs { os.Host, desk.All } {
+    let bh: f32 = 30.0
+    let row = gui.ltrb(r.left(), r.bottom() - bh, r.right(), r.bottom())
+    check_block(mut st, tree, target, path)
+    let confirming = armed(ui, st, target) is .Some(_)
+    let words: u64 = 2
+    let natural: [f32; 4] = [0.0; 4]
+    let sum: f32 = 0.0
+    for k in 0..3u64 {
+        sum = 0.0
+        for i in 0..4u64 {
+            natural[i] = ui.line_of(LABELS[k][word(i, confirming)], gui.font_sb(13.0), glass.TEXT).size().x + 30.0
+            sum += natural[i]
+        }
+        words = k
+        if sum + GAP * 3.0 <= row.width() { break }
+    }
+    let extra = std.f32.max((row.width() - sum - GAP * 3.0) / 4.0, 0.0)
+    let squeeze = (row.width() - GAP * 3.0) / sum
+    let rects: [gui.Rect; 4] = [gui.NOTHING; 4]
+    let bx = row.left()
+    for i in 0..4u64 {
+        let w = if squeeze < 1.0 { natural[i] * squeeze } else { natural[i] + extra }
+        rects[i] = gui.rect_at(gui.pos2(bx, row.top()), w, bh)
+        bx += w + GAP
+    }
+    if glass.pill_button(mut ui, gui.id("space-reveal"), rects[0], LABELS[words][0], .Glass, false).clicked { desk.Pc.reveal(path) }
+    let program = n.kind is .File && is_executable(n.name)
+    if program || n.kind is .File && cat_of(n.name) is .DiskImage {
+        if pill_disabled(mut ui, gui.id("space-open-off"), rects[1], LABELS[words][1]).hovered {
+            let why = taken(mut st.scratch)
+            if program {
+                why.push(brand.NAME)
+                why.push(" doesn't launch programs — use Reveal")
+            } else { why.push("Opening would mount this disk image — use Reveal") }
+            bubble(mut ui, rects[1].min.add(0.0, -44.0), ui.screen, .None, why, "")
+            give(mut st.scratch, move why)
+        }
+    } else if glass.pill_button(mut ui, gui.id("space-open"), rects[1], LABELS[words][1], .Glass, false).clicked {
+        if n.kind is .File { desk.Pc.open(path) } else { desk.Pc.open_folder(path) }
+    }
+    if glass.pill_button(mut ui, gui.id("space-copy"), rects[2], LABELS[words][2], .Glass, false).clicked { copy_path(mut ui, mut cx, path) }
+    let label = LABELS[words][word(3, confirming)]
+    if blocked(st) is .Some(why) {
+        if pill_disabled(mut ui, gui.id("space-recycle-off"), rects[3], label).hovered { bubble(mut ui, rects[3].min.add(0.0, -44.0), ui.screen, .Some(glass.ORANGE), why, "") }
+        return
+    }
+    let resp = glass.pill_button(mut ui, gui.id("space-recycle"), rects[3], label, .Danger, confirming)
+    if resp.hovered && !confirming {
+        let sub = taken(mut st.scratch)
+        if st.selected is .Some(_) {
+            sub.push(fmt.bytes(n.size))
+            sub.push(" · you can restore it from the Recycle Bin")
+        } else { sub.push("The open folder and everything in it") }
+        bubble(mut ui, rects[3].min.add(0.0, -56.0), ui.screen, .Some(glass.RED), "Move to the Recycle Bin", sub)
+        give(mut st.scratch, move sub)
+    }
+    if deliberate(ui, resp) && confirm_press(ui, mut st, target) is .Go { recycle(mut st, tree, target) }
+}
+
+priv fn word(i: u64, confirming: bool) -> u64 { if i == 3 && confirming { 4 } else { i } }
+
+// ------------------------------------------------------------------ keys
+
+/// The keyboard: up and down, Enter, Backspace, Escape, Ctrl+C and Delete. `rows` are the rows of the list on screen.
+priv fn keys(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, mut cx: pages.Cx, rows: [u32], mut acts: Vec<Act>) needs { os.Host, desk.All } {
+    // Once a recycled item is gone, its neighbour is selected, unless the user picked something else meanwhile. It
+    // starts unarmed: a confirmation never goes over to a row the user didn't arm.
+    if st.reselect is .Some(pair) {
+        let (gone, next) = pair
+        if !alive(tree, gone) {
+            st.reselect = .None
+            if (st.selected is .None || st.selected == .Some(gone)) && alive(tree, next) {
+                st.selected = .Some(next)
+                st.confirm = .None
+                st.scroll_to = selected_row(st, rows)
+            }
+        }
+    }
+    if ui.wants_keyboard() || st.overflow_open { return }
+    if ui.key_pressed(.Backspace) || ui.pointer.pressed(.Extra1) {
+        go_up(mut ui, mut st, tree)
+        return
+    }
+    if ui.key_pressed(.Escape) {
+        if st.confirm is .Some(_) { st.confirm = .None } else if st.selected is .Some(_) { st.selected = .None } else if st.cat_filter is .Some(_) && st.tab is .Largest { acts.push(.ClearFilter) }
+    }
+    let (up, down, home, end) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown), ui.key_pressed(.Home), ui.key_pressed(.End))
+    if rows.len() > 0 && (up || down || home || end) {
+        let cur = selected_row(st, rows)
+        let next: u64 = if home { 0 } else if end { rows.len() - 1 } else if cur is .Some(c) { if up { c.saturating_sub(1) } else { std.num.min(c + 1, rows.len() - 1) } } else { 0 }
+        if st.selected != .Some(rows[next]) { st.confirm = .None }
+        st.selected = .Some(rows[next])
+        st.scroll_to = .Some(next)
+    }
+    let .Some(s) = st.selected else { return }
+    if ui.key_pressed(.Enter) && tree.node(s) is .Some(n) {
+        match st.tab {
+            .Folders => match n.kind { .Dir => acts.push(.Open(s)), .File => acts.push(.Reveal(s)), .SmallFiles => {} }
+            .Largest => acts.push(.ShowInFolder(s))
+            .Types => {}
+        }
+    }
+    if ui.mods.ctrl && ui.key_pressed(.Char('C')) { copy_path(mut ui, mut cx, tree.path(s)) }
+    // Holding Delete must not confirm by repeating, nor arm and recycle the next row.
+    if ui.key_first_pressed(.Delete) {
+        check_block(mut st, tree, s, tree.path(s))
+        if blocked(st) is .Some(why) { cx.toast(why.to_owned(), true); return }
+        match confirm_press(ui, mut st, s) {
+            .Go => recycle(mut st, tree, s)
+            .Wait => {}
+            .Arm => cx.toast("Press Delete again to move it to the Recycle Bin", false)
+        }
+    }
+}

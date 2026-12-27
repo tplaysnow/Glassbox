@@ -1,0 +1,169 @@
+/// A full TCP port scan of one device. Port of `port_scan` in `src/net/scan.rs`.
+namespace net.scan
+
+/// Concurrent connects during a port scan: gentle enough that small devices don't drop SYNs.
+priv const PORT_DIALS: u64 = 32
+priv const PORT_WAIT: f64 = 0.4
+/// A port that was open before gets a second, slower look.
+priv const SECOND_LOOK: f64 = 1.0
+/// Longest an open service may take to say what it is, and the most to read of it.
+priv const BANNER_WAIT: f64 = 0.6
+priv const BANNER_CAP: u64 = 4096
+
+/// A port being tried: first the connection, then what the service says.
+priv struct Knock { s: u64, port: u16, until: os.Instant, open: bool = false, data: Vec<u8> = [] }
+
+/// Full TCP port scan of one device (`net.ports.SCAN_LIST`), streaming into the device's `ports` / `port_scan`.
+/// Refuses addresses outside private ranges. Blocking; honours `cancel`.
+pub fn port_scan(ip: std.sys.Ipv4Addr, sink: net.ScanSink, cancel: os.Flag) needs { os.Host } {
+    if !net.is_private(ip) || !(is_attached(sink.overview(), ip) || is_scanned(sink, ip)) { return }
+    let total = net.ports.SCAN_LIST.len()
+    edit(sink, ip) { mut d => d.port_scan = .Running { done: 0, total: total.to_u16() } }
+    let event = os.Kernel.create_event(.None, 0, 0, .None)
+    defer { let _ = os.Kernel.close(event) }
+
+    let ports = [p.0 for p in net.ports.SCAN_LIST]
+    let found: Vec<Open> = []
+    // Ports already known open (quick probe, earlier scans) get a second, slower look before being dropped:
+    // a busy device can miss a SYN in a burst.
+    let known_open = open_ports(sink, ip)
+    let done = knock(ip, ports, PORT_DIALS, PORT_WAIT, event, cancel, .Some(sink), mut found)
+    let cancelled = cancel.is_set() && done < total
+    if !cancelled {
+        let missing = [p for p in known_open if !is_open(found, p)]
+        let _ = knock(ip, missing, 1, SECOND_LOOK, event, cancel, .None, mut found)
+    }
+    let now = os.unix_now()
+    edit(sink, ip) { mut d =>
+        if cancelled {
+            merge_ports(mut d, found, [])
+            d.port_scan = .NotScanned
+        } else {
+            merge_ports(mut d, found, ports)
+            d.port_scan = .Done { at: now }
+        }
+        // New open ports (9100, 62078…) and banners sharpen the guess.
+        classify.apply(mut d)
+    }
+}
+
+/// On a network this PC is directly attached to.
+priv fn is_attached(ov: net.Overview, ip: std.sys.Ipv4Addr) -> bool {
+    for a in ov.adapters { for x in a.ipv4 { if x.1 >= 8 && (x.0.bits() ^ ip.bits()) & mask(x.1) == 0 { return true } } }
+    false
+}
+
+priv fn is_scanned(sink: net.ScanSink, ip: std.sys.Ipv4Addr) -> bool needs { os.Host } {
+    let subnet = sink.with() { mut tab => tab.subnet }
+    let .Some((network, prefix)) = subnet else { return false }
+    ip.bits() & mask(prefix) == network.bits()
+}
+
+priv fn row_at(tab: net.DeviceTable, ip: std.sys.Ipv4Addr) -> Option<u64> {
+    for i in 0..tab.devices.len() { if tab.devices[i].ip == ip { return .Some(i) } }
+    .None
+}
+
+priv fn edit(sink: net.ScanSink, ip: std.sys.Ipv4Addr, change: (mut net.Device) -> ()) needs { os.Host } {
+    sink.with() { mut tab => if row_at(tab, ip) is .Some(i) { change(mut tab.devices[i]) } }
+}
+
+priv fn open_ports(sink: net.ScanSink, ip: std.sys.Ipv4Addr) -> Vec<u16> needs { os.Host } {
+    sink.with() { mut tab =>
+        let out: Vec<u16> = []
+        if row_at(tab, ip) is .Some(i) { for p in tab.devices[i].ports { out.push(p.port) } }
+        out
+    }
+}
+
+/// Tries `ports`, `many` at once, each for `secs`, and adds the open ones to `found`. Returns how many are done
+/// (all, unless cancelled). With a `sink`, progress and open ports show in the table every 100 ms.
+priv fn knock(ip: std.sys.Ipv4Addr, ports: Vec<u16>, many: u64, secs: f64, event: u64, cancel: os.Flag, sink: Option<net.ScanSink>, mut found: Vec<Open>) -> u64 needs { os.Host } {
+    let (next, done, reported): (u64, u64, u64) = (0, 0, 0)
+    let trying: Vec<Knock> = []
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let tick = os.now().plus(0.1)
+    while !cancel.is_set() {
+        for k in mut trying {
+            if !k.advance(ip, mut buf) { continue }
+            if k.open {
+                let web = net.ports.is_http(k.port) || net.ports.is_rtsp(k.port)
+                found.push(Open { port: k.port, banner: said(k.data, web) })
+                let _ = os.Lan.shutdown(k.s, 2)
+            }
+            close_socket(k.s)
+            k.s = 0
+            done += 1
+        }
+        trying.retain() { k => k.s != 0 }
+        while trying.len() < many && next < ports.len() {
+            let port = ports[next]
+            next += 1
+            let s = dial(ip, port, event)
+            if s == 0 { done += 1 } else { trying.push(Knock { s, port, until: os.now().plus(secs) }) }
+        }
+        let due = tick
+        if sink is .Some(to) {
+            if os.now() >= tick {
+                show_progress(to, ip, found.view_of()[reported..], done.to_u16())
+                reported = found.len()
+                if done == ports.len() { break }
+                tick = os.now().plus(0.1)
+                continue
+            }
+        } else {
+            if done == ports.len() { break }
+            // Often enough to notice a cancel.
+            due = os.now().plus(0.15)
+        }
+        for k in trying { due = earlier(due, k.until) }
+        wait_until(event, due)
+    }
+    for k in trying { close_socket(k.s) }
+    done
+}
+
+priv fn show_progress(sink: net.ScanSink, ip: std.sys.Ipv4Addr, fresh: [Open], done: u16) needs { os.Host } {
+    let now = os.unix_now()
+    edit(sink, ip) { mut d =>
+        if fresh.len() > 0 {
+            merge_ports(mut d, fresh.to_vec(), [])
+            d.online = true
+            d.last_seen = now
+        }
+        d.port_scan = .Running { done, total: net.ports.SCAN_LIST.len().to_u16() }
+    }
+}
+
+/// True when this port is done: closed, or open and it has said its piece.
+priv fn Knock.advance(mut k: Knock, ip: std.sys.Ipv4Addr, mut buf: Vec<u8>) -> bool needs { os.Host } {
+    let web = net.ports.is_http(k.port) || net.ports.is_rtsp(k.port)
+    if !k.open {
+        match dialed(k.s) {
+            .Waiting => return os.now() >= k.until
+            .Failed => return true
+            .Open => {}
+        }
+        k.open = true
+        k.until = os.now().plus(BANNER_WAIT)
+        // Services with TLS say nothing readable; web servers have to be asked.
+        if net.ports.is_tls(k.port) || web && !say(k.s, greeting(ip, k.port)) { return true }
+    }
+    while true {
+        match hear(k.s, mut buf) {
+            .Nothing => return os.now() >= k.until
+            .Closed => return true
+            .Bytes(n) => {
+                k.data.push_bytes(buf.view_of()[0..n])
+                let end: [u8] = if web { b"\r\n\r\n" } else { b"\n" }
+                if k.data.len() >= BANNER_CAP || k.data.view_of().find(0, k.data.len(), end) < k.data.len() || os.now() >= k.until { return true }
+            }
+        }
+    }
+    true
+}
+
+priv fn greeting(ip: std.sys.Ipv4Addr, port: u16) -> str {
+    if net.ports.is_http(port) { return "HEAD / HTTP/1.0\r\nHost: ${ip.text()}\r\n\r\n" }
+    "OPTIONS rtsp://${ip.text()}:$port/ RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+}

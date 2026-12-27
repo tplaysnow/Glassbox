@@ -1,0 +1,22 @@
+namespace net.ports_tests
+
+test "ports: names" {
+    assert net.ports.name(443) == .Some("https")
+    assert net.ports.name(902) == .Some("vmware")
+    assert net.ports.name(6881) == .Some("bittorrent")
+    assert net.ports.name(6889) == .Some("bittorrent")
+    assert net.ports.name(6890) == .None
+    assert net.ports.name(50059) == .Some("ms-teams")
+    assert net.ports.name(41641) == .Some("tailscale")
+    assert net.ports.name(1) == .None
+}
+
+test "ports: the quick list is part of the scan list" {
+    for q in net.ports.QUICK_LIST { assert net.ports.SCAN_LIST[..].any() { s => s.0 == q } }
+}
+
+test "ports: who speaks what" {
+    assert net.ports.is_http(80) && net.ports.is_http(7547) && !net.ports.is_http(443)
+    assert net.ports.is_tls(443) && net.ports.is_tls(16993) && !net.ports.is_tls(80)
+    assert net.ports.is_rtsp(554) && !net.ports.is_rtsp(555)
+}

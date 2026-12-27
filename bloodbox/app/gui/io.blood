@@ -1,0 +1,149 @@
+/// What goes into a frame (what the user did) and what comes out of it (what to draw, what the window
+/// should do). The window backend (`platform`) is on one side, `Ui` on the other.
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum Button { Primary, Secondary, Middle, Extra1, Extra2 }
+
+/// The keys the app and its text fields react to.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Enter, Escape, Tab, Space, Backspace, Delete, Insert, Home, End, PageUp, PageDown
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown
+    /// 'A'..'Z', '0'..'9' and '+', '-', '=' in ASCII.
+    Char(u8)
+    /// F1 is 1.
+    F(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mods { pub alt: bool = false, pub ctrl: bool = false, pub shift: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum WheelUnit { Point, Line, Page }
+
+@derive(Eq, Show)
+pub enum Event {
+    PointerMoved(Pos2)
+    PointerButton { pos: Pos2, button: Button, pressed: bool, mods: Mods }
+    /// The pointer left the window.
+    PointerGone
+    Wheel { unit: WheelUnit, delta: Vec2, mods: Mods }
+    /// The window always sends `repeat: false`; `Ui` works it out from the keys held down.
+    Key { key: Key, pressed: bool, repeat: bool, mods: Mods }
+    /// Typed text, without control characters.
+    Text(str)
+    Copy
+    Cut
+    Paste(str)
+    Focus(bool)
+    /// What an input method (Chinese, Japanese, Korean ...) is doing.
+    Ime(Ime)
+}
+
+/// `ImeEvent`: `Preedit` is the text so far, which the next one replaces; `Commit` is what comes of it.
+@derive(Eq, Show)
+pub enum Ime { Enabled, Preedit(str), Commit(str), Disabled }
+
+/// Everything about the window at the start of a frame.
+pub struct Input {
+    pub events: Vec<Event> = []
+    /// The window's inside, in points, from (0, 0).
+    pub screen: Rect = ZERO_RECT
+    /// Physical pixels per point.
+    pub ppp: f32 = 1.0
+    /// Seconds since the program started.
+    pub time: f64 = 0.0
+    /// The expected time between frames: always 1/60, as in eframe.
+    pub frame_dt: f32 = 0.016666668
+    pub mods: Mods = Mods {}
+    pub focused: bool = true
+    pub minimized: bool = false
+    pub maximized: bool = false
+    /// A `Waker` asked for this frame: something it shows has changed. (Not said about events, moves or the time.)
+    pub woken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cursor { Default, PointingHand, Text, Copy, NotAllowed, ResizeHorizontal, ResizeVertical, ResizeNwSe, ResizeNeSw }
+
+@derive(Copy, Eq, Show)
+pub enum Edge { North, South, East, West, NorthEast, NorthWest, SouthEast, SouthWest }
+
+@derive(Copy, Eq, Show)
+pub enum WindowCommand {
+    Close
+    Minimize
+    Maximize(bool)
+    /// Let the user move the window: Windows takes over until the button is released.
+    StartDrag
+    StartResize(Edge)
+    /// Flash the taskbar button until the window has the focus.
+    RequestAttention
+}
+
+/// One corner of a triangle. `uv` is in texels for the font atlas and 0..1 for pictures. A negative
+/// `uv.x` (`EXACT`) is a solid colour that the Blood theme leaves as it is.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Vertex { pub pos: Pos2, pub uv: Pos2, pub color: Color }
+
+/// A texture: 0 is the font atlas, the rest are pictures (`Ui.load_picture`).
+@derive(Copy, Eq, Show, Hash)
+pub struct TextureId { pub id: u32 = 0 }
+pub const ATLAS: TextureId = TextureId { id: 0 }
+
+/// `count` indices from `first`, drawn with one texture and cut off at `clip` (points).
+@derive(Copy, Eq, Show)
+pub struct DrawCall { pub clip: Rect, pub texture: TextureId, pub first: u32, pub count: u32 }
+
+/// A finished frame, ready for the GPU. Indices point into `vertices`.
+pub struct Frame {
+    pub vertices: Vec<Vertex> = []
+    pub indices: Vec<u32> = []
+    pub calls: Vec<DrawCall> = []
+    /// How far down the window the Blood theme has poured: 0 is all glass, 1 all blood. The shader
+    /// recolours what is above the edge (see `blood_edge`), so no other code knows about themes.
+    pub blood: f32 = 0.0
+}
+
+/// Texture position of solid shapes: the atlas' white texel.
+pub const SOLID: Pos2 = Pos2 { x: 0.0, y: 0.0 }
+/// The same for colours the Blood theme must not change: the backdrop, the logo, the pour itself.
+pub const EXACT: Pos2 = Pos2 { x: -1.0, y: -1.0 }
+
+/// The y (points) of the pouring edge at `x`, for a window `height` points high. The fragment shader has
+/// the same formula.
+pub fn blood_edge(x: f32, height: f32, blood: f32) -> f32 {
+    blood * (height + 160.0) - 80.0 + 26.0 * std.f32.sin(x * 0.0115 + 1.3) + 15.0 * std.f32.sin(x * 0.031 + 4.1) + 9.0 * std.f32.sin(x * 0.073 + 0.7)
+}
+
+/// New pixels for a texture. Premultiplied RGBA, rows from the top.
+pub struct TextureUpdate {
+    pub id: TextureId
+    /// The whole texture's size; it is created or resized to this.
+    pub w: u32
+    pub h: u32
+    /// The part that changed: `rgba` holds `rw * rh` pixels for (`x`, `y`).
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub rw: u32
+    pub rh: u32
+    pub rgba: Vec<u8>
+}
+
+/// What the window does after a frame.
+pub struct Output {
+    pub cursor: Cursor = .Default
+    /// Text to put on the clipboard.
+    pub copied: Option<str> = .None
+    pub commands: Vec<WindowCommand> = []
+    pub textures: Vec<TextureUpdate> = []
+    /// Seconds until the next frame is needed even if nothing happens; 0 = right away, infinity = never.
+    pub repaint_after: f64 = std.f64.INFINITY
+    /// Tags of pictures of this frame that somebody asked for (`Ui.request_screenshot`).
+    pub screenshots: Vec<u64> = []
+}
+
+/// A picture of the window. Premultiplied RGBA, rows from the top.
+pub struct Screenshot { pub tag: u64, pub w: u32, pub h: u32, pub rgba: Vec<u8> }

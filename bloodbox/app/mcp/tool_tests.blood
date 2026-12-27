@@ -1,0 +1,61 @@
+/// Port of the tests in src/mcp/tool.rs.
+namespace mcp.tool
+
+priv fn tool() -> Tool {
+    Tool {
+        name: "try_it", title: "Try it", about: "A tool for tests.", risk: .Change
+        args: [
+            int("pid", 1, 100, "The process.").required(), text("name", "Its name."), flag("tree", "Everything it started too.")
+            one_of("sort", ["cpu", "memory"], "Order."), texts("paths", 2, "Files."), reason().required()
+        ]
+        doing: { _a => "Tried it" }, run: mcp.tools.nothing()
+    }
+}
+
+priv fn checked(t: str) -> Result<Args, str> {
+    let j = mcp.json.parse(t).ok() ?? mcp.json.Json.Null
+    tool().check(.Some(j))
+}
+priv fn args(t: str) -> Args { match move checked(t) { .Ok(a) => move a, .Err(e) => { assert e == ""; Args { given: .Null } } } }
+priv fn wrong(t: str) -> str { match move checked(t) { .Ok(_) => "", .Err(e) => move e } }
+
+test "schema and checks come from one definition" {
+    let d = tool().describe()
+    let s = d.get("inputSchema") ?? mcp.json.Json.Null
+    assert (s.get("required") ?? mcp.json.Json.Null).text() == "[\"pid\",\"reason\"]"
+    let props = s.get("properties") ?? mcp.json.Json.Null
+    assert (props.at("sort", "enum") ?? mcp.json.Json.Null).text() == "[\"cpu\",\"memory\"]"
+    assert d.at("annotations", "readOnlyHint") == .Some(mcp.json.Json.Bool(false))
+}
+
+test "forgiving where it is harmless" {
+    let a = args("{\"pid\":\" 7 \",\"name\":\"  x  \",\"tree\":\"True\",\"sort\":\"CPU\",\"paths\":\"C:\\\\a\",\"reason\":null}")
+    assert a.int("pid") == .Some(7) && a.text("name") == .Some("x") && a.flag("tree") && a.text("sort") == .Some("cpu")
+    assert a.texts("paths") == ["C:\\a"]
+    // null is not given; a missing reason never fails a call.
+    assert !a.has("reason")
+    assert args("{\"pid\":7.0,\"name\":42}").text("name") == .Some("42")
+    assert args("{\"pid\":\"+7\"}").int("pid") == .Some(7)
+    assert a.text_or("name", "it") == "x" && a.text_or("nope", "it") == "it"
+}
+
+test "the same call is known again" {
+    assert args("{\"pid\":7,\"sort\":\"CPU\",\"reason\":\"a\"}").same() == args("{\"reason\":\"b\",\"sort\":\"cpu\",\"pid\":\"7\"}").same()
+    assert args("{\"pid\":7}").same() != args("{\"pid\":8}").same()
+    assert args("{\"pid\":7}").same() != args("{\"pid\":7,\"tree\":true}").same()
+}
+
+test "errors say how to fix it" {
+    assert wrong("{}") == "try_it needs \"pid\": The process."
+    assert wrong("{\"pid\":null}") == "try_it needs \"pid\": The process."
+    assert wrong("{\"pid\":0}") == "\"pid\" must be between 1 and 100."
+    assert wrong("{\"pid\":1.5}") == "\"pid\" must be a whole number."
+    assert wrong("{\"pid\":\"99999999999999999999\"}") == "\"pid\" must be a whole number."
+    assert wrong("{\"pid\":1,\"sort\":\"size\"}") == "\"sort\" must be one of: cpu, memory."
+    assert wrong("{\"pid\":1,\"tree\":1}") == "\"tree\" must be true or false."
+    assert wrong("{\"pid\":1,\"paths\":[\"a\",\"b\",\"c\"]}") == "\"paths\" takes at most 2 at a time."
+    assert wrong("{\"pid\":1,\"paths\":[1]}") == "\"paths\" must be a list of texts."
+    assert wrong("{\"pid\":1,\"force\":true}") == "try_it has no argument \"force\". It takes: pid, name, tree, sort, paths, reason."
+    assert tool().check(.Some(mcp.json.Json.Int(1))).is_err()
+    assert tool().check(.None).is_err()
+}

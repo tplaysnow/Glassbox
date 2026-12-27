@@ -1,0 +1,45 @@
+/// What a row says, and how the rows share the list. Port of the tests in src/mcpui/connect.rs.
+namespace mcpui.connect
+
+/// A row that says `text` in this mood, with a button of that name.
+priv fn says(link: mcp.connect.Link, used: Option<(u64, u32)>, text: str, mood: Mood, button: Option<str>) -> bool {
+    let s = ""
+    let (m, b) = describe(mut s, link, used)
+    let name: Option<str> = if b is .Some(b) { .Some(b.label()) } else { .None }
+    s == text && m == mood && name == button
+}
+
+test "rows say what is going on" {
+    assert says(.Off, .None, "", .Quiet, .Some("Connect"))
+    assert says(.Off, .Some((2, 23)), "", .Quiet, .Some("Connect"))
+    assert says(.Working, .None, "Setting it up…", .Quiet, .None)
+    assert says(.On, .None, "Connected", .On, .Some("Disconnect"))
+    assert says(.On, .Some((2, 23)), "Active 2 s ago · 23 calls", .On, .Some("Disconnect"))
+    assert says(.Moved, .Some((2, 23)), "Set up for a ${brand.EXE} in another place", .Care, .Some("Fix"))
+    assert says(.Failed("No."), .None, "No.", .Bad, .Some("Try again"))
+    // Just set up: what to do next, until the app has called.
+    assert says(.Done("Restart Codex to use it."), .None, "Restart Codex to use it.", .Done, .Some("Disconnect"))
+    assert says(.Done("Restart Codex to use it."), .Some((0, 1)), "Active now · 1 call", .On, .Some("Disconnect"))
+}
+
+test "rows fill the list or show that it goes on" {
+    assert row_height(308.0, [0.0f32; 6]) == 50.0
+    assert row_height(900.0, [0.0f32; 6]) == ROW_MAX
+    for more in [[0.0f32; 9], [0.0, 0.0, LINE, 0.0, LINE, 0.0, 2.0 * LINE, 0.0, 0.0]] {
+        for room in 107..350 {
+            let row = row_height(room.to_f32(), more)
+            let y = LIST_TOP
+            let cut: Option<f32> = .None
+            for m in more {
+                y += row + m
+                if y > room.to_f32() { cut = .Some((y - room.to_f32()) / (row + m)); break }
+            }
+            assert row >= ROW_MIN && row <= ROW_MAX && cut is .Some(c) && c >= 0.3 && c < 0.7
+        }
+    }
+}
+
+test "apps are known by the name they use" {
+    assert same_name("opencode", "OpenCode") && same_name("LM Studio", "lm-studio") && same_name("Claude Code", "Claude Code")
+    assert !same_name("Claude", "Claude Code") && !same_name("Codex", "Cursor") && !same_name("Cursor", "")
+}

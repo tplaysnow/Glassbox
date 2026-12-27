@@ -1,0 +1,31 @@
+namespace gui.platform
+
+test "the icon is a rounded tile" {
+    let px = render_icon(64)
+    assert px.len() == 64 * 64 * 4
+    // Corners are clear, the middle is solid, the pulse line is white.
+    assert px[3] == 0 && px[63 * 4 + 3] == 0
+    let middle: u64 = (32 * 64 + 32) * 4
+    assert px[middle + 3] == 255
+    let line: u64 = (35 * 64 + 17) * 4
+    assert px[line] > 240 && px[line + 1] > 240 && px[line + 2] > 240
+}
+
+test "resizing keeps flat pictures flat" {
+    let flat: Vec<u8> = Vec.filled(64 * 64 * 4, 77u8)
+    for to in [16u32, 32, 48, 100] {
+        let out = resize_icon(flat, 64, to)
+        assert out.len() == (to * to * 4).to_u64()
+        for b in out { assert b == 77 }
+    }
+    assert resize_icon(flat, 64, 64) == flat
+}
+
+test "an icon image is upside down, blue first, with an empty mask" {
+    // Two by two: red, green / blue, clear
+    let px: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]
+    let b = icon_image(px, 2)
+    assert b.len() == 40 + 16 + 8
+    assert std.bytes.load_u32_le(b, 8) == 4
+    assert b[40..56] == [255u8, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255]
+}

@@ -1,0 +1,32 @@
+/// Who else wants fresh data. The Network, Storage and GPU hubs only work while their tab is on screen;
+/// when an AI app asks for that data, a `Demand` keeps the hub working for a few more seconds, whatever
+/// tab is shown. Port of `src/demand.rs`. It lives inside a hub's state, behind the hub's lock.
+namespace demand
+
+/// "Wanted until" for each of a hub's pages.
+pub struct Demand { priv until: Vec<Option<os.Instant>> }
+
+pub fn Demand.new(pages: u64) -> Demand { Demand { until: Vec.filled(pages, Option<os.Instant>.None) } }
+
+/// Page `i` is wanted for at least `secs` from `now`. A shorter wish never cuts a longer one.
+pub fn Demand.want(mut d: Demand, i: u64, secs: f64, now: os.Instant) {
+    let end = now.plus(secs)
+    let later = if d.until[i] is .Some(old) { old < end } else { true }
+    if later { d.until[i] = .Some(end) }
+}
+
+pub fn Demand.wants(d: Demand, i: u64, now: os.Instant) -> bool { if d.until[i] is .Some(end) { now < end } else { false } }
+
+pub fn Demand.any(d: Demand, now: os.Instant) -> bool { d.next_end(now) is .Some(_) }
+
+/// When something wanted now stops being wanted, for a worker that sleeps until something changes.
+pub fn Demand.next_end(d: Demand, now: os.Instant) -> Option<os.Instant> {
+    let first: Option<os.Instant> = .None
+    for u in d.until {
+        if u is .Some(end) && now < end {
+            let sooner = if first is .Some(f) { end < f } else { true }
+            if sooner { first = .Some(end) }
+        }
+    }
+    first
+}

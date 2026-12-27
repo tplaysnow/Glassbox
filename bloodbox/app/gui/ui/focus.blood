@@ -1,0 +1,125 @@
+/// Which widget the keyboard goes to. Port of `Focus` in egui's memory/mod.rs.
+namespace gui
+
+/// Keys a focused widget wants for itself: they don't move the focus away.
+@derive(Copy)
+priv struct KeyLock { tab: bool = false, side: bool = false, updown: bool = false, escape: bool = false }
+
+@derive(Copy, Eq)
+priv enum Way { Stay, Up, Right, Down, Left, Previous, Next }
+
+priv struct Focus {
+    /// Who has it.
+    now: Option<Id> = .None
+    lock: KeyLock = KeyLock {}
+    /// Who had it at the start of the frame.
+    before: Option<Id> = .None
+    /// Who gets it in the next frame.
+    next: Option<Id> = .None
+    /// The next widget that can have it gets it.
+    hand_on: bool = false
+    way: Way = .Stay
+    /// The last widget that said it could have the focus.
+    last: Option<Id> = .None
+}
+
+priv fn focus_set(mut f: Focus, id: Option<Id>) {
+    f.now = id
+    f.lock = KeyLock {}
+}
+
+priv fn focus_begin(mut f: Focus, events: Vec<Event>) {
+    f.before = f.now
+    if f.next is .Some(_) { focus_set(mut f, f.next); f.next = .None }
+    let lock = f.lock
+    f.way = .Stay
+    for e in events {
+        if e is .Key { key, pressed, mods, .. } && pressed {
+            match key {
+                .ArrowUp => { if !lock.updown { f.way = .Up } }
+                .ArrowDown => { if !lock.updown { f.way = .Down } }
+                .ArrowLeft => { if !lock.side { f.way = .Left } }
+                .ArrowRight => { if !lock.side { f.way = .Right } }
+                .Tab => { if !lock.tab { f.way = if mods.shift { .Previous } else { .Next } } }
+                .Escape => { if !lock.escape { focus_set(mut f, .None); f.way = .Stay } }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `id` can have the focus: called for every such widget, in the order they are made.
+priv fn focus_offer(mut f: Focus, id: Id) {
+    if f.hand_on && f.before != .Some(id) {
+        focus_set(mut f, .Some(id))
+        f.hand_on = false
+    } else if f.now == .Some(id) {
+        if f.way == .Next {
+            focus_set(mut f, .None)
+            f.hand_on = true
+            f.way = .Stay
+        } else if f.way == .Previous {
+            // One frame later, so that the widget notices getting it.
+            f.next = f.last
+            f.way = .Stay
+        }
+    } else if f.now is .None && !f.hand_on {
+        if f.way == .Next { focus_set(mut f, .Some(id)); f.way = .Stay } else if f.way == .Previous { focus_set(mut f, f.last); f.way = .Stay }
+    }
+    f.last = .Some(id)
+}
+
+/// The end of the frame: the arrow keys move the focus, and a widget that is gone loses it.
+priv fn focus_end(mut f: Focus, widgets: Widgets, before: Widgets) {
+    if focus_neighbour(f, widgets, before) is .Some(id) { focus_set(mut f, .Some(id)) }
+    if f.now is .Some(id) && f.before == .Some(id) && !reacts(widgets, id) { focus_set(mut f, .None) }
+}
+
+priv fn reacts(widgets: Widgets, id: Id) -> bool { if widget_of(widgets, id) is .Some(w) { w.sense.interactive() } else { false } }
+
+/// How far `a` is beside `b` along one axis, or 0 if they overlap by half.
+priv fn apart(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+    let overlap = std.f32.min(a1, b1) - std.f32.max(a0, b0)
+    if overlap >= 0.5 * std.f32.min(b1 - b0, a1 - a0) { 0.0 } else { 0.5 * (a0 + a1) - 0.5 * (b0 + b1) }
+}
+
+priv fn focus_neighbour(f: Focus, widgets: Widgets, before: Widgets) -> Option<Id> {
+    let way = match f.way { .Up => Vec2 { x: 0.0, y: -1.0 }, .Right => Vec2 { x: 1.0, y: 0.0 }, .Down => Vec2 { x: 0.0, y: 1.0 }, .Left => Vec2 { x: -1.0, y: 0.0 }, _ => { return .None } }
+    let .Some(id) = f.now else { return .None }
+    let .Some(from) = widget_of(widgets, id) else { return .None }
+    if !from.sense.interactive() { return .None }
+    let best: Option<Id> = .None
+    let best_score = std.f32.INFINITY
+    for w in widgets.list {
+        if w.id == id || !w.sense.interactive() || !(w.enabled || was_enabled(before, w.id)) { continue }
+        let to = Vec2 {
+            x: apart(w.rect.min.x, w.rect.max.x, from.rect.min.x, from.rect.max.x),
+            y: apart(w.rect.min.y, w.rect.max.y, from.rect.min.y, from.rect.max.y),
+        }
+        // Only what lies within 45 degrees of the way.
+        let straight = to.normalized().dot(way)
+        if 0.70710677 <= straight {
+            let score = to.length() / (straight * straight)
+            if score < best_score { best_score = score; best = .Some(w.id) }
+        }
+    }
+    best
+}
+
+priv fn was_enabled(before: Widgets, id: Id) -> bool { if widget_of(before, id) is .Some(w) { w.enabled } else { false } }
+
+// ------------------------------------------------------------------ for widgets
+
+/// The widget the keyboard goes to.
+pub fn Ui.focused_id(ui: Ui) -> Option<Id> { ui.focus.now }
+pub fn Ui.has_focus(ui: Ui, id: Id) -> bool { ui.focus.now == .Some(id) }
+/// It had the focus when this frame began (`had_focus_last_frame`).
+pub fn Ui.had_focus(ui: Ui, id: Id) -> bool { ui.focus.before == .Some(id) }
+pub fn Ui.lost_focus(ui: Ui, id: Id) -> bool { ui.had_focus(id) && !ui.has_focus(id) }
+pub fn Ui.gained_focus(ui: Ui, id: Id) -> bool { !ui.had_focus(id) && ui.has_focus(id) }
+pub fn Ui.request_focus(mut ui: Ui, id: Id) { focus_set(mut ui.focus, .Some(id)) }
+pub fn Ui.surrender_focus(mut ui: Ui, id: Id) { if ui.has_focus(id) { focus_set(mut ui.focus, .None) } }
+/// Keys belong to a widget now, not to the app's shortcuts.
+pub fn Ui.wants_keyboard(ui: Ui) -> bool { ui.focus.now is .Some(_) }
+
+priv fn set_key_lock(mut ui: Ui, id: Id, lock: KeyLock) { if ui.had_focus(id) && ui.has_focus(id) { ui.focus.lock = lock } }

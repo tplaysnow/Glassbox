@@ -1,0 +1,202 @@
+namespace gui
+
+test "the middle of the screen" {
+    assert centered_at(vec2(1920.0, 1080.0), vec2(1200.0, 780.0)) == .Some(pos2(360.0, 150.0))
+    assert centered_at(vec2(0.0, 0.0), vec2(1200.0, 780.0)) == .None
+}
+
+test "sizes at another scale" {
+    assert platform.rescaled(1200, 96, 144) == 1800
+    assert platform.rescaled(1800, 144, 96) == 1200
+    assert platform.rescaled(1001, 144, 120) == 834
+}
+
+/// A picture with one red square of 10 by 10 points at the top left, and a blue one 8 pixels wide next to it, from a
+/// texture of 2 by 1 texels.
+priv fn squares(ppp: f32) -> Frame {
+    let f = Frame {}
+    let corner = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for n in 0..2u32 {
+        for c in corner {
+            let x = if n == 0 { c.0 * 10.0 } else { 10.0 + c.0 * 8.0 / ppp }
+            // The second square is texel 1 all over.
+            f.vertices.push(Vertex { pos: pos2(x, c.1 * 10.0), uv: if n == 0 { SOLID } else { pos2(1.5, 0.5) }, color: if n == 0 { premul(255, 0, 0, 255) } else { premul(255, 255, 255, 255) } })
+        }
+        for i in [0u32, 1, 2, 0, 2, 3] { f.indices.push(n * 4 + i) }
+        f.calls.push(DrawCall { clip: EVERYTHING, texture: ATLAS, first: n * 6, count: 6 })
+    }
+    f
+}
+
+priv fn point(b: [u8], w: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let at = ((y * w + x) * 4).to_u64()
+    (b[at], b[at + 1], b[at + 2], b[at + 3])
+}
+
+test "a hidden window draws, listens and closes" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some(w) = Window.open(WindowOptions { title: "Test", size: vec2(800.0, 530.0), position: .Some(pos2(-6000.0, 60.0)), visible: false, active: false }) else { assert false; return }
+        let input = Input {}
+        assert w.next(mut input)
+        assert input.events.is_empty() && !input.focused && !input.minimized && !input.maximized
+        assert std.f32.abs(input.screen.width() - 800.0) < 1.0 && std.f32.abs(input.screen.height() - 530.0) < 1.0
+        let out = Output {}
+        let texels: Vec<u8> = []
+        texels.push_bytes([255u8, 255, 255, 255, 0, 0, 255, 255])
+        out.textures.push(TextureUpdate { id: ATLAS, w: 2, h: 1, rw: 2, rh: 1, rgba: move texels })
+        out.screenshots.push(7)
+        w.present(squares(input.ppp), mut out)
+        assert out.screenshots.is_empty() && out.textures.is_empty()
+        let shots = w.take_screenshots()
+        assert shots.len() == 1 && shots[0].tag == 7
+        let (sw, half) = (shots[0].w, (5.0 * input.ppp).to_u32())
+        // Dithering moves nothing that is fully on or fully off.
+        assert point(shots[0].rgba, sw, half, half) == (255, 0, 0, 255)
+        assert point(shots[0].rgba, sw, (10.0 * input.ppp).to_u32() + 4, half) == (0, 0, 255, 255)
+        assert point(shots[0].rgba, sw, half, 100) == (0, 0, 0, 0)
+        assert w.take_screenshots().is_empty()
+        assert w.max_texture_side() >= 2048
+
+        // WM_MOUSEMOVE, WM_MOUSEWHEEL
+        let _ = os.User.post_message(w.hwnd(), 0x200, 0, 30 | 40 << 16)
+        let _ = os.User.post_message(w.hwnd(), 0x20A, 120 << 16, 0)
+        let seen: Vec<Event> = []
+        let wheel = false
+        while !wheel {
+            assert w.next(mut input)
+            for e in input.events { seen.push(e.clone()); if e is .Wheel { .. } { wheel = true } }
+            let quiet = Output {}
+            w.present(Frame {}, mut quiet)
+        }
+        assert seen[0] == Event.PointerMoved(pos2(30.0 / input.ppp, 40.0 / input.ppp))
+
+        // Another thread wakes it.
+        w.waker().wake()
+        assert w.next(mut input)
+        // (Windows may add that the real mouse is elsewhere.)
+        for e in input.events { assert e == Event.PointerGone }
+
+        // Half of an emoji, then the other: one text. (WM_CHAR without a key, as input methods send it.)
+        let _ = os.User.post_message(w.hwnd(), 0x102, 0xD83D, 1)
+        let _ = os.User.post_message(w.hwnd(), 0x102, 0xDE00, 1)
+        let text = ""
+        while text.is_empty() {
+            assert w.next(mut input)
+            for e in input.events { if e is .Text(s) { text = s.clone() } }
+        }
+        assert text == "\u{1f600}"
+
+        // WM_DPICHANGED: moved to a screen with 192 dots per inch. The window stays as big in points.
+        let before = input.screen.size()
+        let place = os.alloc(16)
+        for i in 0..4u64 { os.store_u32(place + i * 4, [0u32, 0, 1600, 1060][i]) }
+        let _ = os.User.send_message(w.hwnd(), 0x2E0, 192 | 192 << 16, place.to_i64())
+        os.free(place)
+        assert w.next(mut input) && input.ppp == 2.0
+        assert std.f32.abs(input.screen.width() - before.x) <= 1.0 && std.f32.abs(input.screen.height() - before.y) <= 1.0
+
+        // A fixed clock counts frames.
+        w.use_fixed_clock(0.5)
+        for n in 0..3u64 {
+            assert w.next(mut input)
+            assert input.time == n.to_f64() * 0.5 && input.focused
+            w.present(Frame {}, mut out)
+        }
+        out.commands.push(.Close)
+        w.present(Frame {}, mut out)
+        assert !w.next(mut input)
+        assert !w.next(mut input) && !w.has_failed()
+    } }
+}
+
+/// Waits for the next frame's events that `wanted` likes, and gives them to `out`.
+priv fn gather(mut w: Window, mut input: Input, mut out: Vec<Event>, count: u64, wanted: fn(Event) -> bool) needs { os.Host } {
+    while out.len() < count && w.next(mut input) { for e in input.events { if wanted(e) { out.push(e.clone()) } } }
+}
+priv fn from_ime(e: Event) -> bool { e is .Ime(_) }
+
+/// The frame after everything that was sent.
+priv fn settle(mut w: Window, mut input: Input) needs { os.Host } {
+    let _ = os.User.send_message(w.hwnd(), 0x0F, 0, 0)
+    let _ = w.next(mut input)
+}
+
+test "sizes, a maximized window, workers and input methods" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Too small: it gets its smallest size.
+        let .Some(w) = Window.open(WindowOptions { title: "Test", size: vec2(300.0, 200.0), min_size: vec2(780.0, 520.0), position: .Some(pos2(-6000.0, 60.0)), visible: false, active: false }) else { assert false; return }
+        let input = Input {}
+        assert w.next(mut input)
+        assert std.f32.abs(input.screen.width() - 780.0) < 1.0 && std.f32.abs(input.screen.height() - 520.0) < 1.0
+        let k = input.ppp
+        // WM_GETMINMAXINFO: no edge can be dragged further in than that. The rest is left to Windows.
+        let info = os.alloc(40)
+        for i in 0..10u64 { os.store_u32(info + i * 4, 7) }
+        let _ = os.User.send_message(w.hwnd(), 0x24, 0, info.to_i64())
+        assert os.load_u32(info + 24) == std.f32.round(780.0 * k).to_u32() && os.load_u32(info + 28) == std.f32.round(520.0 * k).to_u32()
+        assert os.load_u32(info + 20) == 7 && os.load_u32(info + 32) == 7
+        // WM_NCCALCSIZE: the inside is the whole window, no frame.
+        let area = [100u32, 100, 1100, 900]
+        for i in 0..4u64 { os.store_u32(info + i * 4, area[i]) }
+        assert os.User.send_message(w.hwnd(), 0x83, 1, info.to_i64()) == 0
+        for i in 0..4u64 { assert os.load_u32(info + i * 4) == area[i] }
+        os.free(info)
+
+        // A window that is maximized from the start, and hidden. Windows makes it larger than the screen, for a frame that isn't
+        // there; the inside gets the room beside the taskbar.
+        let b = platform.Inbox.new()
+        let unset = -2_147_483_648i32
+        let hwnd = os.User.create_window(EX_STYLE, os.wide(CLASS), os.wide("Test"), STYLE | 0x100_0000, unset, unset, unset, unset, 0, 0, os.Kernel.module_handle(.None), b.at)
+        assert hwnd != 0
+        let screen = os.MonitorInfo {}
+        assert os.User.monitor_info(os.User.monitor_from_window(hwnd, 1), mut screen) != 0
+        let inside = os.Box4 {}
+        assert os.User.client_rect(hwnd, mut inside) != 0
+        assert inside.right == screen.work.right - screen.work.left && inside.bottom == screen.work.bottom - screen.work.top
+        let _ = os.User.destroy_window(hwnd)
+        b.close()
+
+        // WM_SIZE says how the window is now. Minimized it has no size; the last one stays.
+        let size = 900i64 | 600 << 16
+        let _ = os.User.send_message(w.hwnd(), 0x05, 2, size)
+        settle(mut w, mut input)
+        assert input.maximized && !input.minimized && input.screen == rect_at(Pos2 {}, 900.0 / k, 600.0 / k)
+        let _ = os.User.send_message(w.hwnd(), 0x05, 1, 0)
+        settle(mut w, mut input)
+        assert input.minimized && input.screen.width() == 900.0 / k
+        let _ = os.User.send_message(w.hwnd(), 0x05, 0, size)
+        settle(mut w, mut input)
+        assert !input.maximized && !input.minimized && !input.woken
+
+        // A worker's frame says so, once, whatever else happens.
+        w.waker().wake()
+        let _ = os.User.send_message(w.hwnd(), 0x0F, 0, 0)
+        while !input.woken { assert w.next(mut input) }
+        settle(mut w, mut input)
+        assert !input.woken
+
+        // An input method: only where the user types. WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION.
+        let _ = os.User.send_message(w.hwnd(), 0x10D, 0, 0)
+        settle(mut w, mut input)
+        assert !input.events.any { e => e is .Ime(_) }
+        w.set_ime(.Some(ltrb(10.0, 10.0, 90.0, 30.0)))
+        let seen: Vec<Event> = []
+        let _ = os.User.send_message(w.hwnd(), 0x10D, 0, 0)
+        let _ = os.User.send_message(w.hwnd(), 0x10D, 0, 0)
+        // Text longer than a record, with a pair of halves across the joint.
+        let long = "あいうえおかきくけこさ😀 more"
+        let units = os.wide(long)
+        platform.push_ime(w.inbox, .ImePreedit, units[0..units.len() - 1])
+        platform.push_ime(w.inbox, .ImeCommit, [])
+        // The text is given up.
+        let _ = os.User.send_message(w.hwnd(), 0x10F, 0, 0)
+        let _ = os.User.send_message(w.hwnd(), 0x10E, 0, 0)
+        gather(mut w, mut input, mut seen, 5, from_ime)
+        assert seen == [Event.Ime(.Enabled), .Ime(.Preedit(long)), .Ime(.Commit("")), .Ime(.Disabled), .Ime(.Disabled)]
+
+        let quiet = Output {}
+        quiet.commands.push(.Close)
+        w.present(Frame {}, mut quiet)
+        assert !w.next(mut input)
+    } }
+}

@@ -1,0 +1,191 @@
+/// Low-level probes: ICMP echo, ARP and the neighbor (ARP) cache. Port of `src/net/probe.rs`.
+/// Everything here blocks, may run on any thread and works without administrator rights.
+namespace net.probe
+
+@derive(Copy, Eq, Show)
+pub struct PingReply {
+    pub rtt_ms: f32
+    /// TTL of the reply (0 for IPv6, where Windows doesn't report the hop limit).
+    pub ttl: u8
+}
+
+/// One ICMP echo. Blocks for at most `timeout_ms`. IPv4 and IPv6.
+pub fn ping(ip: std.sys.IpAddr, timeout_ms: u32) -> Option<PingReply> needs { os.Host } { ping_all([Target { ip }], timeout_ms)[0] }
+
+/// Someone to ping.
+@derive(Copy)
+pub struct Target {
+    ip: std.sys.IpAddr
+    /// Where the address was learned (a DNS server, a neighbor), 0 if it doesn't matter: an IPv6 link-local address
+    /// (fe80::/10) is only reachable with that interface as its zone, like `ping fe80::1%22`.
+    if_index: u32 = 0
+}
+
+/// 32 bytes, like Windows' own ping.
+pub const PAYLOAD: [u8; 32] = b"abcdefghijklmnopqrstuvwabcdefghi"
+/// Room for one reply: `ICMP_ECHO_REPLY` or `ICMPV6_ECHO_REPLY`, the payload, an ICMP error and an `IO_STATUS_BLOCK`.
+pub const REPLY: u64 = 256
+priv const ERROR_IO_PENDING: u32 = 997
+
+/// An echo request on its way.
+@derive(Copy)
+priv struct Echo { n: u64, port: u64, event: u64, at: os.Instant }
+
+/// Pings all of them at the same time, on this thread, and says what came of each. Blocks for at most `timeout_ms`.
+/// Each reply sets an event of its own, so its time is taken the moment it is there.
+pub fn ping_all(to: [Target], timeout_ms: u32) -> Vec<Option<PingReply>> needs { os.Host } {
+    let ms = std.num.clamp(timeout_ms, 1, 10_000)
+    let out: Vec<Option<PingReply>> = Vec.filled(to.len(), .None)
+    let mem = os.alloc((to.len() + 1) * REPLY)
+    defer os.free(mem)
+    os.put_bytes(mem, PAYLOAD)
+    let sent: Vec<Echo> = []
+    for n in 0..to.len() { if send(to[n], n, mem, ms) is .Some(e) { sent.push(e) } }
+    while !sent.is_empty() {
+        let events = [e.event for e in sent]
+        let i = os.Lan.wait_any(events.len().to_u32(), events, 0, 5000).to_u64()
+        let now = os.now()
+        if i >= sent.len() { continue }
+        let e = sent[i]
+        let _ = try sent.remove(i)
+        out[e.n] = read_reply(mem + (e.n + 1) * REPLY, to[e.n].ip, now.since(e.at))
+        let _ = os.Kernel.close(e.event)
+        let _ = os.Net.icmp_close(e.port)
+    }
+    out
+}
+
+/// Sends the `n`th echo request; the payload is at the start of `mem`, and the reply comes to its place behind it.
+priv fn send(t: Target, n: u64, mem: u64, ms: u32) -> Option<Echo> needs { os.Host } {
+    let nobody = match t.ip {
+        .V4(v) => net.is_unspecified(v) || net.addr.is_broadcast(v) || net.addr.is_multicast(v)
+        .V6(v) => v == std.sys.Ipv6Addr.UNSPECIFIED || net.addr.is_multicast6(v)
+    }
+    if nobody { return .None }
+    let port = if t.ip is .V4(_) { os.Net.icmp_open() } else { os.Net.icmp6_open() }
+    if port == 0 || port == os.INVALID_HANDLE { return .None }
+    let e = Echo { n, port, event: os.Kernel.create_event(.None, 0, 0, .None), at: os.now() }
+    let (payload, reply) = (os.ptr(mem), os.ptr(mem + (n + 1) * REPLY))
+    let r = match t.ip {
+        .V4(v) => os.Lan.icmp_start(port, e.event, .None, .None, v.bits().swap_bytes(), payload, 32, .None, reply, REPLY.to_u32(), ms)
+        .V6(v) => {
+            let from = os.sock_addr(.V6(std.sys.Ipv6Addr.UNSPECIFIED), 0, 0)
+            let to = os.sock_addr(t.ip, 0, if net.addr.is_link_local6(v) { t.if_index } else { 0 })
+            os.Lan.icmp6_start(port, e.event, .None, .None, from, to, payload, 32, .None, reply, REPLY.to_u32(), ms)
+        }
+    }
+    if e.event != 0 && (r != 0 || os.Kernel.last_error() == ERROR_IO_PENDING) { return .Some(e) }
+    if e.event != 0 { let _ = os.Kernel.close(e.event) }
+    let _ = os.Net.icmp_close(port)
+    .None
+}
+
+/// What `ip` answered: the reply is at `at` and took `secs` to come. None if nobody did, or somebody else.
+pub fn read_reply(at: u64, ip: std.sys.IpAddr, secs: f64) -> Option<PingReply> needs { os.Host } {
+    // Never 0: less than 0.01 ms is noise anyway.
+    let rtt_ms = std.f64.max(secs * 1000.0, 0.01).to_f32()
+    match ip {
+        // The address, then the status; the TTL at 24.
+        .V4(v) => if os.Lan.icmp_parse(os.ptr(at), REPLY.to_u32()) == 0 || os.load_u32(at) != v.bits().swap_bytes() || os.load_u32(at + 4) != 0 { .None } else { .Some(PingReply { rtt_ms, ttl: os.load_u8(at + 24) }) }
+        // The status after the address, which takes 28 bytes.
+        .V6(_) => if os.Lan.icmp6_parse(os.ptr(at), REPLY.to_u32()) == 0 || os.load_u32(at + 28) != 0 { .None } else { .Some(PingReply { rtt_ms, ttl: 0 }) }
+    }
+}
+
+/// Not all zero, not broadcast, not multicast (bit 0 of the first octet).
+priv fn usable_mac(m: [u8; 6]) -> bool { m != [0; 6] && m[0] & 1 == 0 }
+
+/// A neighbor's MAC by an ARP request (SendARP). Blocks ~1–3 s for absent hosts.
+/// Windows answers from its cache when it already has an entry.
+pub fn arp(ip: std.sys.Ipv4Addr) -> Option<[u8; 6]> needs { os.Host } {
+    if net.is_unspecified(ip) || net.addr.is_broadcast(ip) || net.addr.is_multicast(ip) || net.is_loopback(ip) { return .None }
+    let out: [u32; 2] = [0; 2]
+    let n: u32 = 6
+    if os.Net.send_arp(ip.bits().swap_bytes(), 0, mut out, mut n) != 0 || n < 6 { return .None }
+    let mac = unpack(out[0], out[1])
+    if usable_mac(mac) { .Some(mac) } else { .None }
+}
+
+/// The MAC in two little-endian words.
+priv fn unpack(a: u32, b: u32) -> [u8; 6] { [a.to_u8(), (a >> 8).to_u8(), (a >> 16).to_u8(), (a >> 24).to_u8(), b.to_u8(), (b >> 8).to_u8()] }
+
+// MIB_IPNET_ROW2: 88 bytes.
+priv const ROW: u64 = 88
+priv const ROW_INTERFACE: u64 = 28
+priv const ROW_MAC: u64 = 40
+priv const ROW_MAC_LEN: u64 = 72
+priv const ROW_STATE: u64 = 76
+
+/// Fresh ARP on one interface: drops the cached entry and asks the wire (ResolveIpNetEntry2), so unlike `arp`
+/// it doesn't trust a stale entry. Blocks ~3 s for absent hosts. The error is Windows' (67 when nobody answered).
+pub fn resolve(if_index: u32, ip: std.sys.Ipv4Addr) -> Result<[u8; 6], u32> needs { os.Host } {
+    let row: [u64; 11] = [0; 11]
+    row[0] = os.AF_INET.to_u64() | (ip.bits().swap_bytes().to_u64() << 32)
+    row[3] = if_index.to_u64() << 32
+    let r = os.Net.resolve_neighbor(mut row, .None)
+    if r != 0 { return .Err(r) }
+    let mac = unpack(row[5].to_u32(), (row[5] >> 32).to_u32())
+    if row[9].to_u32() == 6 && usable_mac(mac) { .Ok(mac) } else { .Err(0) }
+}
+
+/// What the neighbor cache knows about an entry (NL_NEIGHBOR_STATE).
+@derive(Copy, Eq, Show)
+pub enum NeighborState {
+    /// Nobody answered ARP.
+    Unreachable
+    /// ARP request sent, no answer yet.
+    Incomplete
+    /// Windows is re-confirming a cached entry.
+    Probe
+    Delay
+    /// Cached, but not confirmed recently.
+    Stale
+    /// Answered ARP recently.
+    Reachable
+    /// Static entry.
+    Permanent
+}
+
+priv const STATES: [NeighborState; 7] = [.Unreachable, .Incomplete, .Probe, .Delay, .Stale, .Reachable, .Permanent]
+
+/// One IPv4 neighbor-cache entry.
+@derive(Copy)
+pub struct Neighbor {
+    pub if_index: u32
+    pub ip: std.sys.Ipv4Addr
+    /// None for entries without a usable unicast MAC (incomplete, unreachable, multicast…).
+    pub mac: Option<[u8; 6]>
+    pub state: NeighborState
+}
+
+/// The whole IPv4 neighbor cache, every state, every interface. Cheap (one GetIpNetTable2 call).
+pub fn neighbor_table() -> Vec<Neighbor> needs { os.Host } {
+    let table: u64 = 0
+    if os.Net.neighbor_table(os.AF_INET, mut table) != 0 || table == 0 { return [] }
+    let n = os.load_u32(table).to_u64()
+    let rows = os.bytes_at(table + 8, n * ROW)
+    os.Net.free_table(table)
+    let out: Vec<Neighbor> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row = rows.view_of()[i * ROW..(i + 1) * ROW]
+        let state = std.bytes.load_u32_le(row, ROW_STATE).to_u64()
+        if std.bytes.load_u16_le(row, 0) != os.AF_INET || state >= STATES.len() { continue }
+        let s = STATES[state]
+        // Incomplete and unreachable rows can carry a stale address from an earlier resolution.
+        let resolved = !(s is .Incomplete | .Unreachable) && std.bytes.load_u32_le(row, ROW_MAC_LEN) == 6
+        let mac = unpack(std.bytes.load_u32_le(row, ROW_MAC), std.bytes.load_u32_le(row, ROW_MAC + 4))
+        out.push(Neighbor {
+            if_index: std.bytes.load_u32_le(row, ROW_INTERFACE), ip: os.ipv4_in(row, 4)
+            mac: if resolved && usable_mac(mac) { .Some(mac) } else { .None }, state: s
+        })
+    }
+    out
+}
+
+/// The MAC of the neighbor at `ip` on interface `if_index`, if the cache has a resolved entry for it. (Rust's
+/// `neighbors()` lists them all; this one question is all anyone asks.)
+pub fn neighbor_mac(if_index: u32, ip: std.sys.Ipv4Addr) -> Option<[u8; 6]> needs { os.Host } {
+    if net.addr.is_multicast(ip) || net.addr.is_broadcast(ip) || net.is_unspecified(ip) { return .None }
+    for n in neighbor_table() { if n.if_index == if_index && n.ip == ip && n.mac is .Some(m) { return .Some(m) } }
+    .None
+}

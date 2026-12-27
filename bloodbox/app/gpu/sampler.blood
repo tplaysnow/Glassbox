@@ -1,0 +1,638 @@
+/// The GPU worker's state: which GPUs there are, their counters at the previous sample, and when the next one
+/// is due. `hub.blood` runs it. Port of the sampler in `src/gpu/mod.rs`.
+namespace gpu
+
+pub const NO_GPU: str = "Windows didn't report any GPUs."
+
+// Times in seconds.
+/// Check this often whether GPUs were added or removed (or a driver restarted), while sampling.
+priv const RELIST: f64 = 30.0
+/// After the adapter list changed or a read failed (a driver restart or update takes several seconds and
+/// removes and re-adds its GPU), check this often instead, for SETTLE after the last change.
+priv const RELIST_SOON: f64 = 2.0
+priv const SETTLE: f64 = 60.0
+/// After a baseline sample (the first one, or back from a pause), the first real one follows this soon.
+priv const QUICK: f64 = 0.25
+/// The Processes page's first rates follow its baseline this soon.
+priv const QUICK_PROCS: f64 = 0.5
+/// Regular samples are taken this long before the app's next refresh tick is expected, so the frame that
+/// tick draws shows them (a sample takes about 1 ms).
+priv const LEAD: f64 = 0.05
+/// Frames that start this soon after the worker asked for a repaint itself are its own, not the app's tick.
+priv const OWN_FRAMES: f64 = 0.05
+/// NVML is restarted after this many samples in a row in which every reading of a GPU it had read failed.
+priv const NVML_LOST: u32 = 3
+priv const NVIDIA: u32 = 0x10DE
+/// A node query slower than this (median, µs) means the driver does real work for each one (NVIDIA's take
+/// 0.2-1 ms each): then the per-process counters stay open while sampling, and every GPU's busy times come
+/// from them.
+priv const SLOW_NODE_US: u64 = 50
+/// `node_group` of a nameless node, which isn't shown.
+priv const HIDDEN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// One GPU being sampled.
+pub struct Live {
+    info: gpu.kmt.Adapter
+    /// The published state, histories included.
+    gpu: Gpu
+    /// Node index -> index into `gpu.engines`, or HIDDEN.
+    node_group: Vec<u64>
+    /// Each node's total busy time at the previous sample.
+    prev: Vec<Option<i64>>
+    /// The node whose clock is the core clock (the first 3D node).
+    node_3d: Option<u64>
+    /// Its place in NVML's list.
+    nvml: Option<u64> = .None
+    /// NVML has read this GPU since it was (re)loaded, and how many samples in a row every reading failed
+    /// since (a driver restart or update leaves NVML's session dead).
+    nvml_ok: bool = false
+    nvml_fails: u32 = 0
+    /// Its node queries are slow (None until measured on the first sample).
+    slow: Option<bool> = .None
+    /// The driver reports the 3D node's clock (seen on the first sample).
+    clock_known: bool = false
+    /// Busy percentages per engine and per node, while a sample is taken.
+    busy: Vec<f32> = []
+    node_busy: Vec<f32> = []
+}
+
+pub fn Live.new(move info: gpu.kmt.Adapter) -> Live {
+    let (names, node_group) = engine_groups(info.nodes)
+    let g = Gpu {
+        key: info.key
+        name: info.name.clone()
+        vendor: Vendor.from_pci_id(info.vendor_id)
+        kind: info.kind
+        driver_version: info.driver_version.clone()
+        driver_date: info.driver_date.clone()
+        location: if info.address is .Some(a) { .Some("PCI bus ${a.bus}, device ${a.device}, function ${a.function}") } else { .None }
+        wddm: info.wddm.clone()
+        util_hist: nan_hist()
+        engines: [Engine { name: n.clone(), hist: nan_hist() } for n in names]
+        dedicated_total: info.dedicated_total
+        shared_total: info.shared_total
+        mem_hist: nan_hist()
+        temp_hist: nan_hist()
+        power_hist: nan_hist()
+    }
+    Live {
+        gpu: move g
+        node_group: move node_group
+        prev: Vec.filled(info.nodes.len(), Option<i64>.None)
+        node_3d: info.nodes.find_index { n => n.name == "3D" }
+        info: move info
+    }
+}
+
+pub struct Sampler {
+    gpus: Vec<Live> = []
+    /// Every adapter key at the last listing (real GPUs or not), to notice changes cheaply.
+    keys: Vec<u64> = []
+    listed: Option<os.Instant> = .None
+    relist_now: bool = false
+    /// Until then the adapter list is checked every RELIST_SOON: it changed, a read failed or the listing
+    /// failed lately, and a driver restart brings more changes over several seconds.
+    settle_until: Option<os.Instant> = .None
+    error: Option<str> = .None
+    nvml: gpu.nvml.Nvml = gpu.nvml.Nvml.unloaded()
+    /// When NVML was last tried (None: not tried, or start over), and for which adapter list.
+    nvml_tried: Option<os.Instant> = .None
+    nvml_keys: Vec<u64> = []
+    /// The previous sample: when it was taken and whether it only set a baseline.
+    last: Option<(os.Instant, bool)> = .None
+    /// The next sample only sets a baseline (after a pause, rates over the gap would mean nothing).
+    rebase: bool = false
+    /// The app's refresh is paused: the published values stay as they are (see `freeze`).
+    frozen: bool = false
+    /// The app's first refresh tick since the previous sample (it times the next regular one), and when the
+    /// worker last asked for a frame itself (those frames aren't the app's tick).
+    app_tick: Option<os.Instant> = .None
+    kicked: Option<os.Instant> = .None
+    /// The GPU tab's Overview page is visible (read every sensor), and its Processes page.
+    full: bool = false
+    want_procs: bool = false
+    /// Per-process engine running times: for the process list, and for every GPU's busy times when one
+    /// GPU's node queries are slow.
+    engine_q: gpu.procs.EngineTimes = gpu.procs.EngineTimes.closed()
+    /// The engine counters couldn't be opened (retried now and then).
+    engine_failed: Option<os.Instant> = .None
+    /// Per-process memory: the Processes page only.
+    mem_q: gpu.procs.Memory = gpu.procs.Memory.closed()
+    /// The last engine sample's busy list, and what `aggregate` works with (reused).
+    busy: Vec<gpu.procs.Busy> = []
+    tally: gpu.procs.Tally = gpu.procs.Tally.new()
+    /// The Processes page opened and has no rows yet.
+    procs_pending: Option<os.Instant> = .None
+    procs: Vec<GpuProc> = []
+    procs_ready: bool = false
+    updated: Option<os.Instant> = .None
+    /// The last sample with real busy times.
+    measured: Option<os.Instant> = .None
+    /// How many of those there were since something was last hidden.
+    run: u64 = 0
+}
+
+priv fn earlier(a: os.Instant, b: os.Instant) -> os.Instant { if b < a { b } else { a } }
+priv fn later(a: os.Instant, b: os.Instant) -> os.Instant { if b > a { b } else { a } }
+
+/// When the next GPU sample is due; None while paused with nothing left to measure. The first sample,
+/// and the real one that follows a baseline, are taken even when paused, so what is on screen has values
+/// to freeze. A regular sample comes just before the app's next refresh tick (the app ticked at
+/// `app_tick`), so the frame that tick draws shows it; with no tick to go by, an interval after the last.
+pub fn Sampler.gpu_due(s: Sampler, interval: f64, now: os.Instant) -> Option<os.Instant> {
+    let .Some((t, baseline)) = s.last else { return .Some(now) }
+    if baseline { return .Some(if s.rebase { now } else { t.plus(QUICK) }) }
+    if interval == 0.0 { return .None }
+    if s.rebase { return .Some(now) }
+    match s.app_tick {
+        .Some(a) => .Some(earlier(later(a.plus(interval - LEAD), t.plus(interval * 0.75)), t.plus(interval * 1.5)))
+        .None => .Some(t.plus(interval))
+    }
+}
+
+/// A frame after a quiet spell started at `at`. The first since the previous sample, unless the worker
+/// asked for it, is the app's refresh tick: it times the next regular sample.
+pub fn Sampler.saw_tick(mut s: Sampler, at: os.Instant) {
+    let fresh = if s.last is .Some((t, _)) { at > t } else { false }
+    let own = if s.kicked is .Some(k) { at >= k && at < k.plus(OWN_FRAMES) } else { false }
+    if s.app_tick is .None && fresh && !own { s.app_tick = .Some(at) }
+}
+
+/// When the Processes page's first rows are due on their own: soon after it opened, unless a regular
+/// sample (which brings them anyway) comes first or right after.
+pub fn Sampler.procs_due(s: Sampler, interval: f64, now: os.Instant) -> Option<os.Instant> {
+    let .Some(opened) = s.procs_pending else { return .None }
+    let t = opened.plus(QUICK_PROCS)
+    if s.gpu_due(interval, now) is .Some(g) && g <= t.plus(QUICK) { .None } else { .Some(t) }
+}
+
+/// Nothing GPU-related is on screen: stop sampling until something is. The process list is kept while
+/// the app is paused (its values freeze), dropped otherwise. True if the published view changes.
+pub fn Sampler.hide(mut s: Sampler, paused: bool) -> bool needs { os.Host } {
+    s.rebase = true
+    s.run = 0
+    s.full = false
+    s.engine_q.close()
+    s.app_tick = .None
+    s.close_procs()
+    s.frozen = paused
+    !paused && s.drop_procs()
+}
+
+/// Paused with something on screen: the published values stay as they are and no query stays open.
+/// Only what the visible page never had is measured, once: the Overview's readings the card doesn't
+/// refresh, the Processes page's first rows (and the first sample, see `gpu_due`). True if the published
+/// view changes now.
+pub fn Sampler.freeze(mut s: Sampler, procs: bool, full: bool) -> bool needs { os.Host } {
+    s.frozen = true
+    let changed = full && !s.full && s.read_full(true)
+    s.full = full
+    if procs && !s.procs_ready { let _ = s.show_procs(true) } else { s.close_procs() }
+    changed
+}
+
+/// Back from a pause: the next sample is a baseline (rates over the pause would mean nothing). Rows kept
+/// through the pause stay on the Processes page until fresh ones replace them, and are dropped if it is
+/// gone. True if the published view changes now.
+pub fn Sampler.thaw(mut s: Sampler, procs: bool) -> bool {
+    if !s.frozen { return false }
+    s.frozen = false
+    s.rebase = true
+    !procs && s.drop_procs()
+}
+
+/// What is visible: the Processes page, and the Overview page (every sensor; elsewhere only the cheap
+/// ones refresh). True if the published view changes now.
+pub fn Sampler.show(mut s: Sampler, procs: bool, full: bool) -> bool needs { os.Host } {
+    // The Overview just opened: fill in the readings the card didn't refresh.
+    let changed = full && !s.full && s.read_full(false)
+    s.full = full
+    let listed = s.show_procs(procs)
+    changed || listed
+}
+
+/// Every NVML reading the Overview shows, now; `keep` leaves the card's own readings (temperature,
+/// power) as they are, for a paused app. True if any GPU got them.
+priv fn Sampler.read_full(mut s: Sampler, keep: bool) -> bool needs { os.Host } {
+    let changed = false
+    for l in mut s.gpus {
+        if l.nvml is .Some(i) {
+            let _ = if keep { s.nvml.read_extra(i, mut l.gpu.sensors) } else { s.nvml.read(i, mut l.gpu.sensors, true) }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Opens the process list's queries (its first rows follow soon), or closes them and drops the rows.
+/// True if the published view changes now.
+priv fn Sampler.show_procs(mut s: Sampler, on: bool) -> bool needs { os.Host } {
+    if !on {
+        s.close_procs()
+        return s.drop_procs()
+    }
+    if !s.want_procs {
+        s.want_procs = true
+        s.mem_q = gpu.procs.Memory.open()
+        s.procs_pending = .Some(os.now())
+    }
+    false
+}
+
+priv fn Sampler.close_procs(mut s: Sampler) needs { os.Host } {
+    s.want_procs = false
+    s.mem_q.close()
+    s.procs_pending = .None
+}
+
+/// True if there was a list to drop.
+priv fn Sampler.drop_procs(mut s: Sampler) -> bool {
+    let had = !s.procs.is_empty() || s.procs_ready
+    s.procs = []
+    s.procs_ready = false
+    had
+}
+
+/// Opens the engine counters when the process list or a slow GPU's samples need them, closes them
+/// otherwise.
+pub fn Sampler.ensure_engine_query(mut s: Sampler) needs { os.Host } {
+    let now = os.now()
+    // Paused, a slow GPU needs them only for a sample still to come.
+    let gpus = s.any_slow() && (!s.frozen || s.gpu_due(0.0, now) is .Some(_))
+    if !(s.want_procs || gpus) {
+        s.engine_q.close()
+    } else if !s.engine_q.is_open() && (if s.engine_failed is .Some(t) { now.since(t) >= RELIST } else { true }) {
+        // Its first sample is a baseline; rates follow with the next one.
+        s.engine_q = gpu.procs.EngineTimes.open()
+        s.engine_failed = if s.engine_q.is_open() { .None } else { .Some(os.now()) }
+    }
+}
+
+priv fn Sampler.any_slow(s: Sampler) -> bool { s.gpus.any { l => l.slow == .Some(true) } }
+
+/// The process list on its own (soon after the Processes page opened). True if it was produced;
+/// otherwise it comes with the next regular sample.
+pub fn Sampler.sample_procs(mut s: Sampler) -> bool needs { os.Host } {
+    let ok = s.engine_q.is_open() && s.engine_q.sample(mut s.busy)
+    if ok { s.build_procs() }
+    s.procs_pending = .None
+    ok
+}
+
+priv fn Sampler.build_procs(mut s: Sampler) needs { os.Host } {
+    s.mem_q.sample()
+    gpu.procs.aggregate(s.gpus, s.busy, s.mem_q.rows, mut s.tally, mut s.procs)
+    s.procs_ready = true
+    s.procs_pending = .None
+}
+
+priv fn Sampler.settling(s: Sampler, now: os.Instant) -> bool { if s.settle_until is .Some(t) { now < t } else { false } }
+
+/// The adapter list is due for a check: something failed, or RELIST passed (RELIST_SOON while settling).
+pub fn Sampler.relist_due(s: Sampler, now: os.Instant) -> bool {
+    let every = if s.settling(now) { RELIST_SOON } else { RELIST }
+    s.relist_now || (if s.listed is .Some(t) { now.since(t) >= every } else { true })
+}
+
+/// Re-reads the adapter list if it is due or something failed; keeps the state of GPUs still there.
+priv fn Sampler.relist(mut s: Sampler, now: os.Instant) needs { os.Host } {
+    if !s.relist_due(now) { return }
+    let first = s.listed is .None
+    s.listed = .Some(now)
+    let forced = s.relist_now
+    s.relist_now = false
+    let keys = gpu.kmt.adapter_keys()
+    if forced || s.error is .Some(_) || (if keys is .Some(k) { k != s.keys } else { true }) {
+        let known = [l.info.clone() for l in s.gpus]
+        s.apply_listing(now, first, forced, keys ?? [], gpu.kmt.enumerate(known))
+    }
+    // Also with an unchanged list: NVML may have failed to start while a driver restart was finishing.
+    s.attach_nvml(now)
+}
+
+/// Takes a new adapter listing: GPUs still there keep their state and histories, new ones start afresh.
+/// After a change, a forced listing (a read failed) or a failed one, the next checks come soon: a driver
+/// restart or update removes its GPU and adds it back under a new key over several seconds.
+pub fn Sampler.apply_listing(mut s: Sampler, now: os.Instant, first: bool, forced: bool, move keys: Vec<u64>, move list: Result<Vec<gpu.kmt.Adapter>, str>) needs { os.Host } {
+    let changed = keys != s.keys
+    let failed = list.is_err()
+    match move list {
+        .Ok(found) => {
+            let old: Vec<Live> = std.mem.take(mut s.gpus)
+            // An NVIDIA GPU NVML's session hasn't seen (re-added by a driver restart, or plugged in): its
+            // device handles are stale or missing, so NVML starts over.
+            if s.nvml.is_loaded() && found.any({ a => a.vendor_id == NVIDIA && !old.any({ l => l.info.key == a.key }) }) { s.reset_nvml() }
+            for info in move found {
+                let at = old.find_index { l => l.info.key == info.key } ?? old.len()
+                match move old.try_remove(at) { .Some(l) => { s.gpus.push(move l) }, .None => { s.gpus.push(Live.new(move info)) } }
+            }
+            s.gpus.sort_by { a, b => gpu_order(a.gpu, b.gpu) }
+            s.error = if s.gpus.is_empty() { .Some(NO_GPU) } else { .None }
+            s.keys = move keys
+        }
+        // Likely passing: the GPUs stay, with the keys they were listed under (so the next check lists
+        // again if those changed meanwhile).
+        .Err(e) => { if s.gpus.is_empty() { s.error = .Some(e.clone()) } }
+    }
+    if failed || (!first && (forced || changed)) { s.settle_until = .Some(now.plus(SETTLE)) }
+}
+
+/// Loads NVML for a list with an NVIDIA GPU (once per adapter list, as it's slow to start and pointless
+/// otherwise; again now and then while the list settles, as a driver restart may not be done yet) and
+/// matches GPUs to its devices.
+pub fn Sampler.attach_nvml(mut s: Sampler, now: os.Instant) needs { os.Host } {
+    let want = s.gpus.any { l => l.info.vendor_id == NVIDIA }
+    let retry = if s.nvml_tried is .Some(at) { s.nvml_keys != s.keys || (s.settling(now) && now.since(at) >= RELIST_SOON) } else { true }
+    if want && !s.nvml.is_loaded() && retry {
+        s.nvml_tried = .Some(now)
+        s.nvml_keys = s.keys.clone()
+        s.nvml = gpu.nvml.Nvml.load()
+        for l in mut s.gpus {
+            l.nvml_ok = false
+            l.nvml_fails = 0
+        }
+    }
+    for l in mut s.gpus {
+        l.nvml = if l.info.vendor_id == NVIDIA && l.info.address is .Some(a) { s.nvml.find(a) } else { .None }
+        l.gpu.vendor_driver = if l.nvml is .Some(_) { s.nvml.driver.clone() } else { .None }
+    }
+}
+
+/// Ends NVML's session so the next listing starts a new one.
+priv fn Sampler.reset_nvml(mut s: Sampler) needs { os.Host } {
+    s.nvml.close()
+    s.nvml_tried = .None
+}
+
+/// Every NVML reading of a GPU it could read before has failed for NVML_LOST samples: its session died
+/// (a driver restart or update).
+pub fn Sampler.nvml_lost(s: Sampler) -> bool {
+    s.nvml.is_loaded() && s.gpus.any({ l => l.nvml is .Some(_) && l.nvml_ok && l.nvml_fails >= NVML_LOST })
+}
+
+/// One sample of every GPU (and of the processes, while that page is open). The first sample, and the
+/// first after a pause, only reads counters as a baseline and adds nothing to the histories. True if it
+/// should be drawn right away rather than with the app's next tick: a baseline, or the first real values.
+pub fn Sampler.tick(mut s: Sampler) -> bool needs { os.Host } {
+    let now = os.now()
+    s.relist(now)
+    let baseline = s.rebase || s.last is .None
+    let first_real = if s.last is .Some((_, b)) { b } else { false }
+    let wall: Option<i64> = if !baseline && s.last is .Some((t, _)) { .Some((now.ns.saturating_sub(t.ns) / 100).to_i64()) } else { .None }
+    // With a slow GPU the counters stay open for as long as sampling goes on: then every GPU uses them.
+    let shared = s.engine_q.is_open() && s.any_slow()
+    let have_rates = s.engine_q.is_open() && s.engine_q.sample(mut s.busy)
+    let from = EngineSource { shared, have_rates, wall }
+    for l in mut s.gpus { if !sample_gpu(mut l, s.nvml, s.full, from, s.busy) { s.relist_now = true } }
+    if !baseline && (!shared || have_rates) {
+        s.measured = .Some(now)
+        s.run += 1
+    }
+    s.last = .Some((now, baseline))
+    s.rebase = false
+    s.app_tick = .None
+    s.updated = .Some(now)
+    if s.want_procs && have_rates { s.build_procs() }
+    if s.nvml_lost() {
+        s.reset_nvml()
+        s.relist_now = true
+    }
+    // A GPU measured slow just now needs the counters from the next sample on.
+    s.ensure_engine_query()
+    baseline || first_real
+}
+
+/// Hands the state to the UI's copy. True if it changed in a way to show right away: the process list's first
+/// rows (or none any more), an error appearing or clearing, GPUs coming or going.
+pub fn Sampler.publish(s: Sampler, mut v: GpuView) -> bool {
+    // The Processes page is wanted but Windows' GPU Engine counters wouldn't open (they're retried every
+    // RELIST): say so instead of "Measuring…" forever.
+    let no_list = s.want_procs && !s.engine_q.is_open() && s.engine_failed is .Some(_)
+    let same_gpus = v.gpus.len() == s.gpus.len()
+    if same_gpus { for i in 0..s.gpus.len() { if v.gpus[i].key != s.gpus[i].gpu.key { same_gpus = false } } }
+    let notable = v.procs_ready != s.procs_ready || (v.procs_error is .Some(_)) != no_list || v.error != s.error || !same_gpus
+    v.gpus.truncate(s.gpus.len())
+    for i in 0..s.gpus.len() { if i < v.gpus.len() { copy_gpu(s.gpus[i].gpu, mut v.gpus[i]) } else { v.gpus.push(s.gpus[i].gpu.clone()) } }
+    copy_procs(s.procs, mut v.procs)
+    v.procs_ready = s.procs_ready
+    v.procs_error = if no_list { .Some("Windows isn’t reporting GPU use per app: its GPU performance counters can’t be read.") } else { .None }
+    v.updated = s.updated
+    v.measured = s.measured
+    v.run = s.run
+    v.error = s.error.clone()
+    v.gen += 1
+    notable
+}
+
+/// `from` into `to`, reusing the memory `to` has.
+pub fn copy_view(from: GpuView, mut to: GpuView) {
+    to.gpus.truncate(from.gpus.len())
+    for i in 0..from.gpus.len() { if i < to.gpus.len() { copy_gpu(from.gpus[i], mut to.gpus[i]) } else { to.gpus.push(from.gpus[i].clone()) } }
+    copy_procs(from.procs, mut to.procs)
+    to.procs_ready = from.procs_ready
+    to.procs_error = from.procs_error.clone()
+    to.updated = from.updated
+    to.measured = from.measured
+    to.run = from.run
+    to.error = from.error.clone()
+    to.gen = from.gen
+}
+
+priv fn copy_procs(from: [GpuProc], mut to: Vec<GpuProc>) {
+    to.clear()
+    for p in from { to.push(p.clone()) }
+}
+
+/// A GPU's facts never change while it keeps its key, so only the readings are copied.
+priv fn copy_gpu(from: Gpu, mut to: Gpu) {
+    if to.key != from.key || to.engines.len() != from.engines.len() {
+        to = from.clone()
+        return
+    }
+    if to.vendor_driver != from.vendor_driver { to.vendor_driver = from.vendor_driver.clone() }
+    to.util = from.util
+    copy_hist(from.util_hist, mut to.util_hist)
+    for i in 0..from.engines.len() {
+        to.engines[i].util = from.engines[i].util
+        copy_hist(from.engines[i].hist, mut to.engines[i].hist)
+    }
+    to.dedicated_used = from.dedicated_used
+    to.shared_used = from.shared_used
+    copy_hist(from.mem_hist, mut to.mem_hist)
+    let reasons: Vec<str> = std.mem.take(mut to.sensors.throttle)
+    reasons.clear()
+    for r in from.sensors.throttle { reasons.push(r.clone()) }
+    to.sensors = Sensors { throttle: move reasons, ..from.sensors }
+    copy_hist(from.temp_hist, mut to.temp_hist)
+    copy_hist(from.power_hist, mut to.power_hist)
+    to.sensors_from = from.sensors_from.clone()
+}
+
+priv fn copy_hist(from: Vec<f32>, mut to: Vec<f32>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+/// Where GPUs get their busy times this sample: `shared` = from the per-process engine counters (open for
+/// good because a GPU's node queries are slow), if they have rates since the previous sample.
+/// `wall` is the time since the previous sample (100 ns units), None for a baseline sample (no rates, no
+/// history).
+@derive(Copy)
+priv struct EngineSource { shared: bool, have_rates: bool, wall: Option<i64> }
+
+/// Reads one GPU's counters into its published state. False if the adapter didn't answer (gone?).
+priv fn sample_gpu(mut l: Live, nvml: gpu.nvml.Nvml, full: bool, from: EngineSource, rates: [gpu.procs.Busy]) -> bool needs { os.Host } {
+    let key = l.info.key
+    let q = os.GpuQuery {}
+    let ok = true
+
+    // Engines: the busiest node of each type; overall: the busiest engine. From the per-process counters
+    // when they are shared (cheaper than asking the driver node by node, and the only cheap way for NVIDIA),
+    // else from Windows' node statistics. Each GPU's first sample also measures what its node queries cost.
+    zero(mut l.busy, l.gpu.engines.len())
+    let measured = false
+    let clock: Option<gpu.kmt.NodeTime> = .None
+    if from.shared && l.slow is .Some(_) {
+        if from.have_rates && from.wall is .Some(_) {
+            zero(mut l.node_busy, l.info.nodes.len())
+            for b in rates { if b.key == key && b.node.to_u64() < l.node_busy.len() { l.node_busy[b.node.to_u64()] += b.pct } }
+            for i in 0..l.node_busy.len() { raise(mut l.busy, l.node_group[i], std.f32.min(l.node_busy[i], 100.0)) }
+            measured = true
+        }
+        // The node times read earlier are stale now: back on node queries, the first one is a baseline.
+        for p in mut l.prev { p = .None }
+        // The core clock needs a node query; only on the GPU tab, when nothing better reports it.
+        if full && l.nvml is .None && l.clock_known && l.node_3d is .Some(n) { clock = gpu.kmt.node_time(key, l.info.nodes[n].index, mut q) }
+    } else {
+        let costs: Vec<u64> = []
+        for i in 0..l.info.nodes.len() {
+            let group = l.node_group[i]
+            if group == HIDDEN { continue }
+            let asked = os.now()
+            let answer = gpu.kmt.node_time(key, l.info.nodes[i].index, mut q)
+            if answer is .Some(t) {
+                if l.slow is .None { costs.push((os.now().ns - asked.ns) / 1000) }
+                if l.node_3d == .Some(i) { clock = answer }
+                if l.prev[i] is .Some(before) && from.wall is .Some(wall) && gpu.kmt.busy_pct(before, t.busy, wall) is .Some(p) {
+                    raise(mut l.busy, group, p)
+                    measured = true
+                }
+                l.prev[i] = .Some(t.busy)
+            } else {
+                ok = false
+                l.prev[i] = .None
+            }
+        }
+        if l.slow is .None && !costs.is_empty() {
+            costs.sort_u64()
+            l.slow = .Some(costs[costs.len() / 2] > SLOW_NODE_US)
+            l.clock_known = if clock is .Some(c) { c.hz > 0 } else { false }
+        }
+    }
+    if measured {
+        l.gpu.util = 0.0
+        for i in 0..l.busy.len() {
+            l.gpu.engines[i].util = l.busy[i]
+            l.gpu.util = std.f32.max(l.gpu.util, l.busy[i])
+        }
+    }
+
+    // Memory in use: resident bytes; aperture segments are shared (system) memory.
+    let dedicated: u64 = 0
+    let shared: u64 = 0
+    let any = false
+    for segment in l.info.segments {
+        if gpu.kmt.segment_used(key, segment.id, mut q) is .Some(b) {
+            any = true
+            if segment.aperture { shared += b } else { dedicated += b }
+        }
+    }
+    if any {
+        l.gpu.dedicated_used = .Some(dedicated)
+        l.gpu.shared_used = .Some(shared)
+    } else if !l.info.segments.is_empty() {
+        ok = false
+    }
+
+    // Sensors: NVML for NVIDIA cards, else Windows' performance data.
+    if l.nvml is .Some(i) {
+        let read = nvml.read(i, mut l.gpu.sensors, full)
+        if read {
+            l.nvml_ok = true
+            l.nvml_fails = 0
+        } else {
+            l.nvml_fails += 1
+        }
+        l.gpu.sensors_from = if read { .Some("NVIDIA driver (NVML)") } else { .None }
+    } else {
+        if l.info.perf_data && gpu.kmt.adapter_perf(key, mut q) is .Some(p) { windows_sensors(mut l.gpu.sensors, p) }
+        if clock is .Some(c) {
+            l.gpu.sensors.core_mhz = mhz(c.hz)
+            l.gpu.sensors.core_max_mhz = mhz(c.max_hz)
+        }
+        let s = l.gpu.sensors
+        let any_sensor = s.temp_c is .Some(_) || s.fan_rpm is .Some(_) || s.power_pct is .Some(_) || s.mem_mhz is .Some(_) || s.core_mhz is .Some(_)
+        l.gpu.sensors_from = if any_sensor { .Some("Windows") } else { .None }
+    }
+    if from.wall is .Some(_) { add_history(mut l.gpu, measured) }
+    ok
+}
+
+/// One sample per tick for every history; busy times that couldn't be read this time are unknown.
+priv fn add_history(mut g: Gpu, measured: bool) {
+    push_hist(mut g.util_hist, if measured { g.util } else { std.f32.NAN })
+    for e in mut g.engines { push_hist(mut e.hist, if measured { e.util } else { std.f32.NAN }) }
+    let mem = match g.main_memory() {
+        (.Some(u), .Some(t)) if t > 0 => std.f64.clamp(u.to_f64() * 100.0 / t.to_f64(), 0.0, 100.0).to_f32()
+        _ => std.f32.NAN
+    }
+    push_hist(mut g.mem_hist, mem)
+    push_hist(mut g.temp_hist, g.sensors.temp_c ?? std.f32.NAN)
+    push_hist(mut g.power_hist, g.sensors.power_w ?? g.sensors.power_pct ?? std.f32.NAN)
+}
+
+/// `n` zeros.
+priv fn zero(mut v: Vec<f32>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0.0) }
+}
+
+/// Raises `v[i]` to at least `x`; ignores an `i` that isn't there.
+priv fn raise(mut v: Vec<f32>, i: u64, x: f32) { if i < v.len() { v[i] = std.f32.max(v[i], x) } }
+
+priv fn mhz(hz: u64) -> Option<u32> { if hz >= 1_000_000 { .Some((hz / 1_000_000).to_u32()) } else { .None } }
+
+/// Windows' adapter performance data into sensor readings; 0 means the driver doesn't report that value.
+pub fn windows_sensors(mut s: Sensors, p: gpu.kmt.PerfData) {
+    let temp = p.temperature.to_f32() / 10.0
+    s.temp_c = if temp > 0.0 && temp < 150.0 { .Some(temp) } else { .None }
+    s.fan_rpm = if p.fan_rpm > 0 { .Some(p.fan_rpm) } else { .None }
+    s.power_pct = if p.power > 0 { .Some(std.f32.min(p.power.to_f32() / 10.0, 100.0)) } else { .None }
+    s.mem_mhz = mhz(p.mem_hz)
+    s.mem_max_mhz = mhz(p.mem_max_hz)
+}
+
+priv fn nan_hist() -> Vec<f32> { Vec.filled(HIST, std.f32.NAN) }
+
+/// Drops the oldest samples and appends `v`, so a history stays HIST long.
+priv fn push_hist(mut h: Vec<f32>, v: f32) {
+    if h.len() >= HIST { h.drop_front(h.len() - HIST + 1) }
+    h.push(v)
+}
+
+/// The engines a GPU shows (unique node names in the stable order) and each node's index into them.
+priv fn engine_groups(nodes: [gpu.kmt.Node]) -> (Vec<str>, Vec<u64>) {
+    let names: Vec<str> = []
+    for n in nodes { if !n.name.is_empty() && !names.contains(n.name) { names.push(n.name.clone()) } }
+    names.sort_by { a, b => gpu.kmt.engine_rank(a).cmp(gpu.kmt.engine_rank(b)).then(a.cmp(b)) }
+    let groups = [names.find_index({ x => x == n.name }) ?? HIDDEN for n in nodes]
+    (move names, move groups)
+}
+
+/// Discrete GPUs first (largest dedicated memory first), then integrated, then the rest.
+priv fn gpu_order(a: Gpu, b: Gpu) -> Ordering {
+    let (big_a, big_b) = (a.dedicated_total ?? 0, b.dedicated_total ?? 0)
+    rank(a.kind).cmp(rank(b.kind)).then(big_b.cmp(big_a)).then(a.name.cmp(b.name)).then(a.key.cmp(b.key))
+}
+
+priv fn rank(k: GpuKind) -> u8 { match k { .Discrete => 0, .Integrated => 1, .Unknown => 2 } }

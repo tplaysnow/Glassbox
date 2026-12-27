@@ -1,0 +1,153 @@
+/// The Space page while a scan runs. Port of "scanning" in src/storui/space.rs.
+namespace storui.space
+
+/// A bar of liquid light: `frac` full, or a drop that swims to and fro while nobody knows how much there is.
+priv fn liquid_progress(mut ui: gui.Ui, r: gui.Rect, frac: Option<f32>, time: f32, color: gui.Color) {
+    let rad = r.height() / 2.0
+    glass.capsule(mut ui, r, 0.0, .None)
+    let bright = glass.lerp_color(color, gui.WHITE, 0.28)
+    if frac is .Some(t) {
+        let fill = gui.rect_at(r.min, std.f32.max(r.width() * std.f32.clamp(t, 0.0, 1.0), r.height()), r.height())
+        glass.glow(mut ui, fill, rad, glass.rgba(color, 95), 18.0)
+        glass.gradient_rrect(mut ui, fill, rad, glass.rgba(bright, 245), glass.rgba(color, 205))
+        let turns = time / 1.7
+        let ph = turns - std.f32.trunc(turns)
+        let sw = std.f32.min(90.0, fill.width())
+        let sx = fill.left() - sw + (fill.width() + sw * 2.0) * ph
+        let around = ui.clip
+        ui.clip = fill.shrink2(rad * 0.5, 0.0)
+        hgrad(mut ui, gui.rect_at(gui.pos2(sx - sw / 2.0, fill.top()), sw, fill.height()), glass.white(0), glass.white(90))
+        ui.clip = around
+        glass.rim_tinted(mut ui, fill, rad, 0.9, .Some((color, 0.3)))
+        // The glowing head.
+        glass.glow(mut ui, gui.rect_around(gui.pos2(fill.right() - rad, fill.center().y), r.height() * 1.6, r.height() * 1.6), r.height() * 0.8, glass.rgba(bright, 120), 14.0)
+        return
+    }
+    let w = r.width() * 0.26
+    let ph = time / 1.25 % 2.0
+    let k = smooth(if ph < 1.0 { ph } else { 2.0 - ph })
+    let drop = gui.rect_at(gui.pos2(r.left() + (r.width() - w) * k, r.top()), w, r.height())
+    glass.glow(mut ui, drop, rad, glass.rgba(color, 110), 20.0)
+    glass.gradient_rrect(mut ui, drop, rad, glass.rgba(bright, 240), glass.rgba(color, 200))
+    glass.rim_tinted(mut ui, drop, rad, 0.9, .Some((color, 0.3)))
+}
+
+priv fn scanning_view(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    ui.request_repaint_after(0.033)
+    let time = ui.time.to_f32()
+    let prog = v.space.progress
+    let waiting = st.queued is .Some(_)
+    let starting = waiting || prog.files == 0 && prog.dirs == 0
+    let frac: Option<f32> = if prog.expected_bytes > 0 && !starting { .Some(std.f64.clamp(prog.bytes.to_f64() / prog.expected_bytes.to_f64(), 0.0, 0.995).to_f32()) } else { .None }
+    let accent = glass.BLUE
+    let colw = std.f32.min(rect.width() - 56.0, 780.0)
+    let x0 = rect.center().x - colw / 2.0
+    let x1 = x0 + colw
+    let bar_y = rect.top() + 104.0
+    glass.card_lit(mut ui, rect, 22.0, accent, 0.35 + 0.4 * (frac ?? 0.3), gui.pos2(x0 + colw * (frac ?? 0.5), bar_y))
+    let around = ui.clip
+    ui.clip = rect
+
+    // What is analyzed, and for how long.
+    let y = rect.top() + 24.0
+    let pulse = 0.5 + 0.5 * os.Crt.sinf(time * 3.2)
+    let dot = gui.pos2(x0 + 4.0, y + 7.0)
+    glass.glow(mut ui, gui.rect_around(dot, 10.0, 10.0), 5.0, glass.rgba(accent, (90.0 + 110.0 * pulse).to_u8()), 12.0)
+    ui.disc(dot, 3.6, glass.lerp_color(glass.rgba(accent, 255), gui.WHITE, 0.3))
+    let _ = glass.caps(mut ui, gui.pos2(x0 + 14.0, y), if waiting { "Starting" } else { "Analyzing" }, glass.text2())
+    let cancel_at = gui.rect_at(gui.pos2(x1 - 92.0, y + 2.0), 92.0, 30.0)
+    let elapsed: u64 = if v.space.started is .Some(s) { s.elapsed().to_u64() } else { 0 }
+    let er = ui.text(gui.pos2(cancel_at.left() - 18.0, y + 15.0), .RightTop, "${elapsed / 60}:${fmt.two(elapsed % 60)}", gui.font_sb(21.0), glass.TEXT)
+    let elapsed_w = ui.line_of("ELAPSED", gui.font_sb(10.5), glass.text3()).size().x + 8.0
+    let _ = glass.caps(mut ui, gui.pos2(er.right() - elapsed_w, y), "Elapsed", glass.text3())
+    let title = taken(mut st.scratch)
+    let target: view str = if st.queued is .Some(q) { q } else if v.space.target is .Some(t) { t } else { "" }
+    if volume_for(v.drives, target) is .Some(d) { push_drive(mut title, d) } else { title.push(target) }
+    let g = elide_middle(mut ui, mut st.scratch, title, std.f32.max(er.left() - 24.0 - x0, 80.0), gui.font_sb(21.0), glass.TEXT)
+    ui.galley(gui.pos2(x0, y + 18.0), g)
+    give(mut st.scratch, move title)
+    // The button has the clip of the page, not of the card.
+    ui.clip = around
+    if glass.pill_button(mut ui, gui.id("space-cancel-card"), cancel_at, "Cancel", .Danger, false).clicked { cancel(mut st) }
+    ui.clip = rect
+
+    let bar = gui.ltrb(x0, bar_y - 7.0, x1, bar_y + 7.0)
+    liquid_progress(mut ui, bar, frac, time, accent)
+    let line_y = bar.bottom() + 16.0
+    let how_far = taken(mut st.scratch)
+    if frac is .Some(f) {
+        how_far.push(fmt.f0(f * 100.0))
+        how_far.push("% of ")
+        how_far.push(fmt.bytes(prog.expected_bytes))
+        how_far.push(" used")
+    } else { how_far.push(if starting { "Getting ready…" } else { "Counting…" }) }
+    let rr = ui.text(gui.pos2(x1, line_y), .RightCenter, how_far, gui.font_sb(12.5), glass.text2())
+    give(mut st.scratch, move how_far)
+    if !prog.current.is_empty() {
+        let lw = ui.text(gui.pos2(x0, line_y), .LeftCenter, "Reading", gui.font(12.0), glass.text3())
+        let g = elide_middle(mut ui, mut st.scratch, prog.current, std.f32.max(rr.left() - 18.0 - lw.right() - 6.0, 40.0), gui.font(12.0), glass.text2())
+        ui.galley(gui.pos2(lw.right() + 6.0, line_y - g.size().y / 2.0), g)
+    }
+
+    let sy = line_y + 26.0
+    let found = fmt.bytes_parts(prog.bytes)
+    counter(mut ui, gui.pos2(x0, sy), "Files", compact(prog.files), "")
+    counter(mut ui, gui.pos2(x0 + colw / 3.0, sy), "Folders", compact(prog.dirs), "")
+    counter(mut ui, gui.pos2(x0 + 2.0 * (colw / 3.0), sy), "Found", found.value, found.unit)
+
+    let py = sy + 70.0
+    ui.segment(gui.pos2(x0, py), gui.pos2(x1, py), gui.stroke(1.0, glass.white(18)))
+    let _ = glass.caps(mut ui, gui.pos2(x0, py + 14.0), "Largest so far", glass.text3())
+    race(mut ui, gui.ltrb(x0, py + 38.0, x1, rect.bottom() - 16.0), colw, mut st, v.space, starting)
+    ui.clip = around
+}
+
+priv fn counter(mut ui: gui.Ui, at: gui.Pos2, label: str, value: str, unit: str) {
+    let _ = glass.caps(mut ui, at, label, glass.text3())
+    let _ = glass.big_value(mut ui, gui.pos2(at.x - 1.0, at.y + 16.0), value, unit, 24.0)
+}
+
+/// "Largest so far": glowing bars that grow, and overtake each other as the scan goes on.
+priv fn race(mut ui: gui.Ui, area: gui.Rect, colw: f32, mut st: State, sp: storage.SpaceState, starting: bool) {
+    let top = sp.progress.top
+    if st.slots_for != sp.started {
+        st.slots.clear()
+        st.slots_for = sp.started
+    }
+    let row_h: f32 = 30.0
+    let n = std.num.min(std.f32.floor(area.height() / row_h).to_u64(), 14)
+    if n == 0 { return }
+    if top.len() == 0 {
+        let _ = ui.text(gui.pos2(area.left(), area.top() + 10.0), .LeftCenter, if starting { "Starting the scan…" } else { "Looking for the biggest folders…" }, gui.font(12.5), glass.text3())
+        return
+    }
+    let around = ui.clip
+    ui.clip = area.expand2(30.0, 4.0)
+    let max = std.num.max(top[0].1, 1)
+    let name_w = std.f32.clamp(colw * 0.3, 110.0, 260.0)
+    let bx0 = area.left() + name_w + 14.0
+    let bx1 = area.right() - 84.0
+    for rank in 0..std.num.min(n, top.len()) {
+        let name: view str = top[rank].0
+        let bytes = top[rank].1
+        let yid = gui.id("space-race-y").with(name)
+        let wid = gui.id("space-race-w").with(name)
+        // An entry keeps its colour: it is that of its place when it first appeared.
+        let slot = st.slots.len()
+        if st.slots.get_cloned_str(name) is .Some(s) { slot = s } else {
+            let _ = st.slots.put(name.to_owned(), slot)
+            ui.keep_pair(yid, std.f32.min(rank.to_f32() + 0.8, n.to_f32()), 0.0)
+            ui.keep_pair(wid, 0.0, 0.0)
+        }
+        let (yy, _) = glass.spring(mut ui, yid, rank.to_f32())
+        let (ww, _) = glass.spring(mut ui, wid, bytes.to_f32() / max.to_f32())
+        let color = hsv(ROOT_HUE + slot.to_f32() * GOLDEN, 0.62, 0.98)
+        let cy = area.top() + yy * row_h + row_h / 2.0
+        let fade: f32 = if rank + 1 == n && top.len() > n { 0.55 } else { 1.0 }
+        let g = glass.elided(mut ui, name, name_w, gui.font(13.0), glass.TEXT.faded(fade))
+        ui.galley(gui.pos2(area.left(), cy - g.size().y / 2.0), g)
+        glow_bar(mut ui, gui.ltrb(bx0, cy - 5.0, bx1, cy + 5.0), std.f32.clamp(ww, 0.0, 1.0), color, fade)
+        let _ = ui.text(gui.pos2(area.right(), cy), .RightCenter, fmt.bytes(bytes), gui.font_sb(12.5), glass.TEXT.faded(fade))
+    }
+    ui.clip = around
+}

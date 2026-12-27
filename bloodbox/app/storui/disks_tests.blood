@@ -1,0 +1,92 @@
+namespace storui.disks
+
+priv const BAR: gui.Rect = gui.ltrb(20.0, 100.0, 520.0, 130.0)
+
+/// Whether a frame with the pointer in the middle of the map shows a caption, with a popover over the map or without.
+fn has_tip(mut ui: gui.Ui, mut input: gui.Input, disk: storage.Disk, cover: bool) -> bool {
+    let shown = false
+    for _ in 0..3 {
+        input.time += 0.1
+        input.events = [.PointerMoved(BAR.center())]
+        ui.begin_frame(mut input)
+        let line = ""
+        let widths: Vec<f32> = []
+        partition_map(mut ui, BAR, disk, storage.Drives {}, mut line, mut widths, false)
+        if cover {
+            ui.begin_area(gui.id("cover"), .Foreground, BAR.center().add(-100.0, -60.0))
+            let _ = ui.allocate(200.0, 120.0, .Hover)
+            let _ = ui.end_area()
+        }
+        shown = ui.paints_on(.Tooltip, gui.id("stor-tip"))
+        let frame = gui.Frame {}
+        let out = gui.Output {}
+        ui.end_frame(mut frame, mut out)
+    }
+    shown
+}
+
+test "a partition's caption doesn't show through what is above it" { provide { std.Unsafe } { provide { os.Host } {
+    let ui = gui.Ui.new()
+    let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 800.0, 600.0), time: 1.0 }
+    let disk = storage.Disk { number: 7, size: 100 << 30, partitions: [storage.Partition { number: 1, length: 100 << 30, label: "Data" }] }
+    assert has_tip(mut ui, mut input, disk, false)
+    assert !has_tip(mut ui, mut input, disk, true)
+    assert has_tip(mut ui, mut input, disk, false)
+} } }
+
+test "a disk without a partition table shows the drives on it" {
+    let d = storage.Drives { volumes: [storage.Volume { letter: .Some('D'), total: 60, free: 30, disks: [1] }, storage.Volume { letter: .Some('E'), total: 5, disks: [2] }] }
+    let disk = storage.Disk { number: 1, size: 100 }
+    let all = pieces_of(disk, d)
+    let line = ""
+    assert all.count == 2 && all.rest == 40 && piece_at(all, 0, disk, d).letter == .Some('D') && piece_at(all, 1, disk, d).kind == .Unknown
+    say_label(mut line, piece_at(all, 1, disk, d), all, disk, d)
+    assert line == "Other"
+    let bare = storage.Disk { number: 5, size: 100 }
+    say_label(mut line, piece_at(pieces_of(bare, d), 0, bare, d), pieces_of(bare, d), bare, d)
+    assert line == "Partition layout unavailable" && pieces_of(bare, d).count == 1
+}
+
+test "words about a disk" {
+    let hot = storage.Disk { media: .Hdd, temperature_c: .Some(50.0) }
+    assert warn_c(hot) == 55.0 && temp_color(hot, 50.0) == glass.ORANGE && temp_color(hot, 55.0) == glass.RED && temp_color(hot, 40.0) == glass.GREEN
+    assert warn_c(storage.Disk { temperature_warn_c: .Some(std.f32.NAN) }) == 70.0
+    assert decimal(12_400_000_000_000) == "12.4 TB" && decimal(5_000_000_000) == "5 GB" && decimal(10) == fmt.bytes(10)
+    let line = ""
+    assert say_model(mut line, storage.Disk { number: 4, model: "\u{a0}\u{3000}" }) == "Disk 4" && say_model(mut line, storage.Disk { model: " Tern 2\u{a0}" }) == "Tern 2"
+    assert parse_number("6") == .Some(6) && parse_number("-1") is .None && parse_number("5000000000") is .None
+}
+
+test "what the disks page asks for" { provide { std.Unsafe } { provide { os.Host } {
+    let s = storui.overview.Stand.new()
+    let b = storui.overview.Bench.new(storui.overview.lab_view(3.0))
+    provide { storui.overview.StandNet(s), storui.overview.StandStor(s), storui.overview.StandGpu(s), storui.overview.StandProcs(s), storui.overview.StandPc(s) } {
+        b.show_disks = true
+        b.rest()
+        b.key(.ArrowDown)
+        b.key(.End)
+        b.key(.ArrowUp)
+        assert b.disks.select == .Some(4)
+        b.key(.Home)
+        b.rest()
+        let bottom = b.area.max.y - 32.0
+        b.click(gui.pos2(b.area.max.x - netui.widgets.DETAIL_W + 60.0, bottom))
+        b.click(gui.pos2(b.area.max.x - 60.0, bottom))
+        assert s.asked() == "optimize; disk management"
+        // Refresh says so until there is something newer, and doesn't ask twice.
+        let refresh = gui.pos2(b.area.max.x - 150.0 - 10.0 - 140.0 - 10.0 - 50.0, b.area.min.y - 23.0)
+        b.click(refresh)
+        b.click(refresh)
+        assert s.asked() == "refresh disks" && b.disks.refresh is .Some(_)
+        b.v.drives.disks_updated = .Some(os.Instant { ns: 5 })
+        b.turn(0.1)
+        assert b.disks.refresh is .None
+        // A click on a row chooses it, the cross closes the details.
+        b.click(gui.pos2(100.0, b.area.min.y + 6.0 + 118.0 * 2.5))
+        assert b.disks.select == .Some(2)
+        b.rest()
+        b.click(gui.pos2(b.area.max.x - 26.0, b.area.min.y + 26.0))
+        assert b.disks.select is .None
+    }
+    assert b.ui.unbalanced == 0
+} } }

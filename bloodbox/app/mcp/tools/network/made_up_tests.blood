@@ -1,0 +1,16 @@
+/// For tests: a network that isn't there.
+namespace net
+
+/// A hub that shows `v` and never looks at this PC's network or sends anything: its worker counts as started, and a
+/// scan as running, so neither ever begins.
+pub fn NetHub.made_up(h: NetHub, move v: NetView) needs { os.Host } {
+    let given: Option<NetView> = .Some(move v)
+    with(h) { mut s =>
+        s.started = true
+        s.auto_scanned = true
+        s.scanning = true
+        if given.take() is .Some(x) { s.data = move x }
+        // (The upper half: `sync` takes everything over, not only numbers.)
+        s.data.gens = [TEXTS, TEXTS, TEXTS, TEXTS]
+    }
+}

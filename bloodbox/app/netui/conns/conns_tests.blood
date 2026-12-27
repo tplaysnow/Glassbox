@@ -1,0 +1,411 @@
+/// The Connections page: what it says, how it sorts and groups, and what the keyboard and the mouse do. How it looks
+/// is compared with the Rust app in the lab.
+namespace netui.conns
+
+test "the site of a host name" {
+    let cases = [
+        ("lga25s71-in-f14.1e100.net", "1e100.net"), ("bbc.co.uk", "bbc.co.uk"), ("www.bbc.co.uk", "bbc.co.uk"), ("a.b.example.com", "example.com")
+        ("localhost", "localhost"), ("example.com.", "example.com"), ("192.168.1.20", "192.168.1.20"), ("::1", "::1"), ("", ""), ("...", "")
+        ("a..b", ".b"), (".co.uk", ".co.uk"), ("x.y.co.de", "y.co.de"), ("é.ü.example", "ü.example")
+    ]
+    for c in cases { assert site_of(c.0) == c.1 }
+}
+
+test "scopes" {
+    let cases = [
+        ("127.0.0.1", net.Scope.Loopback), ("10.1.2.3", .Lan), ("172.20.0.1", .Lan), ("172.32.0.1", .Internet), ("169.254.9.9", .Lan), ("8.8.8.8", .Internet)
+        ("::1", .Loopback), ("fe80::5", .Lan), ("fd00::1", .Lan), ("2001:db8::1", .Internet), ("::ffff:192.168.1.5", .Lan), ("::ffff:127.0.0.1", .Loopback), ("0.0.0.0", .Internet)
+    ]
+    for c in cases { assert classify(std.sys.IpAddr.parse(c.0)?) == c.1 }
+}
+
+test "who can reach an endpoint" {
+    let (short, long) = reach(at("0.0.0.0:80")?)
+    assert short == "Any address" && long == "Any network"
+    let (short, long) = reach(at("[::1]:80")?)
+    assert short == "This PC only" && long == "This PC only"
+    let (short, long) = reach(at("[fe80::12%7]:80")?)
+    assert short == "fe80::12 only" && long == "Only via fe80::12"
+    let s = ""
+    push_host(mut s, at("[fe80::12%7]:80")?)
+    s.push(" ")
+    push_host(mut s, at("10.0.0.1:80")?)
+    assert s == "[fe80::12%7] 10.0.0.1"
+}
+
+test "searching" {
+    assert terms_of("  Foo\u{a0}BÄR x ") == ["foo", "bär", "x"] && terms_of(" \u{3000} ").is_empty()
+    assert trimmed("\u{a0} a b \t") == "a b" && trimmed(" ") == "" && trimmed("") == ""
+    let h = ""
+    haystack(mut h, "kestrel.exe", conn(77, "192.168.1.20:51207", "203.0.113.10:443", .Established, "CDN-3.kestrel.example")?)
+    assert h == "kestrel.exe 77 tcp 192.168.1.20:51207 203.0.113.10:443 cdn-3.kestrel.example https established"
+    haystack(mut h, "x", conn(1, "0.0.0.0:123", "", .Listen, "")?)
+    assert h == "x 1 tcp 0.0.0.0:123  ntp listening"
+}
+
+// ------------------------------------------------------------------ made-up data
+
+priv fn at(s: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(s)? }
+
+/// `remote` and `host` may be "".
+priv fn conn(pid: u32, local: str, remote: str, state: net.TcpState, host: str) -> net.Conn fails { std.Malformed } {
+    let c = net.Conn { proto: .Tcp, local: at(local)?, state: .Some(state), pid }
+    if !remote.is_empty() { c.remote = .Some(at(remote)?) }
+    if !host.is_empty() { c.remote_host = .Some(host.clone()) }
+    c
+}
+
+priv fn udp(pid: u32, local: str) -> net.Conn fails { std.Malformed } { net.Conn { proto: .Udp, local: at(local)?, pid } }
+
+/// Three apps: "Zeta" (two processes), "alpha" and System.
+priv fn few() -> Vec<net.Conn> fails { std.Malformed } {
+    [
+        conn(4, "0.0.0.0:445", "", .Listen, "")?
+        conn(10, "0.0.0.0:80", "", .Listen, "")?
+        conn(10, "192.168.1.20:80", "192.168.1.7:5000", .Established, "tablet.lan")?
+        conn(10, "192.168.1.20:5001", "203.0.113.9:443", .Established, "b.meadow.example")?
+        conn(11, "192.168.1.20:5002", "203.0.113.8:443", .Established, "a.meadow.example")?
+        conn(11, "192.168.1.20:5003", "203.0.113.7:443", .TimeWait, "")?
+        conn(20, "[fd00::14]:5004", "[2001:db8::5]:443", .CloseWait, "Kiln.example")?
+        udp(20, "0.0.0.0:5353")?
+    ]
+}
+
+priv fn few_apps() -> pages.Cx {
+    let cx = pages.Cx {}
+    cx.procs.insert(10, pages.ProcRef { name: "Zeta" })
+    cx.procs.insert(11, pages.ProcRef { name: "zeta", icon: .Some(gui.TextureId { id: 3 }) })
+    cx.procs.insert(20, pages.ProcRef { name: "alpha" })
+    cx
+}
+
+priv struct How { filter: Filter = .All, mode: Mode = .List, sort: SortKey = .App, desc: bool = false, search: str = "", folded: str = "" }
+
+/// The table as text: "=" before an app, "-" before a folded one, rows as their local port.
+priv fn listed(conns: [net.Conn], how: How) -> str {
+    let (b, w) = (Built {}, Work {})
+    let folded: Set<str> = Set.new()
+    if !how.folded.is_empty() { let _ = folded.insert(how.folded.clone()) }
+    rebuild(mut b, mut w, conns, few_apps(), how.filter, how.mode, how.sort, how.desc, how.search, folded)
+    let out = ""
+    for item in b.items {
+        if !out.is_empty() { out.push(" ") }
+        match item {
+            .Group(g) => { out.push(if b.groups[g].collapsed { "-" } else { "=" }); out.push(b.groups[g].name) }
+            .Conn(i) => out.push_u64(conns[i].local.port().to_u64())
+        }
+    }
+    out
+}
+
+test "sorting" {
+    let c = few()?
+    assert listed(c, How {}) == "5004 5353 445 80 5001 5002 80 5003"
+    assert listed(c, How { desc: true }) == "80 5001 5002 80 5003 445 5004 5353"
+    assert listed(c, How { sort: .Proto }) == "445 80 5001 5002 80 5003 5004 5353"
+    assert listed(c, How { sort: .Local }) == "80 80 445 5001 5002 5003 5004 5353"
+    assert listed(c, How { sort: .Remote }) == "5002 5001 5004 80 5003 5353 445 80"
+    assert listed(c, How { sort: .State }) == "80 5001 5002 5004 445 80 5353 5003"
+}
+
+test "filters and search" {
+    let c = few()?
+    assert listed(c, How { filter: .Active }) == "5004 80 5001 5002" && listed(c, How { filter: .Listening }) == "445 80" && listed(c, How { filter: .Udp }) == "5353"
+    assert listed(c, How { search: "ZETA https" }) == "5001 5002 5003" && listed(c, How { search: "kiln" }) == "5004" && listed(c, How { search: "nothing" }) == ""
+}
+
+test "grouped by app" {
+    let c = few()?
+    assert listed(c, How { mode: .ByApp }) == "=Zeta 80 5001 5002 80 5003 =alpha 5004 5353 =System 445"
+    assert listed(c, How { mode: .ByApp, folded: "zeta" }) == "-Zeta =alpha 5004 5353 =System 445"
+    // A search opens everything.
+    assert listed(c, How { mode: .ByApp, folded: "zeta", search: "5002" }) == "=Zeta 5002"
+    let (b, w) = (Built {}, Work {})
+    rebuild(mut b, mut w, c, few_apps(), .All, .ByApp, .App, false, "", Set.new())
+    // The process with an icon stands for the app.
+    assert b.groups[1].pid == 11 && b.groups[1].pids == 2 && b.groups[1].sub == "5 connections · 1 listening · 2 processes"
+    assert b.groups[1].peers == "meadow.example, 203.0.113.7 +1" && b.groups[0].peers == "Listening on 445" && b.groups[2].peers == "Kiln.example"
+    assert b.infos[2].inbound && !b.infos[3].inbound && b.count_full == "8 connections · 3 apps"
+}
+
+test "what an app talks to" {
+    let p = Peers {}
+    let c = [udp(1, "0.0.0.0:9")?, udp(1, "[::]:9")?, udp(1, "0.0.0.0:7")?, udp(1, "0.0.0.0:10000")?, udp(1, "0.0.0.0:11")?, conn(1, "127.0.0.1:5", "127.0.0.1:6", .Established, "")?]
+    assert peers_summary(mut p, [0, 1, 2, 3, 4, 5], c) == "UDP 7, 9, 11 +1" && peers_summary(mut p, [5], c) == "This PC only" && peers_summary(mut p, [], c) == ""
+}
+
+// ------------------------------------------------------------------ the page at work
+
+/// A network that only remembers that a connection was closed.
+priv layer NoNet(closed: os.Flag): desk.Net needs { os.Host } {
+    fn sync(mut v: net.NetView) {}
+    fn set_visible(page: Option<net.Page>) {}
+    fn is_scanning() -> bool { false }
+    fn scan() {}
+    fn cancel_scan() {}
+    fn scan_ports(ip: std.sys.Ipv4Addr) {}
+    fn cancel_ports() {}
+    fn ports_scanning(ip: std.sys.Ipv4Addr) -> bool { false }
+    fn watch(key: str, ip: Option<std.sys.Ipv4Addr>) {}
+    fn wake(mac: [u8; 6]) -> Result<(), str> { .Ok(()) }
+    fn rename(key: str, name: Option<str>) {}
+    fn fetch_public_ip() {}
+    fn wifi_scan() {}
+    fn close_conn(c: net.Conn) -> Result<(), str> { closed.set(true); .Ok(()) }
+}
+
+/// A PC where nothing opens.
+priv layer NoPc: desk.Pc {
+    fn is_admin() -> bool { true }
+    fn double_click_secs() -> f32 { 0.5 }
+    fn format_start(unix: u64) -> str { "" }
+    fn relaunch_as_admin() -> bool { false }
+    fn set_backdrop(hwnd: u64, frosted: bool) {}
+    fn bring_up(hwnd: u64) {}
+    fn open(what: str) {}
+    fn open_folder(path: str) {}
+    fn reveal(path: str) {}
+    fn properties(hwnd: u64, path: str) {}
+    fn optimize_drives() {}
+    fn disk_management() {}
+    fn storage_settings() {}
+    fn location_settings() {}
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { false }
+    fn picked() -> desk.Picked { .Nothing }
+}
+
+/// The page in a window of its own.
+priv struct Lab {
+    ui: gui.Ui, input: gui.Input, frame: gui.Frame = gui.Frame {}, out: gui.Output = gui.Output {}
+    st: State, v: net.NetView = net.NetView {}, cx: pages.Cx, w: f32 = 1160.0, h: f32 = 660.0
+}
+
+priv fn lab(move conns: Vec<net.Conn>) -> Lab needs { os.Host } {
+    let l = Lab { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0) }, st: State.new(), cx: few_apps() }
+    l.cx.is_admin = true
+    l.v.conns = net.ConnTable { conns: move conns, updated: .Some(os.now()) }
+    l
+}
+
+fn Lab.draw(mut l: Lab) needs { desk.Net, desk.Pc } {
+    l.input.time += 1.0 / 60.0
+    l.ui.begin_frame(mut l.input)
+    toolbar(mut l.ui, gui.rect_at(gui.pos2(400.0, 50.0), l.w - 400.0, 34.0), mut l.st, l.v, mut l.cx)
+    body(mut l.ui, gui.rect_at(gui.pos2(20.0, 100.0), l.w, l.h), mut l.st, l.v, mut l.cx)
+    l.ui.end_frame(mut l.frame, mut l.out)
+}
+fn Lab.run(mut l: Lab, frames: u64) needs { desk.Net, desk.Pc } { for _ in 0..frames { l.draw() } }
+fn Lab.key(mut l: Lab, key: gui.Key) needs { desk.Net, desk.Pc } {
+    l.input.events.push(.Key { key, pressed: true, repeat: false, mods: l.input.mods })
+    l.draw()
+    l.input.events.push(.Key { key, pressed: false, repeat: false, mods: l.input.mods })
+    l.draw()
+}
+fn Lab.click(mut l: Lab, x: f32, y: f32) needs { desk.Net, desk.Pc } {
+    let pos = gui.pos2(x, y)
+    l.input.events.push(.PointerMoved(pos))
+    l.draw()
+    for pressed in [true, false] {
+        l.input.events.push(.PointerButton { pos, button: .Primary, pressed, mods: l.input.mods })
+        l.draw()
+    }
+}
+fn Lab.refresh(mut l: Lab, move conns: Vec<net.Conn>) { l.v.conns.conns = move conns; l.v.gens[2] += 1 }
+/// The local port of the selected connection, or 0.
+fn Lab.at(l: Lab) -> u16 { if l.st.selected is .Some(k) { k.local.port() } else { 0 } }
+
+test "the keyboard walks through the table" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    let l = lab(few()?)
+    l.run(3)
+    l.key(.ArrowDown)
+    assert l.at() == 5004
+    l.key(.ArrowUp)
+    assert l.at() == 5004
+    l.key(.ArrowDown)
+    assert l.at() == 5353
+    l.key(.End)
+    assert l.at() == 5003
+    l.key(.ArrowDown)
+    assert l.at() == 5003
+    l.key(.Home)
+    assert l.at() == 5004
+    l.key(.Escape)
+    assert l.at() == 0 && l.st.shown is .Some(_)
+    l.run(60)
+    // The panel has slid out.
+    assert l.st.shown is .None
+    l.key(.ArrowUp)
+    assert l.at() == 5003
+    // By app the headers are left out.
+    l.st.mode = .ByApp
+    l.st.dirty = true
+    l.key(.ArrowDown)
+    assert l.at() == 5004
+    l.key(.ArrowUp)
+    assert l.at() == 5003 && l.ui.unbalanced == 0
+} } } }
+
+test "Escape takes one thing back at a time" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    let l = lab(few()?)
+    l.run(3)
+    l.input.mods.ctrl = true
+    l.key(.Char('F'))
+    l.input.mods.ctrl = false
+    l.input.events.push(.Text("zeta"))
+    l.run(3)
+    assert l.st.search_text() == "zeta" && l.st.built.shown == 5
+    // The arrows work from the search field, Home and End stay in it.
+    l.key(.ArrowDown)
+    l.key(.ArrowDown)
+    assert l.at() == 5001
+    l.key(.Home)
+    assert l.at() == 5001
+    l.key(.Escape)
+    assert l.st.search_text() == "" && l.at() == 5001 && !l.ui.wants_keyboard()
+    l.key(.Escape)
+    assert l.at() == 0
+    l.st.find("alpha")
+    l.run(2)
+    assert l.st.built.shown == 2
+    l.key(.Escape)
+    assert l.st.built.shown == 8
+} } } }
+
+/// Where "Close connection" is.
+priv const CLOSE: (f32, f32) = (1010.0, 728.0)
+
+test "only a second, later click closes a connection" { provide { std.Unsafe } { provide { os.Host } {
+    let closed = os.Flag.new()
+    provide { NoNet(closed), NoPc } {
+        let l = lab(few()?)
+        l.run(3)
+        l.st.find("5001")
+        l.key(.ArrowDown)
+        l.run(40)
+        l.click(CLOSE.0, CLOSE.1)
+        assert l.st.confirm is .Some(_)
+        // The rest of a double click, and a click right after it.
+        l.click(CLOSE.0, CLOSE.1)
+        l.click(CLOSE.0, CLOSE.1)
+        assert !closed.is_set() && l.st.confirm is .Some(_)
+        // It asks again after four seconds.
+        l.run(250)
+        assert l.st.confirm is .None
+        l.click(CLOSE.0, CLOSE.1)
+        l.run(40)
+        assert l.st.confirm is .Some(_)
+        l.key(.Escape)
+        assert l.st.confirm is .None && l.at() == 5001
+        l.run(40)
+        l.click(CLOSE.0, CLOSE.1)
+        l.run(40)
+        assert !closed.is_set()
+        l.click(CLOSE.0, CLOSE.1)
+        assert closed.is_set() && l.st.confirm is .None && l.cx.actions.len() == 1
+        let said = false
+        if l.cx.actions[0] is .Toast(text, bad) { said = text == "Closed Zeta's connection to b.meadow.example" && !bad }
+        assert said
+    }
+} } }
+
+test "a connection that ends stays in the panel" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    let l = lab(few()?)
+    l.run(3)
+    l.key(.End)
+    let less = few()?
+    let _ = try less.remove(5)
+    l.refresh(move less)
+    l.run(30)
+    let gone = false
+    if l.st.shown is .Some(s) { gone = s.gone && s.conn.local.port() == 5003 }
+    assert gone && l.at() == 5003 && l.st.anchor is .None
+    l.refresh(few()?)
+    l.run(2)
+    if l.st.shown is .Some(s) { gone = s.gone }
+    assert !gone
+} } } }
+
+/// `n` connections of `n / 7` apps, some without a name, some with long ones.
+priv fn many(n: u64) -> Vec<net.Conn> {
+    let states = [net.TcpState.Established, .Established, .Listen, .TimeWait, .CloseWait, .SynSent, .Unknown]
+    let out: Vec<net.Conn> = []
+    for i in 0..n {
+        let local = std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])), (i % 65536).to_u16())
+        let ip: std.sys.IpAddr = if i % 5 == 0 { .V6(std.sys.Ipv6Addr.from_octets([32, 1, 13, 184, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, (i % 250).to_u8()])) } else { .V4(std.sys.Ipv4Addr.from_octets([203, 0, 113, (i % 250).to_u8()])) }
+        let c = net.Conn { proto: if i % 6 == 0 { .Udp } else { .Tcp }, local, pid: (i / 7).to_u32() * 4, scope: .Internet }
+        if !(c.proto is .Udp) {
+            c.state = .Some(states[i % 7])
+            if i % 7 != 2 { c.remote = .Some(std.sys.SocketAddr.from_ip(ip, 443)) }
+        }
+        if i % 4 == 1 { c.remote_host = .Some("edge-$i.a-rather-long-name-for-one-place.lantern.example") }
+        out.push(move c)
+    }
+    out
+}
+
+test "rows stay put when others come above them" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    let l = lab(many(300))
+    l.st.sort = .Local
+    l.run(3)
+    l.click(300.0, 400.0)
+    l.run(60)
+    let before = l.st.scroll_top
+    let more = many(300)
+    more.push(conn(9, "10.0.0.1:1", "10.0.0.2:2", .Established, "")?)
+    more.push(conn(9, "10.0.0.1:1", "10.0.0.2:3", .Established, "")?)
+    l.refresh(move more)
+    l.run(2)
+    assert before == 0.0 && l.st.scroll_top == 2.0 * ROW_H
+} } } }
+
+test "nothing happens when nothing happens" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    for mode in [Mode.List, .ByApp] {
+        let l = lab(many(400))
+        l.st.mode = mode
+        l.run(3)
+        l.click(300.0, 400.0)
+        l.input.events.push(.PointerGone)
+        l.run(200)
+        assert l.out.repaint_after == std.f64.INFINITY && l.st.selected is .Some(_)
+        let before = std.perf.heap_allocs()
+        l.run(20)
+        assert std.perf.heap_allocs() == before
+    }
+} } } }
+
+test "any size and odd data" { provide { std.Unsafe } { provide { os.Host } { provide { NoNet(os.Flag.new()), NoPc } {
+    let odd = many(60)
+    odd.push(net.Conn { proto: .Tcp, local: at("0.0.0.0:0")?, remote: .Some(at("0.0.0.0:0")?), pid: std.u32.MAX, remote_host: .Some("") })
+    odd.push(net.Conn { proto: .Udp, local: at("[::]:65535")?, remote: .Some(at("[::ffff:1.2.3.4]:1")?), state: .Some(.Closed), remote_host: .Some("ä\n😀.é…") })
+    let twice = odd[0].clone()
+    odd.push(move twice)
+    let l = lab(move odd)
+    l.cx.procs.insert(std.u32.MAX, pages.ProcRef { name: "" })
+    l.cx.procs.insert(4, pages.ProcRef { name: "😀 İΣ\n" })
+    for mode in [Mode.List, .ByApp] {
+        for sort in [SortKey.App, .Proto, .Local, .Remote, .State] {
+            l.st.mode = mode
+            l.st.sort = sort
+            l.st.dirty = true
+            for w in [0.0f32, 30.0, 90.0, 300.0, 420.0, 640.0, 800.0, 1160.0, 2200.0] {
+                l.w = w
+                l.h = if w < 100.0 { 20.0 } else { 660.0 }
+                l.key(.ArrowDown)
+                l.key(.ArrowUp)
+                l.key(.End)
+            }
+        }
+    }
+    // Every one of them in the panel.
+    l.w = 1160.0
+    l.st.mode = .List
+    l.st.dirty = true
+    l.key(.Home)
+    for _ in 0..64 { l.key(.ArrowDown) }
+    l.refresh([])
+    l.run(3)
+    l.key(.ArrowDown)
+    l.v.conns.updated = .None
+    l.run(3)
+    assert l.ui.unbalanced == 0
+} } } }

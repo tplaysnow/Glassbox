@@ -1,0 +1,367 @@
+/// The "liquid glass" material. Port of src/glass.rs.
+///
+/// The look is built from layers, in the spirit of iOS Liquid Glass: a soft shadow, a very clear body, coloured
+/// light that spills in from graphs, a spotlight under the pointer, a lensing band (light bent along the inner
+/// edge), and a rim lit from a direction that follows the pointer, with a faint cool and warm dispersion like
+/// light splitting at the edge of a glass.
+///
+/// Accents are opaque colours. How strong glow and light are is set by the user: `ui.glow` and `ui.shine`.
+namespace glass
+
+pub const BLUE: gui.Color = gui.rgb(10, 132, 255)
+pub const PURPLE: gui.Color = gui.rgb(191, 90, 242)
+pub const ORANGE: gui.Color = gui.rgb(255, 159, 10)
+pub const GREEN: gui.Color = gui.rgb(48, 209, 88)
+pub const TEAL: gui.Color = gui.rgb(100, 210, 255)
+pub const RED: gui.Color = gui.rgb(255, 69, 58)
+/// Apple systemPink: the GPU's accent.
+pub const PINK: gui.Color = gui.rgb(255, 55, 95)
+pub const TEXT: gui.Color = gui.rgb(244, 244, 248)
+
+/// `c` made `k` times as strong. Meant for glows: it may go beyond the full colour.
+pub fn boost(c: gui.Color, k: f32) -> gui.Color { gui.premul(byte(c.r.to_f32() * k), byte(c.g.to_f32() * k), byte(c.b.to_f32() * k), byte(c.a.to_f32() * k)) }
+
+priv fn byte(v: f32) -> u8 { std.f32.round(v).to_u8() }
+
+/// An accent, `a` of 255 opaque.
+pub fn rgba(c: gui.Color, a: u8) -> gui.Color { gui.rgba(c.r, c.g, c.b, a) }
+pub fn white(a: u8) -> gui.Color { gui.rgba(255, 255, 255, a) }
+/// Secondary text.
+pub fn text2() -> gui.Color { gui.rgba(235, 235, 245, 160) }
+/// Text that stays in the background.
+pub fn text3() -> gui.Color { gui.rgba(235, 235, 245, 96) }
+
+priv fn between(a: u8, b: u8, t: f32) -> u8 { byte(a.to_f32() + (b.to_f32() - a.to_f32()) * t) }
+
+/// From `a` to `b`: accents, and any other colour too.
+pub fn lerp_color(a: gui.Color, b: gui.Color, t: f32) -> gui.Color {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    gui.premul(between(a.r, b.r, k), between(a.g, b.g, k), between(a.b, b.b, k), between(a.a, b.a, k))
+}
+
+/// 0..100 load -> a vivid neon ramp around the hue wheel: blue, indigo, purple, pink, red-orange. It never
+/// passes through grey.
+pub fn heat(load: f32) -> gui.Color {
+    let t = std.f32.clamp(load / 100.0, 0.0, 1.0)
+    let hue = 212.0 + t * 163.0
+    if hue >= 360.0 { hue -= 360.0 }
+    let strength = 0.78 + 0.12 * t
+    let sixth = hue / 60.0
+    let x = strength * (1.0 - std.f32.abs(sixth - 2.0 * std.f32.floor(sixth / 2.0) - 1.0))
+    let none: f32 = 0.0
+    let (r, g, b) = match sixth.to_u32() {
+        0 => (strength, x, none), 1 => (x, strength, none), 2 => (none, strength, x)
+        3 => (none, x, strength), 4 => (x, none, strength), _ => (strength, none, x)
+    }
+    let m = 1.0 - strength
+    gui.rgb(byte((r + m) * 255.0), byte((g + m) * 255.0), byte((b + m) * 255.0))
+}
+
+// ------------------------------------------------------------------ geometry
+
+/// Four quarter turns from straight up, in 4, 7 and 10 steps each.
+priv const CORNERS: [gui.Vec2; 96] = corners()
+/// A full turn in 56 steps.
+priv const ROUND: [gui.Vec2; 56] = full_turn()
+
+priv fn corners() -> [gui.Vec2; 96] {
+    let out: [gui.Vec2; 96] = [gui.Vec2 {}; 96]
+    let at: u64 = 0
+    for steps in [4u64, 7, 10] {
+        for corner in 0..4u64 {
+            for i in 0..steps + 1 {
+                let start = corner.to_f32() * 90.0 - 90.0
+                out[at] = direction((start + 90.0 * i.to_f32() / steps.to_f32()) * 0.017453292519943295)
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn full_turn() -> [gui.Vec2; 56] {
+    let out: [gui.Vec2; 56] = [gui.Vec2 {}; 56]
+    for i in 0..56u64 { out[i] = direction(i.to_f32() / 56.0 * 6.2831853071795864) }
+    out
+}
+
+/// In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+priv fn direction(angle: f32) -> gui.Vec2 { gui.Vec2 { x: std.f64.cos(angle.to_f64()).to_f32(), y: std.f64.sin(angle.to_f64()).to_f32() } }
+
+priv fn clamp_radius(r: gui.Rect, radius: f32) -> f32 { std.f32.max(std.f32.min(std.f32.min(radius, r.width() * 0.5), r.height() * 0.5), 0.0) }
+
+/// How many points `outline` has.
+priv fn fineness(radius: f32) -> u64 { if radius < 6.0 { 20 } else if radius < 14.0 { 32 } else { 44 } }
+
+/// Point `i` of `n` of a rounded rectangle, clockwise from the top right corner. `cr` is its clamped radius.
+@inline
+priv fn outline(r: gui.Rect, cr: f32, n: u64, i: u64) -> gui.Pos2 {
+    let d = CORNERS[i + (if n == 44 { 52u64 } else if n == 32 { 20 } else { 0 })]
+    let corner = i / (n / 4)
+    let x = if corner < 2 { r.max.x - cr } else { r.min.x + cr }
+    let y = if corner == 1 || corner == 2 { r.max.y - cr } else { r.min.y + cr }
+    gui.Pos2 { x: x + d.x * cr, y: y + d.y * cr }
+}
+
+/// The outline of a rounded rectangle, clockwise from the top right corner, added to `points`.
+pub fn rounded_points(mut points: Vec<gui.Pos2>, r: gui.Rect, radius: f32) {
+    let n = fineness(radius)
+    let cr = clamp_radius(r, radius)
+    for i in 0..n { points.push(outline(r, cr, n, i)) }
+}
+
+/// The way out of a rounded rectangle at (or near) its edge.
+priv fn edge_normal(r: gui.Rect, radius: f32, p: gui.Pos2) -> gui.Vec2 {
+    let inner = r.shrink(clamp_radius(r, radius))
+    let d = gui.Vec2 { x: p.x - std.f32.min(std.f32.max(p.x, inner.min.x), inner.max.x), y: p.y - std.f32.min(std.f32.max(p.y, inner.min.y), inner.max.y) }
+    if d.length_sq() > 1.0e-4 { return d.normalized() }
+    let (left, right, top, bottom) = (p.x - r.min.x, r.max.x - p.x, p.y - r.min.y, r.max.y - p.y)
+    let least = std.f32.min(std.f32.min(std.f32.min(left, right), top), bottom)
+    if least == top { gui.vec2(0.0, -1.0) } else if least == bottom { gui.vec2(0.0, 1.0) } else if least == left { gui.vec2(-1.0, 0.0) } else { gui.vec2(1.0, 0.0) }
+}
+
+/// The way to the light. It comes from the top left, and swings towards the pointer when that is near, so the
+/// glass catches light as you move.
+priv fn to_light(ui: gui.Ui, r: gui.Rect) -> gui.Vec2 {
+    let base = gui.vec2(-0.42, -1.0).normalized()
+    let .Some(p) = ui.pointer.pos else { return base }
+    let d = p.sub(r.center())
+    let len = d.length()
+    if len < 1.0 { return base }
+    let reach = r.size().max_elem() * 0.75 + 140.0
+    let w = std.f32.clamp(1.0 - len / reach, 0.0, 1.0) * 0.92
+    base.times(1.0 - w).plus(d.over(len).times(w)).normalized()
+}
+
+/// How much light an edge that faces `n` gets (the lit side), and gives back from the inside.
+priv fn edge_light(n: gui.Vec2, light: gui.Vec2) -> (f32, f32) {
+    let f = n.x * light.x + n.y * light.y
+    // `f` to the power of 1.5
+    if f > 0.0 { ((f.to_f64() * std.f64.sqrt(f.to_f64())).to_f32(), 0.0) } else if f < 0.0 { (0.0, std.f32.pow(-f, 2.2)) } else { (0.0, 0.0) }
+}
+
+/// An edge's colour, with a faint dispersion: cool where light enters, warm where it comes back.
+priv fn edge_color(lit: f32, back: f32, tint: Option<(gui.Color, f32)>, strength: f32) -> gui.Color {
+    let base = if lit >= back { lerp_color(gui.WHITE, gui.rgb(198, 228, 255), lit * 0.55) } else { lerp_color(gui.WHITE, gui.rgb(255, 222, 200), back * 0.65) }
+    if tint is .Some(t) { base = lerp_color(base, t.0, t.1) }
+    rgba(base, (std.f32.clamp(strength, 0.0, 1.0) * 255.0).to_u8())
+}
+
+// ------------------------------------------------------------------ primitives
+
+/// A rounded rectangle whose colour runs from `top` to `bottom`.
+pub fn gradient_rrect(mut ui: gui.Ui, r: gui.Rect, radius: f32, top: gui.Color, bottom: gui.Color) {
+    if !r.is_positive() { return }
+    let n = fineness(radius)
+    let cr = clamp_radius(r, radius)
+    ui.begin_mesh()
+    ui.vertex(r.center(), lerp_color(top, bottom, 0.5))
+    for i in 0..n {
+        let p = outline(r, cr, n, i)
+        ui.vertex(p, lerp_color(top, bottom, (p.y - r.min.y) / r.height()))
+    }
+    let last = n.to_u32()
+    for i in 0..last { ui.triangle(0, 1 + i, 1 + (i + 1) % last) }
+    ui.end_mesh()
+}
+
+/// The bright rim, lit by the light that follows the pointer.
+pub fn rim(mut ui: gui.Ui, r: gui.Rect, radius: f32, strength: f32) { rim_tinted(mut ui, r, radius, strength, .None) }
+
+pub fn rim_tinted(mut ui: gui.Ui, r: gui.Rect, radius: f32, strength: f32, tint: Option<(gui.Color, f32)>) {
+    let k = strength * ui.shine
+    if !r.is_positive() || k <= 0.0 { return }
+    let shape = r.shrink(0.5)
+    let cr = std.f32.max(radius - 0.5, 0.0)
+    let light = to_light(ui, r)
+    let n = fineness(cr)
+    let points: [gui.Pos2; 44] = [gui.Pos2 {}; 44]
+    let clamped = clamp_radius(shape, cr)
+    for i in 0..n { points[i] = outline(shape, clamped, n, i) }
+    ui.shaded_loop(points[0..n], 1.25) { p =>
+        let (lit, back) = edge_light(edge_normal(shape, cr, p), light)
+        edge_color(lit, back, tint, (0.10 + 0.88 * lit + 0.42 * back) * k)
+    }
+}
+
+/// Light gathered along the inside of the edge of thick glass, strongest where the edge faces the light.
+pub fn lens_band(mut ui: gui.Ui, r: gui.Rect, radius: f32, width: f32, strength: f32, tint: Option<(gui.Color, f32)>) {
+    let w = std.f32.min(std.f32.min(width, r.width() * 0.45), r.height() * 0.45)
+    let k = strength * ui.shine
+    if w < 1.0 || k <= 0.0 { return }
+    let n = fineness(radius)
+    let cr = clamp_radius(r, radius)
+    let inside = r.shrink(w)
+    let inner = clamp_radius(inside, std.f32.max(cr - w, 0.0))
+    let light = to_light(ui, r)
+    ui.begin_mesh()
+    for i in 0..n {
+        let p = outline(r, cr, n, i)
+        let (lit, back) = edge_light(edge_normal(r, radius, p), light)
+        ui.vertex(p, edge_color(lit, back, tint, (0.05 + 0.34 * lit + 0.17 * back) * k))
+        ui.vertex(outline(inside, inner, n, i), gui.CLEAR)
+    }
+    let last = n.to_u32()
+    for i in 0..last {
+        let j = (i + 1) % last
+        ui.triangle(2 * i, 2 * i + 1, 2 * j)
+        ui.triangle(2 * i + 1, 2 * j + 1, 2 * j)
+    }
+    ui.end_mesh()
+}
+
+/// Light pooled around a point, cut off exactly at the rounded shape.
+pub fn spotlight(mut ui: gui.Ui, r: gui.Rect, radius: f32, at: gui.Pos2, color: gui.Color, reach: f32) {
+    if !r.is_positive() || color.a == 0 { return }
+    let c = gui.pos2(std.f32.min(std.f32.max(at.x, r.min.x + 1.0), r.max.x - 1.0), std.f32.min(std.f32.max(at.y, r.min.y + 1.0), r.max.y - 1.0))
+    let n = fineness(radius)
+    let cr = clamp_radius(r, radius)
+    // From the point to the outline: all the light, less of it, none.
+    ui.begin_mesh()
+    ui.vertex(c, color)
+    let mid = color.faded(0.42)
+    for ring in 0..2 {
+        for i in 0..n {
+            let d = outline(r, cr, n, i).sub(c)
+            let len = d.length()
+            let way = if len > 1.0e-3 { d.over(len) } else { gui.Vec2 {} }
+            if ring == 0 { ui.vertex(c.plus(way.times(std.f32.min(len * 0.4, reach * 0.33))), mid) } else { ui.vertex(c.plus(way.times(std.f32.min(len, reach))), gui.CLEAR) }
+        }
+    }
+    let last = n.to_u32()
+    for i in 0..last {
+        let j = (i + 1) % last
+        ui.triangle(0, 1 + i, 1 + j)
+        ui.triangle(1 + i, 1 + last + i, 1 + j)
+        ui.triangle(1 + j, 1 + last + i, 1 + last + j)
+    }
+    ui.end_mesh()
+}
+
+/// A soft glow around a rounded rectangle.
+pub fn glow(mut ui: gui.Ui, r: gui.Rect, radius: f32, color: gui.Color, blur: f32) {
+    let k = ui.glow
+    if k <= 0.01 { return }
+    ui.rect_blurred(r, radius, boost(color, k), blur * (0.7 + 0.3 * std.f32.min(k, 2.0)))
+}
+
+/// A soft shadow, `dy` points below.
+pub fn shadow(mut ui: gui.Ui, r: gui.Rect, radius: f32, blur: u8, dy: i8, alpha: u8) {
+    ui.rect_blurred(r.translate(0.0, dy.to_f32()), byte(radius).to_f32(), gui.black(alpha), blur.to_f32())
+}
+
+// ------------------------------------------------------------------ materials
+
+priv const BODY: (u8, u8) = (18, 5)
+priv const SHADE: Option<(u8, i8, u8)> = .Some((36, 12, 46))
+
+pub struct Mat {
+    /// How white the body is, at the top and at the bottom. Liquid glass is very clear: keep these low.
+    pub fill: (u8, u8) = BODY
+    /// The body's own colour, and how much of it (0..1).
+    pub tint: Option<(gui.Color, f32)> = .None
+    /// The same for the rim and the lens band.
+    pub edge_tint: Option<(gui.Color, f32)> = .None
+    pub band: f32 = 14.0
+    pub band_strength: f32 = 1.0
+    pub rim: f32 = 1.0
+    /// Blur, distance below, and strength.
+    pub shadow: Option<(u8, i8, u8)> = SHADE
+    /// How bright the spotlight under the pointer is (0 is off).
+    pub spot: u8 = 10
+    /// Coloured light that spills onto the glass from inside: where from, its colour, how far.
+    pub spill: Option<(gui.Pos2, gui.Color, f32)> = .None
+}
+
+pub fn material(mut ui: gui.Ui, r: gui.Rect, radius: f32, m: Mat) {
+    if !r.is_positive() { return }
+    if m.shadow is .Some(s) {
+        shadow(mut ui, r, radius, s.0, s.1, s.2)
+        shadow(mut ui, r, radius, 5, 1, s.2 / 2)
+    }
+    gradient_rrect(mut ui, r, radius, white(m.fill.0), white(m.fill.1))
+    if m.tint is .Some(t) { gradient_rrect(mut ui, r, radius, rgba(t.0, (t.1 * 150.0).to_u8()), rgba(t.0, (t.1 * 255.0).to_u8())) }
+    if m.spill is .Some(s) {
+        let color = boost(s.1, ui.glow)
+        spotlight(mut ui, r, radius, s.0, color, s.2)
+    }
+    let shine = ui.shine
+    if m.spot > 0 && ui.pointer.pos is .Some(p) && r.expand(24.0).contains(p) {
+        spotlight(mut ui, r, radius, p, boost(white(m.spot), shine), std.f32.max(r.height(), 90.0) * 1.6)
+    }
+    // The sheen of a curved surface across the top.
+    let sheen = std.f32.min(r.height() * 0.45, 64.0)
+    gradient_rrect(mut ui, r.with_max_y(r.min.y + sheen), radius, boost(white(11), shine), gui.CLEAR)
+    lens_band(mut ui, r, radius, m.band, m.band_strength, m.edge_tint)
+    rim_tinted(mut ui, r, radius, m.rim, m.edge_tint)
+}
+
+/// A floating glass panel.
+pub fn card(mut ui: gui.Ui, r: gui.Rect, radius: f32) { material(mut ui, r, radius, Mat {}) }
+
+/// A panel lit from within by a graph: its glass takes on the graph's colour.
+pub fn card_lit(mut ui: gui.Ui, r: gui.Rect, radius: f32, accent: gui.Color, load: f32, source: gui.Pos2) {
+    let k = std.f32.clamp(load, 0.0, 1.0)
+    material(mut ui, r, radius, Mat {
+        edge_tint: .Some((accent, 0.22 + 0.38 * k)), band_strength: 1.0 + 0.5 * k
+        spill: .Some((source, rgba(accent, (22.0 + 70.0 * k).to_u8()), r.width() * 0.95))
+    })
+}
+
+/// A glass capsule for controls. `hot` (0..1) brightens it under the pointer and while it is pressed.
+pub fn capsule(mut ui: gui.Ui, r: gui.Rect, hot: f32, tint: Option<(gui.Color, f32)>) {
+    let edge_tint: Option<(gui.Color, f32)> = if tint is .Some(t) { .Some((t.0, std.f32.min(t.1 * 0.6, 0.5))) } else { .None }
+    material(mut ui, r, r.height() / 2.0, Mat {
+        fill: ((24.0 + 18.0 * hot).to_u8(), (9.0 + 8.0 * hot).to_u8()), tint, edge_tint
+        band: 7.0, band_strength: 1.15 + 0.4 * hot, rim: 1.0 + 0.35 * hot, shadow: .Some((16, 4, 42)), spot: (14.0 + 26.0 * hot).to_u8()
+    })
+}
+
+/// A soft light in the background, which the glass picks up.
+pub fn blob(mut ui: gui.Ui, center: gui.Pos2, radius: f32, color: gui.Color) {
+    let n: u32 = 56
+    ui.begin_mesh()
+    ui.vertex(center, color)
+    let mid = color.faded(0.55)
+    for d in ROUND { ui.vertex(center.plus(d.times(radius).times(0.45)), mid) }
+    for d in ROUND { ui.vertex(center.plus(d.times(radius)), gui.CLEAR) }
+    for i in 0..n {
+        let j = (i + 1) % n
+        ui.triangle(0, 1 + i, 1 + j)
+        ui.triangle(1 + i, 1 + n + i, 1 + j)
+        ui.triangle(1 + j, 1 + n + i, 1 + n + j)
+    }
+    ui.end_mesh()
+}
+
+// ------------------------------------------------------------------ motion
+
+/// A spring with a little liquid overshoot (damping 0.72). Returns where it is and how fast it moves. It asks
+/// for frames until it has settled.
+pub fn spring(mut ui: gui.Ui, id: gui.Id, target: f32) -> (f32, f32) {
+    let (x, v) = ui.kept_pair(id) ?? (target, 0.0)
+    let k: f32 = 280.0
+    let c = 2.0 * std.f32.sqrt(k) * 0.72
+    let h = std.f32.clamp(ui.dt, 0.001, 1.0 / 30.0) / 4.0
+    let was = x
+    for _ in 0..4 {
+        v += (k * (target - x) - c * v) * h
+        x += v * h
+    }
+    // Far down a list the last steps are too small for an f32: it stands still just short of the target, `v` tends to
+    // `rest` instead of 0, and it would ask for frames for ever.
+    let rest = k * (target - x) / c
+    let stuck = x == was && x + rest * h == x && std.f32.abs(rest) >= 0.002
+    if stuck || std.f32.abs(target - x) < 0.0008 && std.f32.abs(v) < 0.002 { x = target; v = 0.0 } else { ui.request_repaint() }
+    ui.keep_pair(id, x, v)
+    (x, v)
+}
+
+/// The next `spring` with this id starts at its target.
+pub fn forget_spring(mut ui: gui.Ui, id: gui.Id) { ui.forget_pair(id) }
+
+/// `spring` at 1 while `on`, else at 0.
+priv fn swell_of(mut ui: gui.Ui, id: gui.Id, on: bool) -> f32 {
+    let (x, _) = spring(mut ui, id, if on { 1.0 } else { 0.0 })
+    x
+}

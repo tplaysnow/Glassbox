@@ -1,0 +1,57 @@
+/// File system calls that only the space analyzer and the storage actions use, and state for the whole program.
+namespace os
+
+pub shareable extern service Files {
+    fn long_path(@ptr path: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetLongPathNameW"
+    fn attributes_ex(@ptr path: [u16], level: u32, mut out: FileAttributes) -> i32 = "GetFileAttributesExW"
+    /// Fills `out` with what `kind` asks for, such as the next entries of an open folder.
+    fn file_info(h: u64, kind: u32, @ptr mut out: [u16], bytes: u32) -> i32 = "GetFileInformationByHandleEx"
+    /// How many logical processors `group` has.
+    fn processors(group: u16) -> u32 = "GetActiveProcessorCount"
+}
+
+/// `WIN32_FILE_ATTRIBUTE_DATA`
+@derive(Copy)
+@repr(C)
+pub struct FileAttributes {
+    pub attributes: u32 = 0
+    pub created: FileTime = FileTime {}
+    pub accessed: FileTime = FileTime {}
+    pub written: FileTime = FileTime {}
+    pub size_high: u32 = 0, pub size_low: u32 = 0
+}
+
+pub const FIND_BASIC: u32 = 1
+pub const FILE_LIST_DIRECTORY: u32 = 1
+pub const SYNCHRONIZE: u32 = 0x10_0000
+/// `FileFullDirectoryInfo`
+pub const FULL_DIRECTORY_INFO: u32 = 14
+pub const DRIVE_REMOTE: u32 = 4
+pub const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF
+
+/// Which `shared_once` state: every one has its own number.
+pub const ONCE_SMALL_FILES: u64 = 0
+pub const ONCE_PROTECTED: u64 = 1
+priv const ONCE_SLOTS: u64 = 2
+
+/// What Rust keeps in a `static`: state for the whole program, made by `make` the first time somebody asks for it.
+///
+/// Blood has no globals. The one word per process that std remembers for anybody (`latch_process_seed`) holds the
+/// address of a block that says where each of them is. Nothing else in the program may use that word.
+pub fn shared_once<T: std.Portable + std.Storable>(slot: u64, make: () -> T) -> Global needs { Kernel } {
+    assert slot < ONCE_SLOTS
+    let mine = alloc(8 + ONCE_SLOTS * 16)
+    // The word is always odd; `alloc` gives even addresses.
+    let block = std.sync.latch_process_seed(mine) - 1
+    if block != mine { free(mine) }
+    let at = block + 8 + slot * 16
+    Kernel.lock(ptr(block))
+    let g = Global { value: load_u64(at), lock: load_u64(at + 8) }
+    if g.lock == 0 {
+        g = Global.new<T>(make())
+        store_u64(at, g.value)
+        store_u64(at + 8, g.lock)
+    }
+    Kernel.unlock(ptr(block))
+    g
+}

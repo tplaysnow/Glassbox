@@ -1,0 +1,350 @@
+/// Walking the folders with several threads. Port of that part of `src/storage/analyzer.rs`.
+///
+/// Every folder is one listing. Its subfolders go onto a stack that all workers share as **one**
+/// `Batch`: a single block of UTF-16 with the folder's path and the names, instead of a job per subfolder.
+namespace storage.analyzer
+
+/// Files at least this big get their own node.
+priv const BIG_FILE: u64 = 1 << 20
+/// Check the stop flag every this many entries inside one folder.
+priv const STOP_CHECK: u32 = 1024
+priv const NO_TOP: u32 = 0xFFFF_FFFF
+priv const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1
+priv const SLASH: u16 = 92
+priv const DOT: u16 = 46
+
+/// The subfolders of one folder that nobody has read yet, taken from the last to the first.
+priv struct Batch {
+    /// The folder's path ("\\?\C:\dir", no slash at the end), then each name with a NUL behind it.
+    text: Vec<u16>
+    /// How much of `text` is the path.
+    base: u64
+    left: u32
+    /// Node of the first subfolder; the others follow.
+    first: u32
+    /// Position in `Scan.top` (the root's entry this folder is under); NO_TOP for the root itself.
+    top: u32
+}
+
+priv struct Queue {
+    stack: Vec<Batch> = []
+    /// Folders waiting in `stack`.
+    waiting: u64 = 0
+    /// Folders being read right now.
+    active: u64 = 0
+    /// Workers with nothing to do.
+    idle: u64 = 0
+    done: bool = false
+}
+
+/// What all threads of one scan share. The last one to let go of it frees it, so a worker that is stuck on a slow
+/// network folder after a cancel can take its time.
+priv struct Scan {
+    queue: Mutex<Queue>
+    /// A permit for each worker that has to look at the queue again.
+    wake: std.sync.Semaphore
+    tree: Mutex<Builder>
+    /// Workers that still run.
+    running: std.sync.Latch
+    /// The scan's own stop flag (the caller's can be reset for the next scan while old workers wind down).
+    stop: std.sync.Atomic<bool>
+    files: std.sync.Atomic<u64>
+    dirs: std.sync.Atomic<u64>
+    bytes: std.sync.Atomic<u64>
+    denied: std.sync.Atomic<u32>
+    links: std.sync.Atomic<u32>
+    /// The root's entries (in node order: folders, big files, small files) and their live sizes.
+    top_names: Vec<str> = []
+    top: Vec<std.sync.Atomic<u64>> = []
+    /// Set by the monitor; the next worker to start a folder publishes its path in `current`.
+    want_current: std.sync.Atomic<bool>
+    current: Mutex<str>
+}
+
+pub fn Scan.new(threads: u64) -> Scan {
+    Scan {
+        queue: Mutex.new<Queue>(Queue {}), wake: std.sync.Semaphore.new(0), tree: Mutex.new<Builder>(Builder {})
+        running: std.sync.Latch.new(threads), stop: std.sync.Atomic.new<bool>(false)
+        files: std.sync.Atomic.new<u64>(0), dirs: std.sync.Atomic.new<u64>(0), bytes: std.sync.Atomic.new<u64>(0)
+        denied: std.sync.Atomic.new<u32>(0), links: std.sync.Atomic.new<u32>(0)
+        want_current: std.sync.Atomic.new<bool>(false), current: Mutex.new<str>("")
+    }
+}
+
+/// One thread's buffers, used again for every folder.
+priv struct Walker {
+    /// Full path of the folder being read, in the first `path_len` units.
+    path: Vec<u16> = []
+    path_len: u64 = 0
+    dirs: Vec<storage.Node> = []
+    /// Exact UTF-16 names of `dirs`, same order, each with a NUL behind it.
+    names: Vec<u16> = []
+    bigs: Vec<storage.Node> = []
+    /// Small files of the current folder.
+    small: Split = Split {}
+    small_newest: u64 = 0
+    links: u32 = 0
+    /// Records of the folder being read, as Windows writes them.
+    listing: Vec<u16> = []
+    /// Everything this thread has seen.
+    totals: Split = Split {}
+}
+
+/// The folder to read next.
+@derive(Copy)
+priv struct Job { node: u32, top: u32 }
+
+priv enum Next { Read(Job), Wait, Finished }
+
+/// Copies the last folder of the stack into `w.path`.
+priv fn Queue.take(mut q: Queue, mut w: Walker) -> Job {
+    let at = q.stack.len() - 1
+    let end = q.stack[at].text.len() - 1
+    let from = end
+    while q.stack[at].text[from - 1] != 0 && from > q.stack[at].base { from -= 1 }
+    let base = q.stack[at].base
+    set_path(mut w, q.stack[at].text[0..base], q.stack[at].text[from..end])
+    q.stack[at].left -= 1
+    let i = q.stack[at].left
+    let job = Job { node: q.stack[at].first + i, top: if q.stack[at].top == NO_TOP { i } else { q.stack[at].top } }
+    if i == 0 { let _ = try q.stack.pop() } else { q.stack[at].text.truncate(from) }
+    q.waiting -= 1
+    q.active += 1
+    job
+}
+
+/// `folder` + "\" + `name` + "\", which is what is opened.
+priv fn set_path(mut w: Walker, folder: [u16], name: [u16]) {
+    let n = folder.len() + if name.is_empty() { 0 } else { name.len() + 1 }
+    w.path_len = n
+    while w.path.len() < n + 2 { w.path.push(0) }
+    let _ = std.slice.copy_from(mut w.path, folder)
+    if !name.is_empty() {
+        w.path[folder.len()] = SLASH
+        let _ = std.slice.copy_from(mut w.path.slice_mut(folder.len() + 1, n), name)
+    }
+    w.path[n] = SLASH
+    w.path[n + 1] = 0
+}
+
+/// Hands in the subfolders just found (and the end of the folder they were in), then takes the next one. None when
+/// all is done or stopped.
+priv fn next_job(s: Scan, move found: Option<Batch>, finished: bool, mut w: Walker) -> Option<Job> {
+    let ended = finished
+    loop {
+        let wake: u64 = 0
+        let next = s.queue.with { mut q =>
+            if ended { q.active -= 1; ended = false }
+            if std.mem.replace(mut found, .None) is .Some(b) {
+                q.waiting += b.left.to_u64()
+                q.stack.push(b)
+            }
+            let next = if s.stop.load(.Relaxed) || q.done { Next.Finished } else if q.waiting > 0 { Next.Read(q.take(mut w)) } else if q.active == 0 { Next.Finished } else { Next.Wait }
+            if next is .Finished { q.done = true }
+            if next is .Wait { q.idle += 1 } else {
+                wake = if q.done { q.idle } else { std.num.min(q.idle, q.waiting) }
+                q.idle -= wake
+            }
+            next
+        }
+        if wake > 0 { s.wake.release(wake) }
+        match next {
+            .Read(job) => { return .Some(job) }
+            .Finished => { return .None }
+            .Wait => s.wake.acquire(1)
+        }
+    }
+}
+
+/// Stops the workers at their next folder, or within the one they read.
+priv fn halt(s: Scan) {
+    s.stop.store(true, .Relaxed)
+    let idle = s.queue.with { mut q =>
+        q.done = true
+        std.mem.replace(mut q.idle, 0)
+    }
+    if idle > 0 { s.wake.release(idle) }
+}
+
+priv fn work(s: Scan) needs { os.Host } {
+    let mode = os.quiet_errors()
+    // Below normal: a scan saturates its workers, the rest of the PC (and our own window) should not notice.
+    let _ = os.Kernel.set_thread_priority(os.Kernel.current_thread(), THREAD_PRIORITY_BELOW_NORMAL)
+    let w = Walker {}
+    let next = next_job(s, .None, false, mut w)
+    while next is .Some(job) {
+        let found: Option<Batch> = .None
+        if !s.stop.load(.Relaxed) {
+            match move read_folder(s, job, mut w, .None) {
+                .Ok(b) => { found = b }
+                .Err(_) => {
+                    s.tree.with { mut b => mark_denied(mut b, job.node) }
+                    let _ = s.denied.fetch_add(1, .Relaxed)
+                }
+            }
+        }
+        w.trim()
+        next = next_job(s, move found, true, mut w)
+    }
+    s.tree.with { mut b => count_all(mut b.totals, w.totals) }
+    os.loud_errors(mode)
+}
+
+/// Don't let one huge folder (WinSxS: 25k+ subfolders) pin megabytes per thread for the rest of the scan.
+priv fn Walker.trim(mut w: Walker) {
+    if w.dirs.cap() > 1024 { w.dirs = [] }
+    if w.bigs.cap() > 1024 { w.bigs = [] }
+    if w.names.cap() > 16384 { w.names = [] }
+    if w.path.cap() > 4096 { w.path = [] }
+}
+
+/// Reads the folder at `w.path`, adds its entries to the tree and returns its subfolders. Windows' error when the
+/// folder can't be listed (access denied…). `cancel` is the caller's flag, for the root only.
+priv fn read_folder(s: Scan, job: Job, mut w: Walker, cancel: Option<os.Flag>) -> Result<Option<Batch>, u32> needs { os.Host } {
+    if s.want_current.load(.Relaxed) {
+        s.want_current.store(false, .Relaxed)
+        let path = display_of(std.utf16.utf16_to_utf8_lossy(w.path[0..w.path_len]))
+        s.current.with { mut c => std.mem.swap(mut c, mut path) }
+    }
+    let error = list_folder(s, job.node, mut w, cancel)
+    if error != 0 { return .Err(error) }
+
+    let subfolders = w.dirs.len()
+    let small_files: u64 = 0
+    let small_bytes: u64 = 0
+    for k in 0..NCAT {
+        small_files += w.small.files[k]
+        small_bytes += w.small.bytes[k]
+    }
+    let small: Option<storage.Node> = if small_files == 0 { .None } else {
+        .Some(storage.Node { name: small_name(small_files), kind: .SmallFiles, size: small_bytes, files: small_files.to_u32(), parent: job.node, modified: w.small_newest })
+    }
+    let big_bytes: u64 = 0
+    for f in w.bigs { big_bytes += f.size }
+    let big_files = w.bigs.len()
+    let children: Vec<u32> = Vec.with_capacity<u32>(subfolders + big_files + if small_files > 0 { 1 } else { 0 })
+    let first = s.tree.with { mut b => add_folder(mut b, job.node, mut w, move small, move children) }
+    w.dirs.clear()
+    w.bigs.clear()
+
+    let live: [std.sync.Atomic<u64>] = s.top.view_of()
+    if job.top.to_u64() < live.len() { let _ = live[job.top.to_u64()].fetch_add(big_bytes + small_bytes, .Relaxed) }
+    let _ = s.files.fetch_add(big_files + small_files, .Relaxed)
+    let _ = s.bytes.fetch_add(big_bytes + small_bytes, .Relaxed)
+    let _ = s.dirs.fetch_add(subfolders, .Relaxed)
+    if w.links > 0 { let _ = s.links.fetch_add(w.links, .Relaxed) }
+    if subfolders == 0 { return .Ok(.None) }
+
+    let text: Vec<u16> = Vec.with_capacity<u16>(w.path_len + w.names.len())
+    for i in 0..w.path_len { text.push(w.path[i]) }
+    text.append_copy(w.names)
+    .Ok(.Some(Batch { text, base: w.path_len, left: subfolders.to_u32(), first, top: job.top }))
+}
+
+/// Lists the folder at `w.path`: subfolders to `w.dirs` and `w.names`, big files to `w.bigs`, the rest to `w.small`.
+/// Returns Windows' error, or 0.
+///
+/// The original asks `FindFirstFileEx`, which does what this does for every folder and allocates its 64 KB each time,
+/// and hands out the entries one call at a time. Here every thread has one buffer, and reads the entries in it.
+priv fn list_folder(s: Scan, parent: u32, mut w: Walker, cancel: Option<os.Flag>) -> u32 needs { os.Host } {
+    w.dirs.clear()
+    w.names.clear()
+    w.bigs.clear()
+    w.small = Split {}
+    w.small_newest = 0
+    w.links = 0
+    let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+    // With a slash at the end this opens folders only.
+    let h = os.Kernel.create_file(w.path, os.FILE_LIST_DIRECTORY | os.SYNCHRONIZE, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if h == os.INVALID_HANDLE || h == 0 { return listing_error() }
+    if w.listing.is_empty() { w.listing = Vec.filled(LISTING, 0u16) }
+    let seen: u32 = 0
+    let error: u32 = 0
+    loop {
+        if os.Files.file_info(h, os.FULL_DIRECTORY_INFO, mut w.listing, (LISTING * 2).to_u32()) == 0 {
+            // ERROR_NO_MORE_FILES normally; any other error ends the listing with what we have.
+            if seen == 0 { error = listing_error() }
+            break
+        }
+        if !take_entries(s, parent, mut w, mut seen, cancel) { break }
+    }
+    let _ = os.Kernel.close(h)
+    error
+}
+
+/// Why a folder can't be listed; 0 when it is only empty (a drive root has no "." entry) or gone since its parent was
+/// listed.
+priv fn listing_error() -> u32 needs { os.Host } {
+    match os.Kernel.last_error() {
+        ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY => 0
+        e => e
+    }
+}
+
+/// Size of a thread's listing buffer in UTF-16 units: 64 KB, the most a network drive gives at a time.
+priv const LISTING: u64 = 32768
+
+/// Goes over the `FILE_FULL_DIR_INFO` records in `w.listing`. False when the scan was stopped.
+priv fn take_entries(s: Scan, parent: u32, mut w: Walker, mut seen: u32, cancel: Option<os.Flag>) -> bool needs { os.Host } {
+    let at: u64 = 0
+    loop {
+        // Its name starts at byte 68, and how long that is stands at byte 60.
+        let end = at + 34 + (dword(w.listing, at + 30) / 2).to_u64()
+        if end > LISTING { return true }
+        let e = Entry { attributes: dword(w.listing, at + 28), tag: dword(w.listing, at + 32), written: qword(w.listing, at + 12), size: qword(w.listing, at + 20), from: at + 34, end }
+        take_entry(mut w, e, parent)
+        seen += 1
+        if seen % STOP_CHECK == 0 && if cancel is .Some(c) { c.is_set() } else { s.stop.load(.Relaxed) } { return false }
+        let next = dword(w.listing, at)
+        if next == 0 { return true }
+        at += (next / 2).to_u64()
+        if at + 34 > LISTING { return true }
+    }
+}
+
+@inline
+priv fn dword(b: [u16], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 16) }
+
+@inline
+priv fn qword(b: [u16], at: u64) -> u64 { dword(b, at).to_u64() | (dword(b, at + 2).to_u64() << 32) }
+
+/// One entry of a listing; its name is `w.listing[from..end]`.
+@derive(Copy)
+priv struct Entry {
+    attributes: u32
+    /// Of a reparse point; otherwise something else.
+    tag: u32
+    written: u64
+    size: u64
+    from: u64
+    end: u64
+}
+
+priv fn take_entry(mut w: Walker, e: Entry, parent: u32) {
+    let n = e.end - e.from
+    if n == 0 || (w.listing[e.from] == DOT && (n == 1 || (n == 2 && w.listing[e.from + 1] == DOT))) { return }
+    let modified = unix_time(e.written)
+    if (e.attributes & os.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        if is_surrogate(e.attributes, e.tag) { w.links += 1; return }
+        // A cloud folder that isn't on this PC yet: opening it would make the sync app download it.
+        if (e.attributes & (os.FILE_ATTRIBUTE_RECALL_ON_OPEN | os.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0 { return }
+        w.dirs.push(storage.Node { name: std.utf16.utf16_to_utf8_lossy(w.listing[e.from..e.end]), kind: .Dir, parent, modified })
+        for i in e.from..e.end { w.names.push(w.listing[i]) }
+        w.names.push(0)
+        return
+    }
+    let elsewhere = os.FILE_ATTRIBUTE_OFFLINE | os.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | os.FILE_ATTRIBUTE_RECALL_ON_OPEN
+    // An online-only cloud file takes no space here.
+    let size = if (e.attributes & elsewhere) != 0 { 0 } else { e.size }
+    let kind = kind_of_units(w.listing[e.from..e.end], size)
+    count_in(mut w.totals, kind, size, 1)
+    if size >= BIG_FILE {
+        w.bigs.push(storage.Node { name: std.utf16.utf16_to_utf8_lossy(w.listing[e.from..e.end]), kind: .File, size, files: 1, parent, modified })
+    } else {
+        count_in(mut w.small, kind, size, 1)
+        w.small_newest = std.num.max(w.small_newest, modified)
+    }
+}
+
+/// "1 small file", "12,345 small files".
+priv fn small_name(n: u64) -> str { "${util.thousands(n)} small file${util.s(n)}" }

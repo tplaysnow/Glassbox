@@ -1,0 +1,64 @@
+/// Animations, and values that widgets keep from frame to frame. Port of egui's animation_manager.rs and
+/// `Memory::data`.
+namespace gui
+
+@derive(Copy)
+priv struct SwitchAnim { value: f32, tick: f64 }
+@derive(Copy)
+priv struct ValueAnim { from: f32, to: f32, start: f64 }
+
+/// Glides from 0 to 1 while `on`, and back to 0, in `secs` seconds. The first call for `id` jumps
+/// (`animate_bool_with_time`).
+pub fn Ui.animate_bool(mut ui: Ui, id: Id, on: bool, secs: f32) -> f32 {
+    let end: f32 = if on { 1.0 } else { 0.0 }
+    let v = end
+    if ui.switches.index_of_opt(id) is .Some(i) {
+        let a = ui.switches.values_view()[i]
+        // After a pause it goes on where it was.
+        let elapsed = std.f32.min((ui.time - a.tick).to_f32(), ui.dt)
+        let next = a.value + (if on { 1.0f32 } else { -1.0f32 }) * elapsed / secs
+        v = if std.f32.is_finite(next) { std.f32.clamp(next, 0.0, 1.0) } else { end }
+        let all = ui.switches.values_view_mut()
+        all[i] = SwitchAnim { value: v, tick: ui.time }
+    } else { ui.switches.insert(id, SwitchAnim { value: end, tick: ui.time - ui.dt.to_f64() }) }
+    if 0.0 < v && v < 1.0 { ui.request_repaint() }
+    v
+}
+
+priv fn cubic_out(t: f32) -> f32 {
+    let f = t - 1.0
+    f * f * f + 1.0
+}
+
+/// Fast at first, then slow (`animate_bool_responsive`).
+pub fn Ui.animate_bool_responsive(mut ui: Ui, id: Id, on: bool) -> f32 {
+    let v = ui.animate_bool(id, on, ANIMATION)
+    if on { cubic_out(v) } else { 1.0 - cubic_out(1.0 - v) }
+}
+
+/// Glides to `target` in `secs` seconds. The first call for `id` jumps (`animate_value_with_time`).
+pub fn Ui.animate_value(mut ui: Ui, id: Id, target: f32, secs: f32) -> f32 {
+    let v = target
+    if ui.values.index_of_opt(id) is .Some(i) {
+        let a = ui.values.values_view()[i]
+        v = remap_clamp((ui.time - a.start).to_f32() + ui.frame_dt / 2.0, 0.0, secs, a.from, a.to)
+        if a.to != target { a = ValueAnim { from: v, to: target, start: ui.time } }
+        if secs == 0.0 { a.from = target; a.to = target }
+        let all = ui.values.values_view_mut()
+        all[i] = a
+    } else { ui.values.insert(id, ValueAnim { from: target, to: target, start: std.f64.NEG_INFINITY }) }
+    if v != target { ui.request_repaint() }
+    v
+}
+
+// ------------------------------------------------------------------ values
+
+/// A number kept for `id` (`data.get_temp`). Keep a `bool` as 0 and 1.
+pub fn Ui.kept(ui: Ui, id: Id) -> Option<f64> { ui.numbers.get_cloned(id) }
+pub fn Ui.keep(mut ui: Ui, id: Id, v: f64) { let _ = ui.numbers.put(id, v) }
+pub fn Ui.forget(mut ui: Ui, id: Id) { let _ = ui.numbers.remove(id) }
+
+/// Two numbers kept for `id`, apart from `kept`: a spring's place and speed.
+pub fn Ui.kept_pair(ui: Ui, id: Id) -> Option<(f32, f32)> { ui.pairs.get_cloned(id) }
+pub fn Ui.keep_pair(mut ui: Ui, id: Id, a: f32, b: f32) { let _ = ui.pairs.put(id, (a, b)) }
+pub fn Ui.forget_pair(mut ui: Ui, id: Id) { let _ = ui.pairs.remove(id) }

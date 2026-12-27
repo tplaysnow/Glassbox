@@ -1,0 +1,14 @@
+name: An idea
+description: Something Glassbox should do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: why
+    attributes:
+      label: What do you want to do that you can't do now?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How could it look or work?

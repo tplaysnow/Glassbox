@@ -1,0 +1,142 @@
+/// The page in every state, what the hero says, and which clicks count. Port of the tests in src/mcpui/page.rs.
+namespace mcpui.page
+
+/// A frame of the whole page.
+priv fn page(mut w: mcpui.widgets.Window, dt: f64, mut st: State, v: mcp.McpView, hub: mcp.McpHub) needs { os.Host, desk.Pc } {
+    w.next(dt, []) { mut ui =>
+        let cx = mcpui.Cx { hub }
+        show(mut ui, ui.max_rect(), mut st, v, mut cx)
+        assert cx.toasts.is_empty()
+    }
+}
+
+/// Every state at every kind of size: it lays out, and then rests, also for the memory.
+priv fn holds(plain: mcp.McpView, hub: mcp.McpHub) needs { os.Host, desk.Pc } {
+    let w = mcpui.widgets.Window.new()
+    let failed: mcp.Status = .Failed("An attempt was made to use a port in a way that its access permissions forbid (os error 10013), and then some more of the same")
+    let v = plain.clone()
+    for size in [gui.vec2(748.0, 452.0), gui.vec2(900.0, 452.0), gui.vec2(1168.0, 712.0), gui.vec2(2168.0, 1132.0)] {
+        w.size = size
+        for status in [mcp.Status.On { port: 65_535 }, .Off, .Starting, .Elsewhere, failed.clone()] {
+            for access in mcp.ACCESSES {
+                v.status = status.clone()
+                v.access = access
+                let st = State {}
+                page(mut w, 0.1, mut st, v, hub)
+                for _ in 0..90 { page(mut w, 1.0 / 60.0, mut st, v, hub) }
+                assert w.ui.response_of(gui.id("ai-on")) is .Some(sw) && gui.rect_at(gui.pos2(0.0, 0.0), size.x, size.y).contains_rect(sw.rect)
+                assert w.rest > 0.9 && w.ui.unbalanced == 0
+            }
+        }
+    }
+}
+
+test "it holds in every state and comes to rest" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let hub = mcpui.widgets.demo_hub()
+    holds(hub.view(), hub)
+} } } }
+
+test "it holds with names and reasons as long as they get" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let hub = mcpui.widgets.demo_hub()
+    let long = hub.view()
+    let name = "My Very Long Internal Automation Agent 1"
+    for i in 0..long.clients.len() { long.clients[i].name = name.clone() }
+    for i in 0..long.log.len() {
+        long.log[i].client = name.clone()
+        long.log[i].text = std.text.repeat("Looked into C:\\Users\\alex\\AppData\\Local\\", 4)
+        long.log[i].times = i.to_u32() * 50
+    }
+    for _ in 0..4 { for e in long.log.clone() { long.log.push(e.clone()) } }
+    let g = long.grants[0].clone()
+    long.grants.clear()
+    for i in 0..9u64 {
+        g.client = name[0..name.len() - 4 * i].clone()
+        long.grants.push(g.clone())
+    }
+    long.admin = true
+    holds(long, hub)
+} } } }
+
+test "it holds when nobody was here" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    holds(mcp.McpView { on: true }, mcpui.widgets.demo_hub())
+} } } }
+
+test "a frame of a page at rest takes no memory" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let hub = mcpui.widgets.demo_hub()
+    let v = hub.view()
+    for size in [gui.vec2(748.0, 488.0), gui.vec2(1168.0, 712.0)] {
+        let w = mcpui.widgets.Window.new()
+        w.size = size
+        let st = State {}
+        for _ in 0..90 { page(mut w, 1.0 / 60.0, mut st, v, hub) }
+        let before = std.perf.heap_allocs()
+        for _ in 0..10 { page(mut w, 1.0 / 60.0, mut st, v, hub) }
+        assert std.perf.heap_allocs() - before == 0
+    }
+} } } }
+
+priv fn view(status: mcp.Status, access: mcp.Access) -> mcp.McpView { mcp.McpView { on: status != .Off, status: status.clone(), access } }
+priv fn said(v: mcp.McpView) -> (str, str, str) needs { os.Host } {
+    let w = Words {}
+    w.tell(v)
+    (w.status, w.title, w.line)
+}
+
+test "the hero says how things are" { provide { std.Unsafe } { provide { os.Host } {
+    let on: mcp.Status = .On { port: 4527 }
+    assert said(view(on, .Ask)) == ("On", "Your AI can use ${brand.NAME}", "It sees what you see here, and asks you before it changes your PC.")
+    assert said(view(.Starting, .Look)).0 == "Starting…"
+    assert said(view(on, .Look)).2 == "It can look at everything here, but it can’t change anything."
+    assert said(view(on, .Full)).2 == "It can do everything you can do here, without asking."
+    let admin = view(on, .Full)
+    admin.admin = true
+    assert said(admin).2 == "It can do everything you can do here. ${brand.NAME} runs as administrator, so it still asks."
+    let failed = view(.Failed("No free port was found on this PC."), .Ask)
+    assert said(failed) == ("Couldn’t start", "AI apps can’t connect right now", "No free port was found on this PC. ${brand.NAME} keeps trying.")
+    assert said(view(.Elsewhere, .Ask)).1 == "Another ${brand.NAME} is serving your AI"
+    assert said(view(.Off, .Ask)) == ("Off", "AI access is off", "AI apps can’t see or do anything here.")
+} } }
+
+/// A frame with one chip; whether a click on it counted.
+priv fn chip(mut ui: gui.Ui, mut settle: Settle) -> bool needs { desk.Pc } {
+    let resp = ui.interact(gui.rect_around(gui.pos2(50.0, 50.0), 60.0, 20.0), gui.id("chip"), .Click)
+    settle.takes(ui, resp)
+}
+
+test "the rest of a double-click hits nothing" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let w = mcpui.widgets.Window.new()
+    let settle = Settle {}
+    let at = gui.pos2(50.0, 50.0)
+    let _ = w.next(0.1, []) { mut ui => chip(mut ui, mut settle) }
+    let first = w.click(1.0, at) { mut ui => chip(mut ui, mut settle) }
+    let quick = w.click(0.1, at) { mut ui => chip(mut ui, mut settle) }
+    let third = w.click(0.2, at) { mut ui => chip(mut ui, mut settle) }
+    let own = w.click(1.2, at) { mut ui => chip(mut ui, mut settle) }
+    assert first && !quick && !third && own
+    // A key that is held down on the button.
+    w.ui.request_focus(gui.id("chip"))
+    let _ = w.next(2.0, []) { mut ui => chip(mut ui, mut settle) }
+    let down = w.key(2.0, .Enter) { mut ui => chip(mut ui, mut settle) }
+    assert down
+    for _ in 0..60 {
+        let held = w.key(0.03, .Enter) { mut ui => chip(mut ui, mut settle) }
+        assert !held
+    }
+} } } }
+
+test "an app is at work while it calls and a moment after" { provide { std.Unsafe } { provide { os.Host } {
+    let v = view(.On { port: 1 }, .Ask)
+    for name in ["Claude Code", "Codex"] { v.clients.push(mcp.Client { name: name.clone(), program: .None, last: os.now(), calls: 1 }) }
+    assert !at_work(v)
+    v.running = 1
+    assert at_work(v) && said(v).0 == "Claude Code is at work"
+    v.running = 0
+    v.last_call = .Some(os.now())
+    assert at_work(v)
+    v.last_call = .Some(os.Instant { ns: os.now().ns - BUSY })
+    assert !at_work(v)
+    // Switched off in the middle of a call.
+    v.running = 1
+    v.status = .Off
+    assert !at_work(v)
+} } }

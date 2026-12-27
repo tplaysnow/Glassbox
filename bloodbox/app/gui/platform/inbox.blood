@@ -1,0 +1,275 @@
+/// What the window's thread tells the frame thread: a list of things the user did, and facts about the window.
+///
+/// It is one block of memory at a fixed address. The window procedure finds it through the window itself, and may
+/// run nested inside a Windows call, so nothing here is held across one. The list has a lock. The facts are single
+/// words with one writer each, which x64 reads and writes whole.
+namespace gui.platform
+
+@derive(Copy)
+pub struct Inbox { pub at: u64 }
+
+// Words of the block.
+priv const LOCK: u64 = 0
+priv const BUFFER: u64 = 1
+priv const ROOM: u64 = 2
+priv const COUNT: u64 = 3
+priv const DIRTY: u64 = 4
+/// Set when a frame is due.
+pub const WAKE: u64 = 5
+/// Set when a frame has reached the screen and somebody waits for it.
+pub const DRAWN: u64 = 6
+/// The inside of the window in pixels, as it last was while not minimized.
+pub const WIDTH: u64 = 7
+pub const HEIGHT: u64 = 8
+pub const DPI: u64 = 9
+pub const MINIMIZED: u64 = 10
+pub const MAXIMIZED: u64 = 11
+pub const FOCUSED: u64 = 12
+/// `mods_bits` of the modifier keys.
+pub const MODS: u64 = 13
+/// The user asked to close the window, or it is gone.
+pub const CLOSING: u64 = 14
+/// The size of the last frame that reached the screen.
+pub const DRAWN_W: u64 = 15
+pub const DRAWN_H: u64 = 16
+/// The window's thread waits for `DRAWN`.
+pub const AWAITED: u64 = 17
+pub const SHOWN: u64 = 18
+/// The `HCURSOR` for the inside of the window.
+pub const CURSOR: u64 = 19
+/// The pointer is over the window (the frame thread only sets the cursor then).
+pub const POINTING: u64 = 20
+// The rest belongs to the window procedure.
+pub const ACTIVE: u64 = 21
+pub const KEYBOARD: u64 = 22
+pub const INSIDE: u64 = 23
+/// Last mouse position + 1 as `MAKELONG`, 0 for none.
+pub const LAST_AT: u64 = 24
+pub const POINTER_X: u64 = 25
+pub const POINTER_Y: u64 = 26
+pub const CAPTURES: u64 = 27
+pub const DRAGGING: u64 = 28
+pub const MOVING: u64 = 29
+/// The touch that acts as the pointer, + 1.
+pub const TOUCH: u64 = 30
+pub const HIGH_HALF: u64 = 31
+pub const MIN_WIDTH: u64 = 32
+pub const MIN_HEIGHT: u64 = 33
+/// The keyboard layout `ALTGR` is about.
+pub const LAYOUT: u64 = 34
+pub const ALTGR: u64 = 35
+pub const ACTIVATES: u64 = 37
+/// Where the text cursor is, for the windows of an input method: x, y, width, height in pixels.
+pub const IME_AREA: u64 = 38
+/// The user's own scale on top of the screen's, as the bits of an `f32`.
+pub const ZOOM: u64 = 42
+/// A `Waker` asked for a frame.
+priv const WOKEN: u64 = 43
+/// A text field has the keyboard, so an input method may compose.
+pub const IME_ALLOWED: u64 = 44
+/// 1 while an input method is at work, 2 while there is text to choose from (winit's `ImeState`).
+pub const IME_STATE: u64 = 45
+/// The app knows that an input method is at work (egui-winit's `has_sent_ime_enabled`).
+pub const IME_TOLD: u64 = 46
+/// The window's `HWND`, once it is there. For `os.Waker`.
+pub const HWND: u64 = 47
+priv const WORDS: u64 = 48
+
+/// What happened.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Moved, Pressed, Released, Gone, Wheel, KeyDown, KeyUp, Text, Focused, Unfocused
+    /// `Part`s are the text of the `Preedit` or `Commit` after them.
+    ImeOn, ImeOff, ImePart, ImePreedit, ImeCommit
+}
+
+/// Up to 12 UTF-16 units. Longer text is several records.
+pub const TEXT_UNITS: u64 = 12
+
+/// One entry of the list.
+@derive(Copy, Eq, Show)
+pub struct Record {
+    pub kind: Kind = .Moved
+    /// The pointer in points, or how far the wheel turned.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub mods: u32 = 0
+    /// The mouse button, or the virtual key.
+    pub code: u32 = 0
+    /// The key's scan code, with 0xE000 for an extended key.
+    pub scan: u32 = 0
+    /// The character the key stands for, 0 for none.
+    pub char: u32 = 0
+    pub units: u32 = 0
+    pub text: [u16; 12] = [0; 12]
+}
+priv const BYTES: u64 = 56
+
+priv fn kind_of(n: u32) -> Kind {
+    match n {
+        0 => .Moved
+        1 => .Pressed
+        2 => .Released
+        3 => .Gone
+        4 => .Wheel
+        5 => .KeyDown
+        6 => .KeyUp
+        7 => .Text
+        8 => .Focused
+        10 => .ImeOn
+        11 => .ImeOff
+        12 => .ImePart
+        13 => .ImePreedit
+        14 => .ImeCommit
+        _ => .Unfocused
+    }
+}
+
+priv fn kind_number(k: Kind) -> u32 {
+    match k {
+        .Moved => 0
+        .Pressed => 1
+        .Released => 2
+        .Gone => 3
+        .Wheel => 4
+        .KeyDown => 5
+        .KeyUp => 6
+        .Text => 7
+        .Focused => 8
+        .Unfocused => 9
+        .ImeOn => 10
+        .ImeOff => 11
+        .ImePart => 12
+        .ImePreedit => 13
+        .ImeCommit => 14
+    }
+}
+
+pub fn pack(r: Record) -> [u8; 56] {
+    let b: [u8; 56] = [0; 56]
+    let words: [u32; 8] = [kind_number(r.kind), std.f32.to_bits(r.x), std.f32.to_bits(r.y), r.mods, r.code, r.scan, r.char, r.units]
+    for i in 0..8u64 { std.bytes.store_u32_le_slice(mut b, i * 4, words[i]) }
+    for i in 0..TEXT_UNITS { std.bytes.store_u16_le_slice(mut b, 32 + i * 2, r.text[i]) }
+    b
+}
+
+/// The record at byte `at` of `b`.
+pub fn unpack(b: [u8], at: u64) -> Record {
+    let word = [std.bytes.load_u32_le(b, at + i * 4) for i in 0..8u64]
+    let text: [u16; 12] = [0; 12]
+    for i in 0..TEXT_UNITS { text[i] = std.bytes.load_u16_le(b, at + 32 + i * 2) }
+    Record {
+        kind: kind_of(word[0]), x: std.f32.from_bits(word[1]), y: std.f32.from_bits(word[2])
+        mods: word[3], code: word[4], scan: word[5], char: word[6], units: word[7], text
+    }
+}
+
+pub fn Inbox.new() -> Inbox needs { os.Kernel } {
+    let b = Inbox { at: os.alloc(WORDS * 8) }
+    let room: u64 = 256
+    b.put(BUFFER, os.alloc(room * BYTES))
+    b.put(ROOM, room)
+    b.put(WAKE, os.Kernel.create_event(.None, 0, 0, .None))
+    b.put(DRAWN, os.Kernel.create_event(.None, 0, 0, .None))
+    b.put(DPI, 96)
+    b.put(ZOOM, std.f32.to_bits(1.0f32).to_u64())
+    b
+}
+
+@inline
+pub fn Inbox.get(b: Inbox, word: u64) -> u64 needs { os.Kernel } { os.load_u64(b.at + word * 8) }
+@inline
+pub fn Inbox.put(b: Inbox, word: u64, v: u64) needs { os.Kernel } { os.store_u64(b.at + word * 8, v) }
+pub fn Inbox.is(b: Inbox, word: u64) -> bool needs { os.Kernel } { b.get(word) != 0 }
+pub fn Inbox.set(b: Inbox, word: u64, on: bool) needs { os.Kernel } { b.put(word, if on { 1 } else { 0 }) }
+
+/// Physical pixels per point as the screen wants it.
+pub fn Inbox.ppp(b: Inbox) -> f32 needs { os.Kernel } { b.get(DPI).to_f32() / 96.0 }
+/// Physical pixels per point as things are drawn.
+pub fn Inbox.scale(b: Inbox) -> f32 needs { os.Kernel } { b.ppp() * std.f32.from_bits(b.get(ZOOM).to_u32()) }
+
+priv fn mark(b: Inbox) needs { os.Kernel } {
+    if b.get(DIRTY) == 0 {
+        b.put(DIRTY, 1)
+        let _ = os.Kernel.set_event(b.get(WAKE))
+    }
+}
+
+/// Asks for a frame.
+pub fn Inbox.wake(b: Inbox) needs { os.Kernel } {
+    os.Kernel.lock(os.ptr(b.at))
+    mark(b)
+    os.Kernel.unlock(os.ptr(b.at))
+}
+
+/// The same for a `Waker`.
+pub fn Inbox.wake_for_worker(b: Inbox) needs { os.Kernel } {
+    os.Kernel.lock(os.ptr(b.at))
+    b.put(WOKEN, 1)
+    mark(b)
+    os.Kernel.unlock(os.ptr(b.at))
+}
+
+/// Whether a `Waker` asked since the last time.
+pub fn Inbox.take_woken(b: Inbox) -> bool needs { os.Kernel } {
+    os.Kernel.lock(os.ptr(b.at))
+    let woken = b.is(WOKEN)
+    b.put(WOKEN, 0)
+    os.Kernel.unlock(os.ptr(b.at))
+    woken
+}
+
+/// Adds `r` to the list and asks for a frame. A move right after a move replaces it: while a frame is drawn, only
+/// where the pointer ended up matters, and Windows merges moves the same way for a program with one thread.
+pub fn Inbox.push(b: Inbox, r: Record) needs { os.Kernel } {
+    os.Kernel.lock(os.ptr(b.at))
+    let n = b.get(COUNT)
+    let list = b.get(BUFFER)
+    let merges = r.kind == .Moved && n > 0 && os.load_u32(list + (n - 1) * BYTES) == kind_number(.Moved)
+    if merges { n -= 1 }
+    if n == b.get(ROOM) {
+        let bigger = os.alloc(n * 2 * BYTES)
+        os.put_bytes(bigger, os.bytes_at(list, n * BYTES))
+        os.free(list)
+        list = bigger
+        b.put(BUFFER, bigger)
+        b.put(ROOM, n * 2)
+    }
+    os.put_bytes(list + n * BYTES, pack(r))
+    b.put(COUNT, n + 1)
+    mark(b)
+    os.Kernel.unlock(os.ptr(b.at))
+}
+
+/// Moves the list into `out`, and answers whether anything asked for a frame since the last time.
+pub fn Inbox.take(b: Inbox, mut out: Vec<Record>) -> bool needs { os.Kernel } {
+    os.Kernel.lock(os.ptr(b.at))
+    let dirty = b.get(DIRTY) != 0
+    b.put(DIRTY, 0)
+    let n = b.get(COUNT)
+    if n > 0 {
+        let bytes = os.bytes_at(b.get(BUFFER), n * BYTES)
+        b.put(COUNT, 0)
+        os.Kernel.unlock(os.ptr(b.at))
+        for i in 0..n { out.push(unpack(bytes, i * BYTES)) }
+    } else {
+        os.Kernel.unlock(os.ptr(b.at))
+    }
+    dirty
+}
+
+/// Gives everything back. Nobody may use the inbox any more.
+pub fn Inbox.close(b: Inbox) needs { os.Kernel } {
+    let _ = os.Kernel.close(b.get(WAKE))
+    let _ = os.Kernel.close(b.get(DRAWN))
+    os.free(b.get(BUFFER))
+    os.free(b.at)
+}
+
+pub fn mods_bits(m: gui.Mods) -> u32 {
+    let shift: u32 = if m.shift { 1 } else { 0 }
+    let ctrl: u32 = if m.ctrl { 2 } else { 0 }
+    let alt: u32 = if m.alt { 4 } else { 0 }
+    shift | ctrl | alt
+}
+pub fn mods_of(bits: u32) -> gui.Mods { gui.Mods { shift: bits & 1 != 0, ctrl: bits & 2 != 0, alt: bits & 4 != 0 } }

@@ -1,0 +1,438 @@
+/// Windows' kernel graphics interface (D3DKMT, the calls Task Manager and System Informer use): which GPUs
+/// exist and their fixed facts, how long each engine has been busy, memory in use, and the sensor data
+/// newer drivers report. Everything here is a plain kernel call, no COM and no performance counters.
+/// Port of `src/gpu/kmt.rs`.
+namespace gpu.kmt
+
+// D3DKMT_ADAPTERTYPE bits (d3dkmthk.h).
+priv const AT_RENDER: u32 = 1
+priv const AT_SOFTWARE: u32 = 1 << 2
+priv const AT_HYBRID_DISCRETE: u32 = 1 << 4
+priv const AT_HYBRID_INTEGRATED: u32 = 1 << 5
+priv const AT_INDIRECT_DISPLAY: u32 = 1 << 6
+priv const AT_COMPUTE_ONLY: u32 = 1 << 11
+
+// D3DKMT_QUERYSTATISTICS_TYPE.
+priv const ABOUT_ADAPTER: u32 = 0
+priv const ABOUT_SEGMENT: u32 = 3
+priv const ABOUT_NODE: u32 = 5
+priv const ABOUT_PHYSICAL_ADAPTER: u32 = 10
+
+// KMTQUERYADAPTERINFOTYPE.
+priv const Q_SEGMENT_SIZE: u32 = 3
+priv const Q_ADDRESS: u32 = 6
+priv const Q_REGISTRY_INFO: u32 = 8
+priv const Q_WDDM_VERSION: u32 = 13
+priv const Q_ADAPTER_TYPE: u32 = 15
+priv const Q_DRIVER_VERSION: u32 = 18
+priv const Q_NODE_METADATA: u32 = 25
+priv const Q_DEVICE_IDS: u32 = 31
+priv const Q_PNP_KEY: u32 = 41
+priv const Q_PERF_DATA_CAPS: u32 = 63
+
+/// Segment properties: memory carved out of system RAM (system memory, or reserved by the firmware).
+priv const SEG_CARVED: u64 = 3
+priv const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023
+/// Bytes of one `D3DKMT_ADAPTERINFO`: handle, LUID (two halves), sources, a flag.
+priv const INFO_BYTES: u64 = 20
+
+// DXGK_ENGINE_TYPE.
+pub const ENGINE_OTHER: u32 = 0
+pub const ENGINE_3D: u32 = 1
+pub const ENGINE_VIDEO_DECODE: u32 = 2
+pub const ENGINE_VIDEO_ENCODE: u32 = 3
+pub const ENGINE_VIDEO_PROCESSING: u32 = 4
+pub const ENGINE_SCENE_ASSEMBLY: u32 = 5
+pub const ENGINE_COPY: u32 = 6
+pub const ENGINE_OVERLAY: u32 = 7
+pub const ENGINE_CRYPTO: u32 = 8
+
+/// Device properties of the adapter's driver ({a8b865dd-2e3d-4094-ad97-e593a70c75d6}).
+priv const DRIVER_PROPS: os.Guid = os.Guid { a: 0xA8B8_65DD, b: 0x2E3D, c: 0x4094, d: [0xAD, 0x97, 0xE5, 0x93, 0xA7, 0x0C, 0x75, 0xD6] }
+priv const PROP_DATE: u32 = 2
+priv const PROP_VERSION: u32 = 3
+priv const PROP_DESCRIPTION: u32 = 4
+priv const DEVPROP_FILETIME: u32 = 16
+priv const DEVPROP_STRING: u32 = 18
+
+/// One engine node of an adapter.
+pub struct Node {
+    /// Node index: the `eng_N` of performance-counter instance names.
+    pub index: u32
+    /// Display name ("3D", "Video Decode", "Compute_0"…); empty for nameless nodes, which aren't shown.
+    pub name: str
+}
+
+/// One memory segment of an adapter.
+@derive(Copy)
+pub struct Segment {
+    pub id: u32
+    /// An aperture segment maps system memory: it counts as shared GPU memory.
+    pub aperture: bool
+}
+
+/// A place on the PCI bus.
+@derive(Copy, Eq, Show)
+pub struct Address { pub bus: u32, pub device: u32, pub function: u32 }
+
+/// The fixed facts of one real GPU, read once when it is first seen.
+pub struct Adapter {
+    pub key: u64
+    pub name: str
+    pub vendor_id: u32
+    pub kind: gpu.GpuKind
+    /// Memory sizes: None when the driver doesn't say.
+    pub dedicated_total: Option<u64> = .None
+    pub shared_total: Option<u64> = .None
+    pub address: Option<Address> = .None
+    pub wddm: Option<str> = .None
+    pub driver_version: Option<str> = .None
+    pub driver_date: Option<str> = .None
+    pub nodes: Vec<Node> = []
+    pub segments: Vec<Segment> = []
+    /// The driver supports Windows' adapter performance data (temperature, fan, power, memory clock).
+    pub perf_data: bool = false
+}
+
+/// An adapter Windows listed: its open handle and its LUID as a key.
+@derive(Copy)
+priv struct Listed { handle: u32, key: u64 }
+
+/// Lists the real GPUs. Adapters already in `known` (by key) are reused as they are, so fixed facts are read
+/// only for new ones. Software renderers, display-only and indirect-display (virtual monitor) adapters and
+/// adapters without engines are left out. Err when Windows can't list adapters at all.
+pub fn enumerate(known: [Adapter]) -> Result<Vec<Adapter>, str> needs { os.Host } {
+    let .Some(infos) = enum_adapters() else { return .Err(gpu.NO_GPU) }
+    let out: Vec<Adapter> = []
+    for info in infos {
+        let have = false
+        for a in known { if a.key == info.key { out.push(a.clone()); have = true } }
+        if have { continue }
+        match move read_adapter(info.handle, info.key) { .Some(a) => { out.push(move a) }, .None => {} }
+    }
+    close_all(infos)
+    .Ok(out)
+}
+
+/// The keys (LUIDs) of every adapter, real or not: a cheap check whether the list changed.
+pub fn adapter_keys() -> Option<Vec<u64>> needs { os.Host } {
+    let .Some(infos) = enum_adapters() else { return .None }
+    close_all(infos)
+    .Some([i.key for i in infos])
+}
+
+priv fn close_all(infos: [Listed]) needs { os.Host } {
+    for info in infos {
+        let h = info.handle
+        let _ = os.Graphics.close_adapter(mut h)
+    }
+}
+
+/// D3DKMTEnumAdapters2 (count, then fill; retried if adapters appear in between). The caller closes the
+/// returned handles.
+priv fn enum_adapters() -> Option<Vec<Listed>> needs { os.Host } {
+    for _ in 0..4u64 {
+        let e = os.AdapterList {}
+        if os.Graphics.enum_adapters(mut e) != 0 { return .None }
+        e.count += 1
+        e.list = os.alloc(e.count.to_u64() * INFO_BYTES)
+        let at = e.list
+        defer os.free(at)
+        let status = os.Graphics.enum_adapters(mut e)
+        if status == 0 {
+            let out: Vec<Listed> = []
+            for i in 0..e.count.to_u64() {
+                let info = at + i * INFO_BYTES
+                out.push(Listed { handle: os.load_u32(info), key: os.load_u64(info + 4) })
+            }
+            return .Some(out)
+        }
+        if status.to_u32() != STATUS_BUFFER_TOO_SMALL { return .None }
+    }
+    .None
+}
+
+/// D3DKMTQueryStatistics about item `index` of the adapter. The answer is in `q.answer`.
+priv fn stats(key: u64, kind: u32, index: u32, mut q: os.GpuQuery) -> bool needs { os.Host } {
+    q.kind = kind
+    q.luid_low = key.to_u32()
+    q.luid_high = (key >> 32).to_u32()
+    q.index = index
+    os.Graphics.query_statistics(mut q) == 0
+}
+
+/// Zeroed memory that D3DKMTQueryAdapterInfo reads from and writes to.
+priv const SCRATCH: u64 = 2080
+
+/// Asks adapter `h` for `bytes` bytes of `kind` at `at`; the first four of them are `input`.
+priv fn ask(h: u32, kind: u32, at: u64, bytes: u64, input: u32) -> bool needs { os.Host } {
+    let zero: [u8; 2080] = [0; 2080]
+    os.put_bytes(at, zero[0..bytes])
+    os.store_u32(at, input)
+    query(h, kind, at, bytes)
+}
+
+priv fn query(h: u32, kind: u32, at: u64, bytes: u64) -> bool needs { os.Host } {
+    let q = os.AdapterQuery { adapter: h, kind, data: at, bytes: bytes.to_u32() }
+    os.Graphics.query_adapter(mut q) == 0
+}
+
+priv fn read_adapter(h: u32, key: u64) -> Option<Adapter> needs { os.Host } {
+    let at = os.alloc(SCRATCH)
+    defer os.free(at)
+    let flags: Option<u32> = if ask(h, Q_ADAPTER_TYPE, at, 4, 0) { .Some(os.load_u32(at)) } else { .None }
+    let vendor_id = if ask(h, Q_DEVICE_IDS, at, 28, 0) { os.load_u32(at + 4) } else { 0 }
+    let q = os.GpuQuery {}
+    if !stats(key, ABOUT_ADAPTER, 0, mut q) { return .None }
+    let segment_count = q.answer[0].to_u32()
+    let node_count = (q.answer[0] >> 32).to_u32()
+    if !is_real_gpu(flags, vendor_id, node_count) { return .None }
+
+    let a = Adapter { key, name: "GPU", vendor_id, kind: .Unknown }
+    if ask(h, Q_SEGMENT_SIZE, at, 24, 0) {
+        a.dedicated_total = .Some(os.load_u64(at))
+        a.shared_total = .Some(os.load_u64(at + 16))
+    }
+    if ask(h, Q_ADDRESS, at, 12, 0) {
+        a.address = .Some(Address { bus: os.load_u32(at), device: os.load_u32(at + 4), function: os.load_u32(at + 8) })
+    }
+    if ask(h, Q_WDDM_VERSION, at, 4, 0) { a.wddm = wddm_label(os.load_i32(at)) }
+    let umd: i64 = if ask(h, Q_DRIVER_VERSION, at, 8, 0) { os.load_i64(at) } else { 0 }
+
+    for i in 0..node_count {
+        // In: the node's ordinal in the low 16 bits, physical adapter 0 in the high 16 bits.
+        // Out: the engine type, then the friendly name (32 UTF-16 units).
+        let name = if ask(h, Q_NODE_METADATA, at, 78, i & 0xFFFF) { engine_name(os.wide_n_at(at + 8, 32), os.load_u32(at + 4)) } else { "" }
+        a.nodes.push(Node { index: i, name: move name })
+    }
+
+    let carved = false
+    for id in 0..segment_count {
+        if !stats(key, ABOUT_SEGMENT, id, mut q) { continue }
+        // CommitLimit, BytesCommitted, BytesResident, Memory (2), Aperture … SegmentProperties.
+        let aperture = q.answer[5].to_u32() != 0
+        if !aperture && q.answer[13] & SEG_CARVED != 0 && q.answer[0] > 0 { carved = true }
+        a.segments.push(Segment { id, aperture })
+    }
+    a.perf_data = ask(h, Q_PERF_DATA_CAPS, at, 40, 0)
+
+    // Name and driver facts from the device node (Device Manager's values), with D3DKMT fallbacks.
+    let name: Option<str> = .None
+    if device_node(h, at) is .Some(node) {
+        name = dev_string(node, PROP_DESCRIPTION)
+        a.driver_version = dev_string(node, PROP_VERSION)
+        a.driver_date = dev_date(node)
+    }
+    if name is .None { name = registry_name(h, at) }
+    if name is .Some(s) { a.name = s.clone() }
+    if a.driver_version is .None && umd > 0 { a.driver_version = .Some(version_label(umd)) }
+    a.kind = gpu_kind(flags, vendor_id, a.address, a.dedicated_total, carved)
+    .Some(move a)
+}
+
+/// A render-capable hardware adapter with engines: not the Basic Render Driver, not a display-only adapter,
+/// not an indirect display (virtual monitor) and not a compute-only accelerator (NPU).
+pub fn is_real_gpu(flags: Option<u32>, vendor_id: u32, nodes: u32) -> bool {
+    if nodes == 0 { return false }
+    match flags {
+        .Some(f) => f & AT_RENDER != 0 && f & (AT_SOFTWARE | AT_INDIRECT_DISPLAY | AT_COMPUTE_ONLY) == 0
+        // Drivers older than WDDM 1.2 don't say: only Microsoft's own adapters are software ones.
+        .None => vendor_id != 0x1414
+    }
+}
+
+/// Discrete or integrated. Hybrid-graphics laptops say so outright; otherwise a GPU whose "dedicated" memory
+/// is carved out of system RAM by the firmware (or is tiny) is part of the CPU.
+pub fn gpu_kind(flags: Option<u32>, vendor_id: u32, address: Option<Address>, dedicated: Option<u64>, carved_from_ram: bool) -> gpu.GpuKind {
+    let f = flags ?? 0
+    if f & AT_HYBRID_DISCRETE != 0 { return .Discrete }
+    if f & AT_HYBRID_INTEGRATED != 0 { return .Integrated }
+    // Qualcomm GPUs are always part of the SoC; Intel's integrated GPU always sits at PCI 0:2.0.
+    if vendor_id is 0x5143 | 0x4D4F4351 { return .Integrated }
+    if vendor_id == 0x8086 && address is .Some(a) && a.bus == 0 && a.device == 2 { return .Integrated }
+    if carved_from_ram { return .Integrated }
+    // A small "dedicated" amount is the stolen memory of an integrated GPU.
+    match dedicated {
+        .None => .Unknown
+        .Some(d) => if d < 512 << 20 { .Integrated } else { .Discrete }
+    }
+}
+
+/// "WDDM 3.2" from 3200 (KMT_DRIVERVERSION_WDDM_3_2).
+pub fn wddm_label(v: i32) -> Option<str> { if v >= 1000 { .Some("WDDM ${v / 1000}.${v % 1000 / 100}") } else { .None } }
+
+/// "32.0.16.1692" from the four 16-bit parts of a driver version.
+pub fn version_label(v: i64) -> str {
+    let u = v.to_u64()
+    "${u >> 48}.${(u >> 32) & 0xFFFF}.${(u >> 16) & 0xFFFF}.${u & 0xFFFF}"
+}
+
+/// Display name of a node: the driver's friendly name made readable ("VideoDecode" -> "Video Decode"), or the
+/// engine type's name when the driver gives none. Nameless "other" nodes stay empty (hidden, as in Task Manager).
+pub fn engine_name(friendly: str, engine_type: u32) -> str {
+    let f = friendly.trim()
+    if f.is_empty() {
+        return match engine_type {
+            ENGINE_3D => "3D"
+            ENGINE_VIDEO_DECODE => "Video Decode"
+            ENGINE_VIDEO_ENCODE => "Video Encode"
+            ENGINE_VIDEO_PROCESSING => "Video Processing"
+            ENGINE_SCENE_ASSEMBLY => "Scene Assembly"
+            ENGINE_COPY => "Copy"
+            ENGINE_OVERLAY => "Overlay"
+            ENGINE_CRYPTO => "Crypto"
+            _ => ""
+        }
+    }
+    // Split CamelCase words: "VideoProcessing" -> "Video Processing", "LegacyOverlay" -> "Legacy Overlay".
+    // Abbreviations and suffixes ("3D", "OFA_0", "Compute_1", "VR") stay as they are.
+    let out: str = ""
+    let from: u64 = 0
+    for i in 1..f.len() {
+        if is_upper(f.byte(i)) && std.text.is_ascii_lower(f.byte(i - 1)) {
+            out.push(f[from..i])
+            out.push(" ")
+            from = i
+        }
+    }
+    out.push(f[from..])
+    out
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+/// Where an engine name goes in the stable order: 3D, Copy, Video Decode, Video Encode, Video Processing,
+/// Compute…, Cuda, then the rest by name.
+pub fn engine_rank(name: str) -> u8 {
+    match name {
+        "3D" => 0
+        "Copy" => 1
+        "Video Decode" => 2
+        "Video Encode" => 3
+        "Video Processing" => 4
+        "Cuda" => 6
+        _ => if name.starts_with("Compute") { 5 } else { 7 }
+    }
+}
+
+// ------------------------------------------------------------------ live readings
+
+/// A node's total busy time so far (100 ns units), and its clock now and at most (Hz, 0 = unknown).
+@derive(Copy)
+pub struct NodeTime { pub busy: i64, pub hz: u64, pub max_hz: u64 }
+
+pub fn node_time(key: u64, node: u32, mut q: os.GpuQuery) -> Option<NodeTime> needs { os.Host } {
+    if !stats(key, ABOUT_NODE, node, mut q) { return .None }
+    .Some(NodeTime { busy: q.answer[0].to_i64(), hz: q.answer[69], max_hz: q.answer[70] })
+}
+
+/// Memory in use (bytes resident) in one segment.
+pub fn segment_used(key: u64, segment: u32, mut q: os.GpuQuery) -> Option<u64> needs { os.Host } {
+    if stats(key, ABOUT_SEGMENT, segment, mut q) { .Some(q.answer[2]) } else { .None }
+}
+
+/// Windows' adapter performance data (WDDM 2.7+), 0 where the driver doesn't report a value.
+@derive(Copy)
+pub struct PerfData {
+    /// Tenths of °C.
+    pub temperature: u32 = 0
+    pub fan_rpm: u32 = 0
+    /// Tenths of a percent of the maximum.
+    pub power: u32 = 0
+    /// Memory clock in Hz.
+    pub mem_hz: u64 = 0
+    pub mem_max_hz: u64 = 0
+}
+
+pub fn adapter_perf(key: u64, mut q: os.GpuQuery) -> Option<PerfData> needs { os.Host } {
+    if !stats(key, ABOUT_PHYSICAL_ADAPTER, 0, mut q) { return .None }
+    let a = q.answer
+    .Some(PerfData { temperature: a[7].to_u32(), fan_rpm: a[6].to_u32(), power: (a[6] >> 32).to_u32(), mem_hz: a[1], mem_max_hz: a[2] })
+}
+
+/// Delta of a node's busy time over the wall-clock time between two samples, in percent. None when the counter
+/// went backwards (driver restart, GPU reset) or no time passed.
+pub fn busy_pct(prev: i64, now: i64, wall_100ns: i64) -> Option<f32> {
+    if wall_100ns <= 0 || now < prev { return .None }
+    .Some(std.f64.clamp((now - prev).to_f64() * 100.0 / wall_100ns.to_f64(), 0.0, 100.0).to_f32())
+}
+
+// ------------------------------------------------------------------ device node (driver date, name)
+
+/// The adapter's device node, by its instance id ("PCI\VEN_10DE&DEV_2204&...\4&209E2803&0&0008").
+priv fn device_node(h: u32, at: u64) -> Option<u32> needs { os.Host } {
+    // D3DKMT_QUERY_PHYSICAL_ADAPTER_PNP_KEY: physical adapter 0, the hardware key, then the addresses of the
+    // text and of its length. Both follow it in the same memory.
+    let units: u64 = 512
+    let length = at + 24
+    let text = at + 32
+    os.store_u32(at, 0)
+    os.store_u32(at + 4, 1)
+    os.store_u64(at + 8, text)
+    os.store_u64(at + 16, length)
+    os.store_u32(length, units.to_u32())
+    if !query(h, Q_PNP_KEY, at, 24) { return .None }
+    let path = os.wide_n_at(text, std.num.min(os.load_u32(length).to_u64(), units)).trim()
+    let .Some(id) = instance_from_key(path) else { return .None }
+    let node: u32 = 0
+    if os.Graphics.device_node(mut node, os.wide(id), 0) == 0 { .Some(node) } else { .None }
+}
+
+/// The instance id from a hardware key path
+/// ("\REGISTRY\MACHINE\SYSTEM\ControlSet001\Enum\PCI\VEN_…\…\Device Parameters").
+pub fn instance_from_key(path: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(path)
+    let from = if (try lower.find("\\enum\\")).ok() is .Some(i) { i + 6 } else { 0 }
+    let tail = "\\device parameters"
+    let to = if lower[from..].ends_with(tail) { path.len() - tail.len() } else { path.len() }
+    while from < to && path.byte(from) == '\\' { from += 1 }
+    while from < to && path.byte(to - 1) == '\\' { to -= 1 }
+    if from < to { .Some(path[from..to].clone()) } else { .None }
+}
+
+/// Property `id` of the device's driver, if it is of type `want`: how many bytes of `out` it fills.
+priv fn dev_prop(node: u32, id: u32, want: u32, mut out: [u8]) -> Option<u64> needs { os.Host } {
+    let kind: u32 = 0
+    let bytes = out.len().to_u32()
+    let r = os.Graphics.device_property(node, os.PropertyKey { set: DRIVER_PROPS, id }, mut kind, mut out, mut bytes, 0)
+    if r == 0 && kind == want { .Some(std.num.min(bytes.to_u64(), out.len())) } else { .None }
+}
+
+/// A text property, or None when there is none or it is empty.
+priv fn dev_string(node: u32, id: u32) -> Option<str> needs { os.Host } {
+    let b: [u8; 1024] = [0; 1024]
+    let .Some(n) = dev_prop(node, id, DEVPROP_STRING, mut b) else { return .None }
+    let units = [std.bytes.load_u16_le(b, i * 2) for i in 0..n / 2]
+    let s = os.from_wide(units).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn dev_date(node: u32) -> Option<str> needs { os.Host } {
+    let b: [u8; 8] = [0; 8]
+    if dev_prop(node, PROP_DATE, DEVPROP_FILETIME, mut b) != .Some(8) { return .None }
+    filetime_date(std.bytes.load_u64_le(b, 0))
+}
+
+/// "2026-09-04" from a FILETIME (100 ns since 1601, UTC; driver dates are midnight UTC).
+pub fn filetime_date(ft: u64) -> Option<str> {
+    let to_1970: u64 = 11_644_473_600
+    if ft / 10_000_000 < to_1970 { return .None }
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = (ft / 10_000_000 - to_1970) / 86_400 + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    .Some("$y-${fmt.two(m)}-${fmt.two(d)}")
+}
+
+/// The adapter's name as the driver wrote it to the registry (fallback name).
+priv fn registry_name(h: u32, at: u64) -> Option<str> needs { os.Host } {
+    if !ask(h, Q_REGISTRY_INFO, at, SCRATCH, 0) { return .None }
+    let s = os.wide_n_at(at, 260).trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}

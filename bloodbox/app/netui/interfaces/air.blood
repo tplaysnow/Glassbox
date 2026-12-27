@@ -1,0 +1,295 @@
+/// The Wi‑Fi networks around this PC: a chart of the channels, the list, or what stands in the way of a scan.
+/// Port of the last part of src/netui/interfaces.rs.
+namespace netui.interfaces
+
+priv const CHART_H: f32 = 190.0
+
+/// What is worked out from a scan once and kept until the next.
+priv struct Air {
+    /// The names in small letters, to sort by.
+    names: Vec<str> = []
+    /// Their addresses as text.
+    macs: Vec<str> = []
+    /// Windows keeps the networks private until the user allows apps to know the location.
+    is_private: bool = false
+    has: [bool; 3] = [false; 3]
+    /// The line at the right of the title, and how many seconds old the scan was then. `.None`: make it again.
+    line: str = ""
+    line_age: Option<u64> = .None
+    /// The networks' positions in the order of the list, and the order they were sorted by.
+    order: Vec<u64> = []
+    sorted: Option<(WifiSort, bool)> = .None
+    // Room for the chart's lists.
+    drawn: Vec<u64> = []
+    labels: Vec<Label> = []
+    taken: Vec<gui.Rect> = []
+}
+
+priv fn read_air(mut a: Air, wifi: net.WifiScan) {
+    a.names.clear()
+    a.macs.clear()
+    a.has = [false; 3]
+    for n in wifi.networks {
+        a.names.push(std.text.lower(n.ssid))
+        a.macs.push(net.mac_str(n.bssid))
+        a.has[ix(band_of(n))] = true
+    }
+    a.is_private = wifi.error is .Some(e) && is_location_error(e)
+    a.line_age = .None
+    a.sorted = .None
+}
+
+/// Sorts the networks if the user chose another order or there are new ones. The connected one is always first.
+priv fn arrange(mut a: Air, nets: [net.WifiNetwork], sort: WifiSort, desc: bool) {
+    if a.sorted is .Some(s) && s.0 == sort && s.1 == desc && a.order.len() == nets.len() { return }
+    a.sorted = .Some((sort, desc))
+    a.order.clear()
+    for i in 0..nets.len() { a.order.push(i) }
+    let order = std.mem.take(mut a.order)
+    order.sort_by { i, j => in_order(nets[i], a.names[i], nets[j], a.names[j], sort, desc) }
+    a.order = move order
+}
+
+/// The connected one first, then by what the user chose, then by address. Names go from A to Z when `desc`.
+priv fn in_order(a: net.WifiNetwork, a_name: str, b: net.WifiNetwork, b_name: str, sort: WifiSort, desc: bool) -> std.Ordering {
+    if a.connected != b.connected { return if a.connected { .Less } else { .Greater } }
+    let o: std.Ordering = match sort {
+        .Name => if a.ssid.is_empty() != b.ssid.is_empty() { if a.ssid.is_empty() { .Less } else { .Greater } } else { std.Ord.cmp(b_name, a_name) }
+        .Channel => if band_of(a) == band_of(b) { std.Ord.cmp(a.channel, b.channel) } else { std.Ord.cmp(ix(band_of(a)), ix(band_of(b))) }
+        .Signal => std.Ord.cmp(a.rssi, b.rssi)
+    }
+    if o is .Equal { return std.Ord.cmp(number_of(a.bssid), number_of(b.bssid)) }
+    if desc { o.reverse() } else { o }
+}
+
+/// The error means that Windows keeps the networks private.
+priv fn is_location_error(e: str) -> bool {
+    let l = std.text.lower(e)
+    for word in ["location", "denied", "privacy", "access"] { if l.contains(word) { return true } }
+    false
+}
+
+priv const LOCATION_HELP: str = "Windows treats the list of nearby networks as location data, so it only shares it with desktop apps when location is allowed. Turn on Settings › Privacy & security › Location › Location services and “Let desktop apps access your location”, then scan again."
+
+priv fn error_title(is_private: bool) -> str { if is_private { "Windows is keeping nearby networks private" } else { "Couldn't scan for Wi‑Fi networks" } }
+
+priv fn error_h(mut ui: gui.Ui, w: f32, e: str, is_private: bool) -> f32 {
+    let room = w - 2.0 * PAD - 44.0
+    let text: view str = if is_private { LOCATION_HELP } else { e }
+    let h = netui.overview.wrap(mut ui, text, room, gui.font(12.5), glass.text2(), 6).size().y
+    let detail: f32 = if is_private { netui.overview.wrap(mut ui, e, room, gui.font(11.5), glass.text3(), 2).size().y + 6.0 } else { 0.0 }
+    18.0 + 22.0 + h + detail + 14.0 + 30.0 + 18.0
+}
+
+priv fn wifi_height(mut ui: gui.Ui, w: f32, wifi: net.WifiScan, air: Air) -> f32 {
+    let h: f32 = 50.0
+    if wifi.error is .Some(e) { h += error_h(mut ui, w - 2.0 * PAD, e, air.is_private) + 14.0 }
+    if has_chart(wifi) { h += CHART_H + 14.0 }
+    if !wifi.networks.is_empty() { h += 34.0 + wifi.networks.len().to_f32() * netui.widgets.ROW_H } else if !wifi.scanning && wifi.error is .None { h += 64.0 }
+    h + 10.0
+}
+
+priv fn has_chart(wifi: net.WifiScan) -> bool { !wifi.networks.is_empty() || (wifi.scanning && wifi.error is .None) }
+
+/// How long ago, from whole seconds.
+priv fn ago(s: u64) -> str { if s < 5 { "just now" } else if s < 60 { "$s s ago" } else if s < 3_600 { "${s / 60} min ago" } else { "${s / 3_600} h ago" } }
+
+/// "26 networks · 2.4 GHz, 5 GHz · scanned 5 s ago"
+priv fn scan_line(n: u64, has: [bool; 3], age: Option<u64>) -> str {
+    let when = if age is .Some(s) { "scanned ${ago(s)}" } else { "" }
+    if n == 0 { return when }
+    if n == 1 { return "1 network · $when" }
+    let bands = ""
+    for b in BANDS {
+        if !has[ix(b)] { continue }
+        if !bands.is_empty() { bands.push(", ") }
+        bands.push(band_name(b))
+    }
+    "$n networks · $bands · $when"
+}
+
+/// The panel with the networks around: the chart, the list, or what went wrong.
+priv fn wifi_section(mut ui: gui.Ui, r: gui.Rect, mut st: State, wifi: net.WifiScan, mut copied: Option<netui.overview.Copied>) needs { os.Host, desk.Net, desk.Pc } {
+    netui.widgets.panel(mut ui, r)
+    let title = ui.text(gui.pos2(r.left() + PAD, r.top() + 16.0), .LeftTop, "Nearby Wi‑Fi", gui.font_sb(15.0), glass.TEXT)
+    let n = wifi.networks.len()
+    if !wifi.scanning {
+        let age: Option<u64> = if wifi.at is .Some(t) { .Some(os.now().ns.saturating_sub(t.ns) / 1_000_000_000) } else { .None }
+        let key = age.unwrap_or(std.u64.MAX)
+        if st.air.line_age != .Some(key) {
+            st.air.line = scan_line(n, st.air.has, age)
+            st.air.line_age = .Some(key)
+        }
+    }
+    let line: view str = if wifi.scanning { "Scanning…" } else { st.air.line }
+    let g = glass.elided(mut ui, line, r.right() - PAD - title.right() - 20.0, gui.font(12.0), glass.text3())
+    ui.galley(gui.pos2(r.right() - PAD - g.size().x, title.center().y - g.size().y / 2.0), g)
+    let inner = gui.ltrb(r.left() + PAD, r.top() + 50.0, r.right() - PAD, r.bottom() - 10.0)
+    let y = inner.top()
+
+    if wifi.error is .Some(e) {
+        let h = error_h(mut ui, inner.width(), e, st.air.is_private)
+        error_box(mut ui, gui.rect_at(gui.pos2(inner.left(), y), inner.width(), h), e, st.air.is_private, wifi.scanning)
+        y += h + 14.0
+    }
+    if has_chart(wifi) {
+        let at = gui.rect_at(gui.pos2(inner.left(), y), inner.width(), CHART_H)
+        if n == 0 {
+            let _ = chart_frame(mut ui, at, wifi.networks, mut st.air.taken)
+            let t: f32 = if st.scan_started is .Some(s) { eased(seconds_since(s)) } else { 0.3 }
+            let mid = at.center()
+            let _ = ui.text(mid.minus(gui.vec2(0.0, 14.0)), .Center, "Looking for networks…", gui.font_sb(13.5), glass.text2())
+            netui.widgets.progress(mut ui, gui.rect_around(mid.add(0.0, 12.0), 160.0, 6.0), t * 0.95, glass.TEAL)
+            ui.request_repaint_after(0.04)
+        } else { chart(mut ui, at, wifi.networks, if st.wifi_hover is .Some(_) { st.wifi_hover } else { st.wifi_sel }, mut st.air) }
+        y += CHART_H + 14.0
+    }
+    if n > 0 { wifi_list(mut ui, gui.ltrb(r.left() + 4.0, y, r.right() - 4.0, y + 34.0 + n.to_f32() * netui.widgets.ROW_H), mut st, wifi.networks, mut copied) } else if !wifi.scanning && wifi.error is .None {
+        netui.widgets.empty_state(mut ui, gui.rect_at(gui.pos2(inner.left(), y), inner.width(), 60.0), "No networks in range", "")
+    }
+}
+
+priv fn error_box(mut ui: gui.Ui, r: gui.Rect, e: str, is_private: bool, scanning: bool) needs { os.Host, desk.Net, desk.Pc } {
+    let tint = glass.ORANGE
+    glass.material(mut ui, r, 16.0, glass.Mat { fill: (12, 4), tint: .Some((tint, 0.07)), edge_tint: .Some((tint, 0.35)), band: 8.0, band_strength: 0.8, rim: 0.9, shadow: .None, spot: 8, spill: .None })
+    let c = gui.pos2(r.left() + PAD + 14.0, r.top() + 18.0 + 12.0)
+    glass.glow(mut ui, gui.rect_around(c, 24.0, 24.0), 12.0, glass.rgba(tint, 90), 16.0)
+    ui.disc(c, 12.0, glass.rgba(tint, 230))
+    let _ = ui.text(c.add(0.0, 0.5), .Center, "!", gui.font_sb(15.0), gui.rgb(40, 24, 0))
+    let x = r.left() + PAD + 44.0
+    let room = r.width() - 2.0 * PAD - 44.0
+    let _ = ui.text(gui.pos2(x, r.top() + 18.0), .LeftTop, error_title(is_private), gui.font_sb(14.0), glass.TEXT)
+    let text: view str = if is_private { LOCATION_HELP } else { e }
+    let g = netui.overview.wrap(mut ui, text, room, gui.font(12.5), glass.text2(), 6)
+    let y = r.top() + 40.0 + g.size().y
+    ui.galley(gui.pos2(x, r.top() + 40.0), g)
+    if is_private {
+        let g = netui.overview.wrap(mut ui, e, room, gui.font(11.5), glass.text3(), 2)
+        ui.galley(gui.pos2(x, y + 6.0), g)
+        y += g.size().y + 6.0
+    }
+    y += 14.0
+    let left = x
+    if is_private {
+        let button = gui.rect_at(gui.pos2(left, y), 196.0, 30.0)
+        if glass.pill_button(mut ui, gui.id("net-if-loc"), button, "Open Location settings", .Accent, true).clicked { desk.Pc.location_settings() }
+        left = button.right() + 8.0
+    }
+    let button = gui.rect_at(gui.pos2(left, y), 110.0, 30.0)
+    if glass.pill_button(mut ui, gui.id("net-if-rescan"), button, if scanning { "Scanning…" } else { "Scan again" }, .Glass, false).clicked && !scanning { desk.Net.wifi_scan() }
+}
+
+/// From where to where the columns of the list go. Narrow windows have fewer.
+@derive(Copy)
+priv struct Columns { name: (f32, f32), bssid: Option<(f32, f32)>, channel: (f32, f32), band: (f32, f32), security: Option<(f32, f32)>, signal: (f32, f32) }
+
+priv fn columns(r: gui.Rect) -> Columns {
+    let w = r.width()
+    let right = r.right() - 16.0
+    let signal = take(mut right, 96.0, 22.0)
+    let security: Option<(f32, f32)> = if w >= 640.0 { .Some(take(mut right, 140.0, 16.0)) } else { .None }
+    let band = take(mut right, 62.0, 18.0)
+    let channel = take(mut right, 52.0, 24.0)
+    let bssid: Option<(f32, f32)> = if w >= 880.0 { .Some(take(mut right, 134.0, 18.0)) } else { .None }
+    Columns { name: (r.left() + 14.0, right + 18.0), bssid, channel, band, security, signal }
+}
+
+/// A column that ends at `right`, which moves on to where the next one ends.
+priv fn take(mut right: f32, w: f32, gap: f32) -> (f32, f32) {
+    let c = (right - w, right)
+    right -= w + gap
+    c
+}
+
+/// Position of the selected network in the list.
+priv fn row_of(order: [u64], nets: [net.WifiNetwork], bssid: Option<[u8; 6]>) -> Option<u64> {
+    let .Some(b) = bssid else { return .None }
+    for k in 0..order.len() { if nets[order[k]].bssid == b { return .Some(k) } }
+    .None
+}
+
+/// A network's address as a number, for ids.
+priv fn number_of(mac: [u8; 6]) -> u64 {
+    let n: u64 = 0
+    for b in mac { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn sort_header(mut ui: gui.Ui, mut st: State, header: gui.Rect, key: WifiSort, label: str, at: (f32, f32), right: bool) {
+    let r = gui.ltrb(at.0, header.top(), at.1, header.bottom())
+    if !netui.widgets.header_cell(mut ui, gui.id("net-wifi-h").with(label), r, label, right, st.sort == key, st.desc) { return }
+    if st.sort == key { st.desc = !st.desc } else {
+        st.sort = key
+        st.desc = key == .Signal
+    }
+}
+
+priv fn wifi_list(mut ui: gui.Ui, r: gui.Rect, mut st: State, nets: [net.WifiNetwork], mut copied: Option<netui.overview.Copied>) {
+    let cols = columns(r)
+    let header = gui.rect_at(r.min, r.width(), 28.0)
+    sort_header(mut ui, mut st, header, .Name, "Network", cols.name, false)
+    sort_header(mut ui, mut st, header, .Channel, "Channel", cols.channel, true)
+    sort_header(mut ui, mut st, header, .Signal, "Signal", cols.signal, true)
+    let mid = header.center().y
+    if cols.bssid is .Some(c) { let _ = ui.text(gui.pos2(c.0, mid), .LeftCenter, "BSSID", gui.font_sb(12.0), glass.text2()) }
+    let _ = ui.text(gui.pos2(cols.band.0, mid), .LeftCenter, "Band", gui.font_sb(12.0), glass.text2())
+    if cols.security is .Some(c) { let _ = ui.text(gui.pos2(c.0, mid), .LeftCenter, "Security", gui.font_sb(12.0), glass.text2()) }
+    netui.widgets.hline(mut ui, r.left() + 12.0, r.right() - 12.0, header.bottom() + 3.0)
+
+    arrange(mut st.air, nets, st.sort, st.desc)
+    let row_h = netui.widgets.ROW_H
+    let top = header.bottom() + 6.0
+    let selected = row_of(st.air.order, nets, st.wifi_sel)
+    let pill = gui.id("net-wifi-sel")
+    if selected is .Some(k) {
+        let (y, speed) = glass.spring(mut ui, pill, k.to_f32())
+        netui.widgets.selection_pill(mut ui, r.left(), r.width(), top + y * row_h, row_h, std.f32.min(std.f32.abs(speed) * 0.9, 10.0))
+    } else {
+        glass.forget_spring(mut ui, pill)
+        st.wifi_sel = .None
+    }
+    let hover: Option<[u8; 6]> = .None
+    let clicked: Option<[u8; 6]> = .None
+    for k in 0..nets.len() {
+        let row = gui.rect_at(gui.pos2(r.left(), top + k.to_f32() * row_h), r.width(), row_h)
+        if !ui.clip.intersects(row) { continue }
+        let n = nets[st.air.order[k]]
+        let resp = ui.interact(row, gui.id("net-wifi-row").with_n(number_of(n.bssid)), .Click)
+        if resp.hovered {
+            hover = .Some(n.bssid)
+            ui.set_cursor(.PointingHand)
+            if selected != .Some(k) { netui.widgets.row_hover(mut ui, row) }
+        }
+        if resp.clicked { clicked = .Some(n.bssid) }
+        wifi_row(mut ui, row, cols, n, st.air.macs[st.air.order[k]], mut copied)
+    }
+    if hover != st.wifi_hover {
+        st.wifi_hover = hover
+        ui.request_repaint()
+    }
+    if clicked is .Some(b) { st.wifi_sel = if st.wifi_sel == .Some(b) { .None } else { .Some(b) } }
+}
+
+priv fn wifi_row(mut ui: gui.Ui, row: gui.Rect, cols: Columns, n: net.WifiNetwork, mac: str, mut copied: Option<netui.overview.Copied>) {
+    let y = row.center().y
+    let band = band_of(n)
+    let hidden = n.ssid.is_empty()
+    let room = cols.name.1 - cols.name.0 - 8.0
+    let name: view str = if hidden { "Hidden network" } else { n.ssid }
+    let g = glass.elided(mut ui, name, std.f32.max(room - (if n.connected { 92.0 } else { 0.0 }), 40.0), gui.font(13.5), if hidden { glass.text3() } else { glass.TEXT })
+    ui.galley(gui.pos2(cols.name.0, y - g.size().y / 2.0), g)
+    if n.connected { let _ = netui.widgets.chip(mut ui, gui.pos2(cols.name.0 + g.size().x + 10.0, y), "Connected", glass.GREEN, true) }
+    if cols.bssid is .Some(c) {
+        if netui.overview.copyable(mut ui, gui.id("net-wifi-bssid").with_n(number_of(n.bssid)), gui.pos2(c.0, y), .LeftCenter, mac, gui.font(12.0), glass.text3(), c.1 - c.0) { copied = .Some(netui.overview.Copied { text: mac.clone(), toast: "BSSID copied" }) }
+    }
+    let _ = ui.text(gui.pos2(cols.channel.1, y), .RightCenter, "${n.channel}", gui.font(12.5), glass.TEXT)
+    let _ = netui.widgets.chip(mut ui, gui.pos2(cols.band.0, y), band_name(band), band_color(band), false)
+    if cols.security is .Some(c) {
+        let open = n.security.is_empty() || n.security.eq_ignore_ascii_case("open")
+        let kind: view str = if n.security.is_empty() { "Open" } else { n.security }
+        let g = glass.elided(mut ui, kind, c.1 - c.0, gui.font(12.5), if open { glass.lerp_color(glass.ORANGE, gui.WHITE, 0.3) } else { glass.text2() })
+        ui.galley(gui.pos2(c.0, y - g.size().y / 2.0), g)
+    }
+    netui.overview.signal_bars(mut ui, gui.rect_at(gui.pos2(cols.signal.0, y - 7.0), 16.0, 14.0), n.signal, netui.overview.quality_label(n.signal).1)
+    let _ = ui.text(gui.pos2(cols.signal.1, y), .RightCenter, "${netui.overview.signed(n.rssi)} dBm", gui.font(12.5), glass.TEXT)
+}

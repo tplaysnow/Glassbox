@@ -1,0 +1,105 @@
+/// What the user does with a widget. Port of egui's response.rs and of `create_widget` and `get_response` in
+/// context.rs.
+namespace gui
+
+@derive(Copy)
+pub struct Response {
+    pub id: Id
+    pub layer: LayerId
+    pub rect: Rect
+    /// The part of `rect` that reacts.
+    pub hot: Rect
+    pub sense: Sense
+    pub enabled: bool
+    /// The pointer is over it, or close enough to hit it. True for everything under the pointer.
+    pub contains_pointer: bool = false
+    /// The pointer is on it and nothing on top is in the way. Never while something else is pressed.
+    pub hovered: bool = false
+    /// Where the pointer is, if `hovered`.
+    pub hover_pos: Option<Pos2> = .None
+    /// Clicked with the first button, or with Space or Enter while it has the focus.
+    pub clicked: bool = false
+    /// Clicked with the first button of the mouse (`clicked_by(PointerButton::Primary)`).
+    pub clicked_by_mouse: bool = false
+    pub double_clicked: bool = false
+    pub triple_clicked: bool = false
+    pub secondary_clicked: bool = false
+    /// A button went down on it and is still down (`is_pointer_button_down_on`).
+    pub down: bool = false
+    pub drag_started: bool = false
+    pub dragged: bool = false
+    pub drag_stopped: bool = false
+    /// Where the pointer is while it presses or clicks (`interact_pointer_pos`).
+    pub pos: Option<Pos2> = .None
+    /// The widget changed its value.
+    pub changed: bool = false
+}
+
+/// Every widget goes through here once a frame.
+priv fn add_widget(mut ui: Ui, w: Widget) -> Response {
+    widgets_insert(mut ui.widgets, w)
+    if w.enabled && w.sense.interactive() { focus_offer(mut ui.focus, w.id) } else { ui.surrender_focus(w.id) }
+    respond(mut ui, w)
+}
+
+/// What happens to a widget made earlier, in this frame or the last one (`read_response`).
+pub fn Ui.response_of(mut ui: Ui, id: Id) -> Option<Response> {
+    let before = widget_of(ui.before, id)
+    let now = widget_of(ui.widgets, id)
+    let .Some(w) = if now is .Some(_) { now } else { before } else { return .None }
+    let finite = w.rect.min.is_finite() && w.rect.max.is_finite()
+    if !(w.rect.is_positive() && finite) && before is .Some(b) { w.rect = b.rect }
+    .Some(respond(mut ui, w))
+}
+
+priv fn respond(mut ui: Ui, w: Widget) -> Response {
+    let me: Option<Id> = .Some(w.id)
+    let r = Response { id: w.id, layer: w.layer, rect: w.rect, hot: w.hot, sense: w.sense, enabled: w.enabled }
+    r.contains_pointer = ui.act.contains.contains(w.id)
+    if w.enabled && w.sense.clicks() && ui.focus.now == me && (ui.key_pressed(.Space) || ui.key_pressed(.Enter)) { r.clicked = true }
+    r.down = ui.pressed.click == me || ui.pressed.drag == me
+    if w.enabled {
+        r.hovered = ui.act.hovered.contains(w.id)
+        r.dragged = ui.act.dragged == me
+        r.drag_started = ui.act.drag_started == me
+        r.drag_stopped = ui.act.drag_stopped == me
+    }
+    let clicked = ui.act.clicked == me
+    let any_click = false
+    for e in ui.pointer.events {
+        if e is .Released { button, clicks } {
+            if clicks > 0 {
+                any_click = true
+                if clicked && w.enabled && w.sense.clicks() { by_button(mut r, button, clicks) }
+            }
+            r.down = false
+            r.dragged = false
+        }
+    }
+    let busy = r.down || clicked || r.drag_stopped
+    if busy { r.pos = ui.pointer.interact_pos }
+    // While the button is down on something else, nothing is hovered.
+    if ui.pointer.any_down() && !busy { r.hovered = false }
+    if r.hovered { r.hover_pos = ui.pointer.pos }
+    // A click elsewhere takes the focus away.
+    if any_click && !r.hovered { ui.surrender_focus(w.id) }
+    r
+}
+
+priv fn by_button(mut r: Response, button: Button, clicks: u32) {
+    if button is .Secondary { r.secondary_clicked = true }
+    if button is .Primary {
+        r.clicked = true
+        r.clicked_by_mouse = true
+        if clicks == 2 { r.double_clicked = true }
+        if clicks == 3 { r.triple_clicked = true }
+    }
+}
+
+/// The pointer is in `r`, and no other layer is on top there. (Other widgets may be: see `hovered`.)
+pub fn Ui.contains_pointer(ui: Ui, r: Rect) -> bool { layer_has_pointer(ui, ui.layers[ui.at].id, ui.clip.intersect(r)) }
+
+priv fn layer_has_pointer(ui: Ui, layer: LayerId, r: Rect) -> bool {
+    let .Some(pos) = ui.pointer.interact_pos else { return false }
+    r.is_positive() && r.contains(pos) && layer_at(ui.areas, pos) == .Some(layer)
+}

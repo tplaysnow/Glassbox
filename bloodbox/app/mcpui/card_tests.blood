@@ -1,0 +1,439 @@
+/// Which clicks count as the user's answer, with real input through the whole window. Port of the tests in
+/// src/mcpui/card.rs, and one for every other rule of `Guard`.
+namespace mcpui.card
+
+priv fn ask(id: u64) -> mcp.Request {
+    mcp.Request {
+        id, client: "Claude Code", program: .Some("claude.exe"), title: "End node$id.exe", detail: "PID 9832 · 1.4 GB · alex"
+        reason: .Some("It has been using a whole CPU core."), cost: .Care("Unsaved work in it is lost."), always: true, at: os.Instant { ns: 0 }
+    }
+}
+
+/// The window: a page that takes clicks and scrolls, maybe a popover, and the card over them.
+priv struct Screen {
+    ui: gui.Ui
+    input: gui.Input
+    out: gui.Output = gui.Output {}
+    frame: gui.Frame = gui.Frame {}
+    st: CardUi = CardUi {}
+    asks: Vec<mcp.Request> = []
+    answers: Vec<(u64, mcp.Answer)> = []
+    popover: bool = false
+    page_clicks: u32 = 0
+    page_scroll: f32 = 0.0
+    /// Heap allocations of the card in the last frame.
+    allocs: u64 = 0
+}
+
+priv fn Screen.new(move asks: Vec<mcp.Request>) -> Screen needs { os.Host, desk.Pc } {
+    let s = Screen { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0), time: 1.0 } }
+    s.wait(2.0)
+    s.asks = move asks
+    s
+}
+
+/// A frame `dt` seconds after the last one, with the events waiting in `input`.
+priv fn Screen.next(mut s: Screen, dt: f64) needs { os.Host, desk.Pc } {
+    s.input.time += dt
+    s.ui.begin_frame(mut s.input)
+    let full = s.ui.max_rect()
+    s.ui.begin_scope(full)
+    s.ui.begin_scroll(gui.id("scroll"))
+    let _ = s.ui.allocate(10.0, 5000.0, .Hover)
+    s.page_scroll = s.ui.end_scroll().offset
+    if s.ui.interact(full, gui.id("page"), .ClickDrag).clicked { s.page_clicks += 1 }
+    let _ = s.ui.end_scope()
+    if s.popover {
+        s.ui.begin_area(gui.id("popover"), .Foreground, gui.pos2(0.0, 0.0))
+        let _ = s.ui.allocate(1200.0, 780.0, .Click)
+        let _ = s.ui.end_area()
+    }
+    let before = std.perf.heap_allocs()
+    let a = show(mut s.ui, full, mut s.st, s.asks, "Glassbox")
+    s.allocs = std.perf.heap_allocs() - before
+    if a is .Some(a) {
+        s.asks.retain({ r => r.id != a.0 })
+        s.answers.push(a)
+    }
+    s.ui.end_frame(mut s.frame, mut s.out)
+    s.input.events.clear()
+}
+
+priv fn Screen.wait(mut s: Screen, secs: f64) needs { os.Host, desk.Pc } { for _ in 0..std.f64.round(secs * 60.0).to_u64() { s.next(1.0 / 60.0) } }
+
+priv fn Screen.button(mut s: Screen, at: gui.Pos2, down: bool) needs { os.Host, desk.Pc } {
+    s.input.events.push(.PointerMoved(at))
+    s.input.events.push(.PointerButton { pos: at, button: .Primary, pressed: down, mods: gui.Mods {} })
+    s.next(1.0 / 60.0)
+}
+
+/// Pressed for four frames, 67 ms.
+priv fn Screen.click(mut s: Screen, at: gui.Pos2) needs { os.Host, desk.Pc } {
+    s.button(at, true)
+    s.wait(0.05)
+    s.button(at, false)
+}
+
+priv fn Screen.wheel(mut s: Screen, at: gui.Pos2) needs { os.Host, desk.Pc } {
+    s.input.events.push(.PointerMoved(at))
+    s.input.events.push(.Wheel { unit: .Point, delta: gui.vec2(0.0, -80.0), mods: gui.Mods {} })
+    s.next(0.02)
+}
+
+/// Where a button of request `id` is. (Far off the window if it isn't there.)
+priv fn Screen.at(mut s: Screen, id: u64, label: str) -> gui.Pos2 {
+    if s.ui.response_of(gui.id("ai-ask").with_n(id).with(label)) is .Some(r) { r.rect.center() } else { gui.pos2(-9999.0, -9999.0) }
+}
+
+priv fn Screen.key(mut s: Screen, key: gui.Key) needs { os.Host, desk.Pc } {
+    for pressed in [true, false] {
+        s.input.events.push(.Key { key, pressed, repeat: false, mods: gui.Mods {} })
+        s.next(1.0 / 60.0)
+    }
+}
+
+test "a click counts only after the wait" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(0.4)
+    let allow = s.at(1, "Allow")
+    s.click(allow)
+    // Too early.
+    assert s.answers.is_empty()
+    s.wait(1.1)
+    s.click(allow)
+    assert s.answers == [(1u64, mcp.Answer.Allow)]
+    assert s.page_clicks == 0
+} } } }
+
+test "a press from before never counts" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(0.5)
+    let allow = s.at(1, "Allow")
+    s.button(allow, true)
+    s.wait(0.4)
+    s.button(allow, false)
+    // Pressed at 0.5 s, let go at 0.9 s.
+    assert s.answers.is_empty()
+    s.wait(1.1)
+    let deny = s.at(1, "Don’t allow")
+    s.click(deny)
+    assert s.answers == [(1u64, mcp.Answer.Deny)]
+} } } }
+
+test "a double click answers one request" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1), ask(2)])
+    s.wait(1.5)
+    let allow = s.at(1, "Allow")
+    s.click(allow)
+    s.wait(0.05)
+    s.click(allow)
+    s.wait(0.25)
+    s.click(allow)
+    // The next request waits anew.
+    assert s.answers == [(1u64, mcp.Answer.Allow)]
+    s.wait(1.5)
+    let always = s.at(2, "Always allow")
+    s.click(always)
+    assert s.answers == [(1u64, mcp.Answer.Allow), (2, .Always)]
+} } } }
+
+test "a request that goes away takes its click along" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1), ask(2)])
+    s.wait(1.5)
+    let allow = s.at(1, "Allow")
+    s.button(allow, true)
+    let _ = s.asks.try_remove(0)
+    s.wait(0.05)
+    s.button(allow, false)
+    s.wait(1.5)
+    assert s.answers.is_empty() && s.page_clicks == 0
+    // The last one goes away just as it is clicked: nobody gets that click.
+    let last = s.at(2, "Allow")
+    s.asks.clear()
+    s.click(last)
+    s.wait(0.3)
+    assert s.answers.is_empty() && s.page_clicks == 0
+} } } }
+
+test "minimized time does not count" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(2.0)
+    s.input.minimized = true
+    s.wait(2.0)
+    s.input.minimized = false
+    s.wait(0.4)
+    let allow = s.at(1, "Allow")
+    s.click(allow)
+    // Back for 0.4 s.
+    assert s.answers.is_empty()
+    s.wait(1.1)
+    s.click(allow)
+    assert s.answers == [(1u64, mcp.Answer.Allow)]
+    // The same for one that came while the window was minimized.
+    s.input.minimized = true
+    s.asks = [ask(2)]
+    s.wait(5.0)
+    s.input.minimized = false
+    s.wait(0.4)
+    let second = s.at(2, "Allow")
+    s.click(second)
+    assert s.answers.len() == 1
+} } } }
+
+test "nothing under the card gets the pointer" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(1.5)
+    let allow = s.at(1, "Allow")
+    let blank = allow.add(0.0, 34.0)
+    s.click(blank)
+    s.wheel(blank)
+    s.wait(0.5)
+    assert s.page_clicks == 0 && s.page_scroll == 0.0
+    // Beside the card the page works as always.
+    let beside = gui.pos2(60.0, 400.0)
+    s.click(beside)
+    s.wheel(beside)
+    s.wait(0.5)
+    assert s.page_clicks == 1 && s.page_scroll > 10.0
+    // After the answer the card's place keeps the rest of a double-click, and then lets go.
+    s.wait(1.0)
+    s.click(allow)
+    s.wait(0.2)
+    s.click(allow)
+    assert s.answers.len() == 1 && s.page_clicks == 1
+    s.wait(1.5)
+    s.click(allow)
+    assert s.page_clicks == 2
+} } } }
+
+test "it comes to rest" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1), ask(2), ask(3)])
+    s.wait(0.2)
+    // Coming up.
+    assert s.out.repaint_after < 0.05
+    s.wait(3.0)
+    // Waiting for an answer.
+    assert s.out.repaint_after > 60.0
+    // A frame that comes anyway makes nothing new.
+    assert s.allocs == 0
+    let allow = s.at(1, "Allow")
+    s.click(allow)
+    s.wait(3.0)
+    // The next one.
+    assert s.out.repaint_after > 60.0 && s.allocs == 0
+    s.asks.clear()
+    s.wait(3.0)
+    assert s.out.repaint_after > 60.0 && s.st.shown is .None && s.st.shield is .None && s.allocs == 0
+} } } }
+
+test "keys never answer" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(1.5)
+    s.key(.Escape)
+    s.key(.Enter)
+    for label in ["Don’t allow", "Always allow", "Allow"] {
+        s.ui.request_focus(gui.id("ai-ask").with_n(1).with(label))
+        s.wait(0.1)
+        s.key(.Enter)
+        s.key(.Space)
+        s.key(.Escape)
+    }
+    for _ in 0..8 {
+        s.key(.Tab)
+        s.key(.Enter)
+    }
+    s.wait(0.5)
+    assert s.answers.is_empty() && s.st.shown is .Some(_)
+} } } }
+
+test "it stays above the popover" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.popover = true
+    s.wait(1.5)
+    s.click(gui.pos2(60.0, 700.0))
+    s.wait(1.0)
+    let allow = s.at(1, "Allow")
+    s.click(allow)
+    assert s.answers == [(1u64, mcp.Answer.Allow)]
+} } } }
+
+test "only a whole click of the first button on one button is an answer" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(1.5)
+    let (allow, deny) = (s.at(1, "Allow"), s.at(1, "Don’t allow"))
+    // Pressed on one, let go on another; and let go beside them.
+    s.button(allow, true)
+    s.button(deny, false)
+    s.wait(0.6)
+    s.button(allow, true)
+    s.button(gui.pos2(60.0, 700.0), false)
+    s.wait(0.6)
+    for button in [gui.Button.Secondary, .Middle] {
+        for pressed in [true, false] {
+            s.input.events.push(.PointerMoved(allow))
+            s.input.events.push(.PointerButton { pos: allow, button, pressed, mods: gui.Mods {} })
+            s.next(1.0 / 60.0)
+        }
+    }
+    assert s.answers.is_empty()
+    // A press that counts goes on counting, however long it takes.
+    s.wait(0.6)
+    s.button(allow, true)
+    s.wait(0.4)
+    s.button(allow, false)
+    assert s.answers == [(1u64, mcp.Answer.Allow)]
+} } } }
+
+test "what can't be undone is never allowed for good" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([mcp.Request { cost: .Permanent("It is gone."), always: false, reason: .None, ..ask(1) }])
+    s.wait(1.5)
+    assert s.at(1, "Always allow").x < 0.0
+    assert if s.st.shown is .Some(a) { a.cost == "This can’t be undone. It is gone." } else { false }
+    let deny = s.at(1, "Don’t allow")
+    s.click(deny)
+    assert s.answers == [(1u64, mcp.Answer.Deny)]
+} } } }
+
+test "a window that is too small shows no card and takes no answer" { provide { std.Unsafe } { provide { os.Host } { provide { demo.PcLabDesk(demo.World.new("")) } {
+    let s = Screen.new([ask(1)])
+    s.wait(1.5)
+    let allow = s.at(1, "Allow")
+    s.input.screen = gui.ltrb(0.0, 0.0, 1200.0, 290.0)
+    s.click(allow)
+    assert s.answers.is_empty() && s.st.shown is .None
+    s.input.screen = gui.ltrb(0.0, 0.0, 1200.0, 780.0)
+    s.wait(0.4)
+    s.click(allow)
+    assert s.answers.is_empty()
+} } } }
+
+// ------------------------------------------------------------------ the rules alone
+
+priv fn frames(mut g: Guard, n: u64, focused: bool) { for _ in 0..n { g.frame(.Some(7), 0.02, focused) } }
+
+test "coming to the front waits too but takes the click that did it" {
+    let zero = gui.pos2(0.0, 0.0)
+    let g = Guard {}
+    frames(mut g, 40, false)
+    // A card in plain view of a window in the background: the click that activates it answers it.
+    g.pressed(10.0, zero, 0.5)
+    assert g.takes(7)
+    frames(mut g, 2, true)
+    g.pressed(20.0, zero, 0.5)
+    // The press came right after the window was activated.
+    assert g.takes(7)
+    // Brought up from the taskbar: the buttons wait.
+    frames(mut g, 1, false)
+    frames(mut g, 15, true)
+    g.pressed(30.0, zero, 0.5)
+    assert !g.takes(7) && !g.reacts(7)
+    frames(mut g, 20, true)
+    g.pressed(40.0, zero, 0.5)
+    // Once.
+    let (first, again) = (g.takes(7), g.takes(7))
+    assert first && !again
+}
+
+test "second halves of double clicks do not count" {
+    let here = gui.pos2(5.0, 5.0)
+    let g = Guard {}
+    for _ in 0..32 { g.frame(.Some(1), 0.02, true) }
+    // The first half came just too early, or was meant for something else.
+    g.up = 0.5
+    g.pressed(10.0, here, 0.5)
+    assert !g.takes(1)
+    g.up = 0.9
+    g.pressed(10.4, here, 0.5)
+    assert !g.takes(1)
+    // Somebody who keeps clicking slowly gets through.
+    g.pressed(10.8, here, 0.5)
+    assert g.takes(1)
+    // A click somewhere else and then one here are two clicks.
+    g.pressed(20.0, gui.pos2(300.0, 5.0), 0.5)
+    assert g.takes(1)
+    g.pressed(20.3, here, 0.5)
+    assert g.takes(1)
+}
+
+test "time counts in frames" {
+    let g = Guard {}
+    g.frame(.Some(1), 0.02, true)
+    g.frame(.Some(1), 30.0, true)
+    // A window that hung for 30 s showed the card for one frame.
+    assert !g.ready(1)
+    for _ in 0..6 { g.frame(.Some(1), 0.1, true) }
+    assert g.ready(1) && !g.ready(2)
+    g.frame(.Some(2), 0.02, true)
+    assert !g.ready(1) && !g.ready(2)
+}
+
+test "a press belongs to the request it began on" {
+    let here = gui.pos2(5.0, 5.0)
+    let g = Guard {}
+    for _ in 0..40 { g.frame(.Some(1), 0.02, true) }
+    g.pressed(10.0, here, 0.5)
+    assert g.reacts(1) && !g.reacts(2) && !g.takes(2)
+    // Asking for the wrong one uses the press up, too.
+    assert !g.takes(1)
+    // Another request takes its place, or there is none for a while: the press is over.
+    g.pressed(20.0, here, 0.5)
+    g.frame(.Some(2), 0.02, true)
+    assert !g.takes(1) && !g.takes(2)
+    for _ in 0..40 { g.frame(.Some(2), 0.02, true) }
+    g.pressed(30.0, here, 0.5)
+    g.frame(.None, 0.02, true)
+    assert !g.takes(2)
+    // Nothing on screen: no press counts, and time that runs backwards or stands still brings nothing nearer.
+    g.pressed(40.0, here, 0.5)
+    assert !g.takes(2)
+    g.frame(.Some(3), 0.02, true)
+    for _ in 0..100 { g.frame(.Some(3), -5.0, true) }
+    assert g.up == 0.0 && !g.ready(3)
+}
+
+// ------------------------------------------------------------------ what is on it
+
+test "everything fits in a low window" { provide { std.Unsafe } { provide { os.Host } {
+    let ui = gui.Ui.new()
+    let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0) }
+    ui.begin_frame(mut input)
+    // (In the real type, which is wider than the one the reference's test has: its title is a little longer.)
+    let long = mcp.Request {
+        client: "My Very Long Internal Automation Agent 12"
+        program: .Some("my-very-long-internal-automation-agent-host.exe")
+        title: "End a-process-with-quite-a-long-name-for-a-process.exe and the 12 processes it started, one long name.exe"
+        detail: std.text.repeat("PID 9832 · 1.4 GB · alex · This closes Glassbox · ", 3)
+        items: ["C:\\Users\\alex\\Videos\\Captures\\A folder with a long name\\2026-11-$i match against the others.mp4 (14.2 GB)" for i in 10..22]
+        reason: .Some(std.text.repeat("It has been using a whole CPU core for twenty minutes. ", 4))
+        cost: .Permanent("These files are deleted for good. Files in use and new ones stay.")
+        ..ask(1)
+    }
+    for r in [ask(1), move long] {
+        let s = Asked.of(r, "Glassbox")
+        for h in [520.0f32, 780.0, 1200.0] {
+            let most = h - TOP - 18.0
+            let plan = Plan.new(mut ui, mut s, W, most, .Some(5))
+            assert plan.h <= most
+            // The title always shows whole, and so does the cost.
+            assert !plan.title.elided
+            assert if plan.cost is .Some(c) { !c.1.elided } else { false }
+            let blocks: Vec<gui.Rect> = []
+            if plan.items is .Some(b) { blocks.push(b) }
+            if plan.words is .Some(b) { blocks.push(b.0) }
+            if plan.cost is .Some(b) { blocks.push(b.0) }
+            blocks.push(plan.buttons[0])
+            for i in 1..blocks.len() { assert blocks[i - 1].bottom() + 8.0 <= blocks[i].top() }
+            assert if plan.detail is .Some(g) { plan.detail_y + g.size().y + 8.0 <= blocks[0].top() } else { false }
+            for i in 0..plan.count { assert plan.buttons[i].bottom() < plan.h && plan.buttons[i].right() <= W - PAD + 0.5 }
+            // The first line has room for all of it.
+            assert if plan.program is .Some(g) { TEXT_X + plan.who.size().x + 8.0 + g.size().x + 10.0 + plan.of_w <= W - PAD + 1.0 } else { false }
+            assert plan.count == 3 && s.of == "1 of 5"
+        }
+        assert s.cut == (s.r.client.len() > 20)
+        if s.cut { assert s.line.text.starts_with("My Very Long") && s.line.text.ends_with("… wants to") } else { assert s.line.text == "Claude Code wants to" }
+    }
+} } }
+
+test "a name is cut between letters" {
+    assert first_chars("Näme", 2) == "Nä" && first_chars("ab", 9) == "ab" && first_chars("ab", 0) == ""
+}

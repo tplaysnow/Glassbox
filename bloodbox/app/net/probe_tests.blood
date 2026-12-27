@@ -1,0 +1,47 @@
+namespace net.probe
+
+fn ip(s: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(s) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+test "ping: this PC answers itself, nobody answers for nobody" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert if ping(ip("127.0.0.1"), 900) is .Some(r) { r.rtt_ms > 0.0 && r.rtt_ms < 900.0 && r.ttl > 0 } else { false }
+        assert if ping(ip("::1"), 900) is .Some(r) { r.rtt_ms > 0.0 && r.ttl == 0 } else { true }
+        for s in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1"] { assert ping(ip(s), 900) is .None }
+    } }
+}
+
+test "ping: several at once, each with its own answer" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let to = [Target { ip: ip(s) } for s in ["127.0.0.1", "0.0.0.0", "127.0.0.2", "ff02::1", "127.0.0.3"]]
+        for _i in 0..200u64 {
+            let r = ping_all(to, 900)
+            assert r.len() == 5 && r[1] is .None && r[3] is .None
+            for n in [0u64, 2, 4] { assert if r[n] is .Some(p) { p.rtt_ms > 0.0 && p.rtt_ms < 900.0 && p.ttl > 0 } else { false } }
+        }
+        assert ping_all([], 900).is_empty()
+    } }
+}
+
+test "addresses: MACs that say nothing" {
+    assert !usable_mac([0; 6]) && !usable_mac([255; 6]) && !usable_mac([1, 0, 0x5E, 0, 0, 1]) && usable_mac([2, 0, 0, 0, 0, 1])
+    assert unpack(0x4433_2211, 0x6655) == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+}
+
+test "neighbors: the cache can be read" {
+    provide { std.Unsafe } { provide { os.Host } {
+        for n in neighbor_table() {
+            assert n.if_index != 0
+            if n.mac is .Some(m) { assert usable_mac(m) && !(n.state is .Incomplete | .Unreachable) }
+        }
+        assert arp(std.sys.Ipv4Addr.LOCALHOST) is .None && neighbor_mac(1, std.sys.Ipv4Addr.UNSPECIFIED) is .None
+    } }
+}
+
+test "addresses: prefixes" {
+    assert net.addr.in_prefix(ip("192.0.2.77"), ip("192.0.2.1"), 24) && !net.addr.in_prefix(ip("192.0.3.77"), ip("192.0.2.1"), 24)
+    assert net.addr.in_prefix(ip("192.0.3.77"), ip("192.0.2.1"), 23) && net.addr.in_prefix(ip("1.2.3.4"), ip("9.9.9.9"), 0)
+    assert net.addr.in_prefix(ip("2001:db8:0:1::1"), ip("2001:db8::"), 63) && !net.addr.in_prefix(ip("2001:db8:0:2::1"), ip("2001:db8::"), 63)
+    assert !net.addr.in_prefix(ip("192.0.2.1"), ip("::1"), 0)
+    assert net.addr.unmap(ip("::ffff:192.0.2.1")) == ip("192.0.2.1") && net.addr.unmap(ip("2001:db8::1")) == ip("2001:db8::1")
+    assert net.addr.is_local6(std.sys.Ipv6Addr.parse("fd12::1") ?? std.sys.Ipv6Addr.UNSPECIFIED)
+}

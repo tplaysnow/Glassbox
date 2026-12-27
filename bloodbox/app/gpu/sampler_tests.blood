@@ -1,0 +1,298 @@
+namespace gpu
+
+priv fn t0() -> os.Instant { os.Instant { ns: 1_000_000_000_000 } }
+
+test "engines group by name in a stable order" {
+    let nodes = [gpu.kmt.Node { index: 0, name: n.clone() } for n in [
+        "3D", "Legacy Overlay", "Video Decode", "Copy", "Copy", "Security", "Video Encode", "", "Cuda", "Compute_1", "Compute_0", "Video Decode", "Video Processing"
+    ]]
+    let (names, groups) = engine_groups(nodes)
+    assert names == ["3D", "Copy", "Video Decode", "Video Encode", "Video Processing", "Compute_0", "Compute_1", "Cuda", "Legacy Overlay", "Security"]
+    assert groups[3] == 1 && groups[4] == 1 && groups[2] == 2 && groups[11] == 2
+    assert groups[7] == HIDDEN && groups[10] == 5
+}
+
+priv fn adapter(key: u64, vendor_id: u32) -> gpu.kmt.Adapter {
+    gpu.kmt.Adapter {
+        key, name: "GPU $key", vendor_id, kind: if vendor_id == NVIDIA { .Discrete } else { .Integrated }
+        dedicated_total: .Some(8 << 30), shared_total: .Some(1 << 34)
+        address: .Some(gpu.kmt.Address { bus: key.to_u32(), device: 0, function: 0 })
+    }
+}
+
+priv fn live(key: u64, kind: GpuKind, dedicated_total: Option<u64>) -> Live { Live.new(gpu.kmt.Adapter { kind, dedicated_total, ..adapter(key, NVIDIA) }) }
+
+test "GPU ordering" {
+    let gb: u64 = 1 << 30
+    let v = [
+        live(1, .Integrated, .Some(128 << 20))
+        live(2, .Unknown, .None)
+        live(3, .Discrete, .Some(8 * gb))
+        live(4, .Discrete, .Some(24 * gb))
+        live(5, .Integrated, .Some(512 << 20))
+    ]
+    v.sort_by { a, b => gpu_order(a.gpu, b.gpu) }
+    assert [l.gpu.key for l in v] == [4, 3, 5, 1, 2]
+    for l in v { assert l.gpu.util_hist.len() == HIST && l.gpu.util_hist.all({ x => std.f32.is_nan(x) }) }
+}
+
+test "Windows sensor units" {
+    let s = Sensors {}
+    windows_sensors(mut s, gpu.kmt.PerfData { temperature: 653, fan_rpm: 1200, power: 425, mem_hz: 9_501_000_000, mem_max_hz: 10_000_000_000 })
+    assert s.temp_c == .Some(65.3) && s.fan_rpm == .Some(1200) && s.power_pct == .Some(42.5) && s.mem_mhz == .Some(9501) && s.mem_max_mhz == .Some(10000)
+    // Zero means "not reported".
+    windows_sensors(mut s, gpu.kmt.PerfData {})
+    assert s.temp_c is .None && s.fan_rpm is .None && s.power_pct is .None && s.mem_mhz is .None && s.mem_max_mhz is .None
+}
+
+test "histories stay HIST long" {
+    let h = nan_hist()
+    for i in 0..200u64 { push_hist(mut h, i.to_f32()) }
+    assert h.len() == HIST && h[HIST - 1] == 199.0 && h[0] == (200 - HIST).to_f32()
+}
+
+test "a baseline, then quickly the first real sample, then one per interval" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let s = Sampler {}
+        let t = t0()
+        let now = t.plus(0.01)
+        assert s.gpu_due(2.0, now) == .Some(now)
+        s.last = .Some((t, true))
+        assert s.gpu_due(2.0, now) == .Some(t.plus(QUICK))
+        s.last = .Some((t, false))
+        assert s.gpu_due(2.0, now) == .Some(t.plus(2.0))
+        // Back from being hidden: due now, and that sample is a baseline.
+        let _ = s.hide(false)
+        assert s.gpu_due(2.0, now) == .Some(now)
+    } }
+}
+
+priv fn row(pid: u32) -> GpuProc { GpuProc { pid, gpu: 1, util: 12.0, engine: "3D", dedicated: 1 << 20 } }
+
+test "paused values freeze" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let s = Sampler {}
+        let t = t0()
+        let now = t.plus(0.01)
+        // Nothing measured yet: the first sample comes even when paused, and the real one after its baseline.
+        assert s.gpu_due(0.0, now) is .Some(_)
+        s.last = .Some((t, true))
+        assert s.gpu_due(0.0, now) == .Some(t.plus(QUICK))
+        // Then nothing more, also after being hidden and shown again.
+        s.last = .Some((t, false))
+        assert s.gpu_due(0.0, now) is .None
+        let _ = s.hide(true)
+        assert s.gpu_due(0.0, now) is .None
+
+        // Paused on the Processes page: its rows stay, and no query stays open for them.
+        s.want_procs = true
+        s.procs = [row(7)]
+        s.procs_ready = true
+        assert !s.freeze(true, false)
+        assert s.procs_ready && s.procs.len() == 1 && !s.want_procs && !s.mem_q.is_open() && s.procs_due(0.0, now) is .None
+        // Another page and back, or hidden and shown, still paused: the same rows.
+        assert !s.freeze(false, true)
+        assert !s.hide(true)
+        assert !s.freeze(true, false)
+        assert s.procs_ready && s.procs[0].pid == 7
+        // Resumed on that page: they stay until fresh ones replace them, and the next sample is a baseline.
+        assert !s.thaw(true)
+        assert s.rebase && s.procs_ready && s.procs.len() == 1
+        let _ = s.show(true, false)
+        assert s.want_procs && s.procs_pending is .Some(_) && s.procs_ready
+        // Resumed elsewhere: dropped.
+        let _ = s.freeze(true, false)
+        assert s.thaw(false)
+        assert !s.procs_ready && s.procs.is_empty()
+        // Unpaused while hidden: dropped too.
+        s.procs = [row(8)]
+        s.procs_ready = true
+        let _ = s.freeze(true, false)
+        assert !s.hide(true)
+        assert s.hide(false)
+        assert !s.procs_ready && s.procs.is_empty()
+
+        // The Processes page opened while paused, with no rows yet: they are measured once.
+        s.rebase = false
+        assert !s.freeze(true, false)
+        assert s.want_procs
+        let soon = os.now().plus(QUICK_PROCS)
+        assert if s.procs_due(0.0, os.now()) is .Some(d) { d <= soon } else { false }
+        let _ = s.hide(false)
+    } }
+}
+
+test "samples land just before the app's tick" {
+    let s = Sampler {}
+    let t = t0()
+    let now = t.plus(0.01)
+    s.last = .Some((t, false))
+    // No tick seen: an interval after the last sample.
+    assert s.gpu_due(1.0, now) == .Some(t.plus(1.0))
+    // A tick before that sample, or frames the worker asked for itself, don't count.
+    s.saw_tick(os.Instant { ns: t.ns - 100_000_000 })
+    s.kicked = .Some(t.plus(0.002))
+    s.saw_tick(t.plus(0.01))
+    assert s.app_tick is .None
+    // The app ticked 130 ms after the sample: the next one is due LEAD before its next tick. Later frames
+    // after a quiet spell (a click) don't move that.
+    s.saw_tick(t.plus(0.13))
+    s.saw_tick(t.plus(0.6))
+    assert s.gpu_due(1.0, now) == .Some(t.plus(0.13).plus(1.0 - LEAD))
+    // Never far off the plain rhythm.
+    s.app_tick = .Some(t.plus(0.9))
+    assert s.gpu_due(1.0, now) == .Some(t.plus(1.5))
+    s.app_tick = .Some(t.plus(0.001))
+    assert s.gpu_due(1.0, now) == .Some(t.plus(0.001).plus(1.0 - LEAD))
+    assert s.gpu_due(0.1, now) == .Some(t.plus(0.1 * 0.75))
+    // Paused: nothing to time.
+    assert s.gpu_due(0.0, now) is .None
+}
+
+priv fn keys(s: Sampler) -> Vec<u64> { [l.info.key for l in s.gpus] }
+
+/// A driver restart: the GPU goes missing for a while and comes back under a new key.
+test "adapter changes are followed closely" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let intel: u32 = 0x8086
+        let s = Sampler {}
+        let t = t0()
+        s.listed = .Some(t)
+        s.apply_listing(t, true, false, [1, 2, 3], .Ok([adapter(1, intel), adapter(2, NVIDIA)]))
+        assert keys(s) == [2, 1]
+        // The first listing is no change: the next check comes after RELIST.
+        assert !s.relist_due(t.plus(RELIST_SOON)) && s.relist_due(t.plus(RELIST))
+        for l in mut s.gpus { l.gpu.util_hist[HIST - 1] = 42.0 }
+
+        // A read failed and the listing failed too: the GPUs, their histories and the keys they were listed
+        // under stay, and the next check comes soon.
+        let t1 = t.plus(5.0)
+        s.listed = .Some(t1)
+        s.apply_listing(t1, false, true, [1, 3], .Err(NO_GPU))
+        assert keys(s) == [2, 1]
+        assert s.gpus.all({ l => l.gpu.util_hist[HIST - 1] == 42.0 })
+        assert s.keys == [1, 2, 3] && s.error is .None
+        assert s.relist_due(t1.plus(RELIST_SOON))
+
+        // The NVIDIA GPU is gone for a while; the list is checked every RELIST_SOON meanwhile...
+        s.apply_listing(t1, false, true, [1, 3], .Ok([adapter(1, intel)]))
+        assert keys(s) == [1] && s.keys == [1, 3]
+        let t2 = t1.plus(20.0)
+        s.listed = .Some(t2)
+        assert !s.relist_due(t2.plus(RELIST_SOON / 2.0)) && s.relist_due(t2.plus(RELIST_SOON))
+        // ...so it is back within RELIST_SOON under its new key, the other GPU's history intact.
+        s.apply_listing(t2.plus(RELIST_SOON), false, false, [1, 4], .Ok([adapter(1, intel), adapter(4, NVIDIA)]))
+        assert keys(s) == [4, 1]
+        assert s.gpus[1].gpu.util_hist[HIST - 1] == 42.0
+        // Once nothing changed for SETTLE, back to RELIST.
+        let calm = t2.plus(RELIST_SOON + SETTLE)
+        s.listed = .Some(calm)
+        assert !s.relist_due(calm.plus(RELIST_SOON)) && s.relist_due(calm.plus(RELIST))
+
+        // A single-GPU PC: no GPU while the driver restarts, then the GPU again and no error.
+        s.apply_listing(calm, false, true, [3], .Ok([]))
+        assert s.error == .Some(NO_GPU)
+        s.apply_listing(calm, false, false, [5], .Ok([adapter(5, NVIDIA)]))
+        assert keys(s) == [5] && s.error is .None
+    } }
+}
+
+/// A driver restart re-adds the NVIDIA GPU under a new key, or leaves NVML's session dead: NVML starts
+/// over (where NVML is installed).
+test "NVML restarts after a driver restart" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let n = gpu.nvml.Nvml.load()
+        if !n.is_loaded() { return }
+        let s = Sampler {}
+        let t = t0()
+        s.apply_listing(t, true, false, [2], .Ok([adapter(2, NVIDIA)]))
+        s.nvml = move n
+        s.nvml_tried = .Some(t)
+        s.nvml_keys = [2]
+        // The same GPU listed again: NVML stays.
+        s.apply_listing(t, false, true, [2], .Ok([adapter(2, NVIDIA)]))
+        assert s.nvml.is_loaded()
+        // Back under a new key: NVML starts over, and the next attach loads it again.
+        s.apply_listing(t, false, true, [5], .Ok([adapter(5, NVIDIA)]))
+        assert !s.nvml.is_loaded() && s.nvml_tried is .None
+        s.attach_nvml(t)
+        assert s.nvml.is_loaded()
+        // A GPU NVML read before, every reading failing NVML_LOST samples in a row: the session is dead.
+        s.gpus[0].nvml = .Some(0)
+        s.gpus[0].nvml_ok = true
+        s.gpus[0].nvml_fails = NVML_LOST - 1
+        assert !s.nvml_lost()
+        s.gpus[0].nvml_fails = NVML_LOST
+        assert s.nvml_lost()
+        // One it never read doesn't count (no restart loop).
+        s.gpus[0].nvml_ok = false
+        assert !s.nvml_lost()
+        s.nvml.close()
+    } }
+}
+
+/// Routine samples leave the frames to the app's refresh; what it wouldn't show in time asks for one.
+test "only notable changes ask for a frame" {
+    let v = GpuView {}
+    let s = Sampler { gpus: [live(1, .Discrete, .None)] }
+    // GPUs appearing are notable; the same GPUs with new values aren't.
+    assert s.publish(mut v)
+    s.gpus[0].gpu.util = 7.0
+    push_hist(mut s.gpus[0].gpu.util_hist, 7.0)
+    assert !s.publish(mut v)
+    assert v.gpus[0].util == 7.0 && v.gpus[0].util_hist[HIST - 1] == 7.0 && v.gen == 2
+    // The process list's first rows are; new rows after that aren't.
+    s.procs_ready = true
+    assert s.publish(mut v)
+    s.procs = [row(3)]
+    assert !s.publish(mut v)
+    // An error appearing or clearing is, and so are GPUs going away.
+    s.error = .Some(NO_GPU)
+    assert s.publish(mut v)
+    s.error = .None
+    assert s.publish(mut v)
+    s.gpus = []
+    assert s.publish(mut v)
+    assert v.procs == [row(3)] && v.gpus.is_empty()
+}
+
+priv fn node_times(s: Sampler) -> Vec<Vec<Option<i64>>> needs { os.Host } {
+    let q = os.GpuQuery {}
+    let out: Vec<Vec<Option<i64>>> = []
+    for l in s.gpus {
+        let one: Vec<Option<i64>> = []
+        for n in l.info.nodes { one.push(if gpu.kmt.node_time(l.info.key, n.index, mut q) is .Some(t) { .Some(t.busy) } else { .None }) }
+        out.push(move one)
+    }
+    out
+}
+
+/// The real GPUs: every engine's published busy time against the kernel's own node times over the same second.
+@skip("needs a real GPU; how close the two sources are depends on what is running")
+test "live values match the kernel's node times" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let s = Sampler {}
+        let _ = s.tick()
+        let _ = s.show(true, true)
+        s.ensure_engine_query()
+        os.sleep_ms(1000)
+        let _ = s.tick()
+        let before = node_times(s)
+        let t = os.now()
+        os.sleep_ms(1000)
+        let _ = s.tick()
+        let after = node_times(s)
+        let span = (t.elapsed() * 1.0e7).to_i64()
+        assert !s.gpus.is_empty() && s.procs_ready && !s.procs.is_empty()
+        for i in 0..s.gpus.len() {
+            let l = s.gpus[i]
+            let direct: Vec<f32> = Vec.filled(l.gpu.engines.len(), 0.0f32)
+            for n in 0..l.info.nodes.len() {
+                if before[i][n] is .Some(a) && after[i][n] is .Some(b) && gpu.kmt.busy_pct(a, b, span) is .Some(p) { raise(mut direct, l.node_group[n], p) }
+            }
+            for e in 0..direct.len() { assert std.f32.abs(direct[e] - l.gpu.engines[e].util) < 8.0 }
+        }
+        let _ = s.hide(false)
+        s.nvml.close()
+    } }
+}

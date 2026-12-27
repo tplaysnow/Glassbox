@@ -1,0 +1,195 @@
+/// Claude Code, which changes its settings itself: a stand-in for it is started the way the real one is. Port of the
+/// tests about it in `src/mcp/connect/tests.rs`.
+namespace mcp.connect
+
+/// Stands in for Claude Code. The claude.cmd below has the test it is for started once more, with the name of the file
+/// to change in GLASSBOX_FAKE_CLAUDE and the arguments it got beside that. True if that is the case; otherwise there is
+/// nothing to do here.
+priv fn is_claude() -> bool needs { os.Host } {
+    let .Some(file) = os.env("GLASSBOX_FAKE_CLAUDE") else { return false }
+    let args = std.text.split(text_of("$file.args"), "\n")
+    let line = std.text.join(args, "|")
+    let log = util.trim_end_matches(file, ".json")
+    let before = if text_of("$log.log") == "(none)" { "" } else { text_of("$log.log") }
+    write("$log.log", "$before$line\n")
+    let text = if text_of(file) == "(none)" { "" } else { text_of(file) }
+    let path = ["mcpServers", "bloodbox"]
+    let is_there = (try mcp.connect.jsonc.get(text, path)) is .Ok(.Some(_))
+    if !is_there && args.len() == 10 && std.text.join(args.slice(0, 8), "|") == "mcp|add|--scope|user|--transport|stdio|bloodbox|--" && args[9] == "--mcp" {
+        // Something is wrong with the way this one starts programs.
+        let exe = if args[8].contains("mangled") { r"C:\nowhere\Bloodbox.exe" } else { args[8] }
+        let entry = mcp.json.Json.Obj([("type", .Str("stdio")), ("command", .Str(exe.clone())), ("args", .Arr([.Str("--mcp")])), ("env", mcp.json.obj())])
+        let new: Option<str> = try mcp.connect.jsonc.put(text, path, entry)
+        write(file, new ?? "it didn't work")
+    } else if is_there && line == "mcp|remove|bloodbox|--scope|user" {
+        let new: Option<str> = try mcp.connect.jsonc.cut(text, path)
+        write(file, new ?? "it didn't work")
+    }
+    true
+}
+
+/// A claude.cmd like the ones npm makes. The program it starts is PowerShell: a test's own program refuses arguments
+/// it doesn't know. It only writes down those it gets, as they are, and starts this test again.
+/// (Without the Out-Null it wouldn't wait for that.)
+priv fn fake_claude(home: Home, folder: str, extra: str) needs { os.Host, std.sys.Env } {
+    // Every test runs in a program of its own, that is told which one by its first argument.
+    let args = std.os.args()
+    let which = args[args.len() - 1]
+    write("${home.dir}\\claude.ps1", "$$a = [Environment]::GetCommandLineArgs()\n$$from = [Array]::IndexOf($$a, '-File') + 2\n[IO.File]::WriteAllText(\"$${env:GLASSBOX_FAKE_CLAUDE}.args\", ($$a[$$from..($$a.Length - 1)] -join \"`n\"))\n& '${os.exe_path()}' $which | Out-Null\n")
+    let shell = "${os.env("SystemRoot") ?? ""}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    write("${home.dir}\\$folder\\claude.cmd", "@ECHO off\r\nSET \"GLASSBOX_FAKE_CLAUDE=${home.dir}\\.claude.json\"\r\n${extra}GOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=$shell\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\" -NoProfile -ExecutionPolicy Bypass -File \"${home.dir}\\claude.ps1\" %*\r\n")
+}
+
+/// What Claude Code keeps in its file, a project with a "bloodbox" of its own included.
+priv const CLAUDE: str = "{\n  \"numStartups\": 7,\n  \"oauthAccount\": {\n    \"emailAddress\": \"alex@example.com\"\n  },\n  \"projects\": {\n    \"C:/work\": {\n      \"mcpServers\": {\n        \"bloodbox\": {\n          \"command\": \"other\"\n        }\n      }\n    }\n  },\n  \"mcpServers\": {}\n}"
+
+priv const REMOVE: str = "mcp|remove|bloodbox|--scope|user\n"
+priv fn added(exe: str) -> str { "mcp|add|--scope|user|--transport|stdio|bloodbox|--|$exe|--mcp\n" }
+
+@timeout(secs: 180)
+test "claude code does it itself" {
+    provide { std.Unsafe } { provide { os.Host, std.sys.SystemEnv } {
+        if is_claude() { return }
+        let home = new_home("connect-claude")
+        fake_claude(home, "bin", "")
+        put(home, ".claude.json", CLAUDE)
+        let c = begin(home)
+        assert c.view() == [AiApp { id: "claude-code", name: "Claude Code", link: .Off }]
+        assert click_on(c, "claude-code") == .Done("Start a new Claude Code session to use it.")
+        let add = added(home.exe)
+        assert get(home, ".claude.log") == add
+        // There is nothing to do the second time, so it isn't even started.
+        assert click_on(c, "claude-code") is .Done(_)
+        assert get(home, ".claude.log") == add
+        reopen(c)
+        assert link(c, "claude-code") == .On
+        assert click_off(c, "claude-code") == .Off
+        assert get(home, ".claude.log") == "$add$REMOVE"
+        assert get(home, ".claude.json") == CLAUDE
+        assert click_off(c, "claude-code") == .Off
+        assert get(home, ".claude.log") == "$add$REMOVE"
+        clean(home.dir)
+    } }
+}
+
+/// Moved, from one odd folder to the next: the path arrives as it is, through cmd.exe and the script. (In Rust the
+/// second half of the test before.)
+@timeout(secs: 180)
+test "claude code gets odd paths as they are" {
+    provide { std.Unsafe } { provide { os.Host, std.sys.SystemEnv } {
+        if is_claude() { return }
+        let home = new_home("connect-claude-paths")
+        fake_claude(home, "bin", "")
+        put(home, ".claude.json", CLAUDE)
+        put(home, ".claude.log", "")
+        for folder in ["Glass & Box (x86)", "it's 100% [new] {x}", "Zoë 日本語 😀", "a%PATH%b %1 %~dp0 bang!x! caret^", "semi;colon, comma=equals+plus~tick`$$at@hash#", "plain"] {
+            let next = "${home.dir}\\$folder\\Bloodbox.exe"
+            write(next, "")
+            delete(home.exe)
+            delete("${home.dir}\\.claude.log")
+            let before = get(home, ".claude.json") != CLAUDE
+            home.exe = next
+            let c = begin(home)
+            assert link(c, "claude-code") == if before { Link.Moved } else { Link.Off }
+            assert why(click_on(c, "claude-code")).starts_with("it worked: ")
+            assert get(home, ".claude.log") == "${if before { REMOVE } else { "" }}${added(home.exe)}"
+            assert get(home, ".claude.json").contains(mcp.json.quote(home.exe))
+        }
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "claude code in odd places" {
+    provide { std.Unsafe } { provide { os.Host, std.sys.SystemEnv } {
+        if is_claude() { return }
+        let home = new_home("connect-claude-odd")
+        // Its own folder has a name cmd.exe would misread: it isn't started.
+        fake_claude(home, "a%PATH%b", "")
+        put(home, ".claude.json", CLAUDE)
+        // In the other one npm's own script stumbles over the & and what follows, whoever starts it.
+        fake_claude(home, "npm & (x86) co", "")
+        for folder in ["a%PATH%b", "npm & (x86) co"] {
+            let c = begin_in(home, folder)
+            assert why(click_on(c, "claude-code")) == "Claude Code didn’t accept it. Use “Copy setup” instead."
+            assert get(home, ".claude.json") == CLAUDE
+            assert !mcp.connect.file.is_file("${home.dir}\\.claude.log")
+        }
+        // Other odd names are fine.
+        fake_claude(home, "npm (x86) !y! é's", "")
+        let c = begin_in(home, "npm (x86) !y! é's")
+        assert why(click_on(c, "claude-code")).starts_with("it worked: ")
+        assert click_off(c, "claude-code") == .Off
+        assert get(home, ".claude.json") == CLAUDE
+        // Its settings are somewhere else.
+        delete("${home.dir}\\.claude.json")
+        delete("${home.dir}\\.claude.log")
+        mkdir("${home.dir}\\cc")
+        fake_claude(home, "bin", "SET \"GLASSBOX_FAKE_CLAUDE=%CLAUDE_CONFIG_DIR%\\.claude.json\"\r\n")
+        let p = places_of(home)
+        p.claude = .Some("${home.dir}\\cc")
+        let c = begin_with(p)
+        assert why(click_on(c, "claude-code")).starts_with("it worked: ")
+        assert get(home, r"cc\.claude.json").contains("Bloodbox.exe") && get(home, ".claude.json") == "(none)"
+        clean(home.dir)
+    } }
+}
+
+/// With programs in this folder only.
+priv fn begin_in(home: Home, folder: str) -> Connector needs { os.Host } {
+    let p = places_of(home)
+    p.path = ["${home.dir}\\$folder"]
+    begin_with(p)
+}
+
+@timeout(secs: 180)
+test "claude code does not do it" {
+    provide { std.Unsafe } { provide { os.Host, std.sys.SystemEnv } {
+        if is_claude() { return }
+        let home = new_home("connect-claude-no")
+        fake_claude(home, "bin", "")
+        let c = begin(home)
+        let log = "${home.dir}\\.claude.log"
+        // With a file it can't read it would start all over: it isn't started. Nor for somebody else's entry.
+        for (text, reason) in [("{\"a\": 1", "There’s a mistake"), (r#"{"mcpServers": {"bloodbox": {"command": "npx"}}}"#, "It already has another")] {
+            put(home, ".claude.json", text)
+            assert why(click_on(c, "claude-code")).starts_with(reason)
+            assert get(home, ".claude.json") == text
+            assert (click_off(c, "claude-code") is .Off) == text.ends_with("}")
+            assert get(home, ".claude.json") == text
+            assert !mcp.connect.file.is_file(log)
+            reopen(c)
+        }
+        // It says yes and does nothing, whether there is an old entry or not.
+        let moved = std.text.replace(CLAUDE, "\"mcpServers\": {}", "\"mcpServers\": {\"bloodbox\": {\"command\": \"C:\\\\Old\\\\Bloodbox.exe\", \"args\": [\"--mcp\"]}}")
+        put(home, r"bin\claude.cmd", "@exit /b 0\r\n")
+        for text in [CLAUDE, moved] {
+            put(home, ".claude.json", text)
+            assert why(click_on(c, "claude-code")) == "Claude Code didn’t accept it. Use “Copy setup” instead."
+            assert get(home, ".claude.json") == text
+        }
+        assert why(click_off(c, "claude-code")) == "Claude Code didn’t accept it. Remove “bloodbox” in Claude Code instead."
+        put(home, ".claude.json", CLAUDE)
+        // It gets the path wrong: that entry is taken out again.
+        fake_claude(home, "bin", "")
+        let bad = "${home.dir}\\mangled\\Bloodbox.exe"
+        write(bad, "")
+        let p = places_of(home)
+        p.exe = .Some(bad)
+        let c = begin_with(p)
+        assert why(click_on(c, "claude-code")).starts_with("Claude Code can’t read the path of Bloodbox.exe.")
+        assert get(home, ".claude.json") == CLAUDE
+        assert std.text.split(text_of(log), "\n").len() == 3
+        // It takes too long. It isn't stopped, and what it does in the end shows.
+        fake_claude(home, "bin", "ping -n 4 127.0.0.1 >NUL\r\n")
+        let p = places_of(home)
+        p.patience = 0.5
+        let c = begin_with(p)
+        assert why(click_on(c, "claude-code")) == "Claude Code is taking long to answer. Try again in a minute."
+        until() { get(home, ".claude.json") != CLAUDE }
+        os.sleep_ms(300)
+        look_now(c)
+        assert link(c, "claude-code") == .On
+        clean(home.dir)
+    } }
+}

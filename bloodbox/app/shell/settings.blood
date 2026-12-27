@@ -1,0 +1,115 @@
+/// The user's Appearance settings: `settings.ini`, and the popover to change them.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    /// 0 = nearly opaque, 1 = fully see-through.
+    pub transparency: f32 = 0.5
+    pub glow: f32 = 1.0
+    pub shine: f32 = 1.0
+    pub ambient: f32 = 1.0
+    pub frosted: bool = true
+}
+
+/// `s` before and after the first `at`, if it is there.
+priv fn halves(s: str, at: str) -> Option<(str, str)> {
+    let i = std.text.find(s, at) ?? s.len()
+    if i == s.len() { return .None }
+    .Some((s[0..i].clone(), s[i + at.len()..s.len()].clone()))
+}
+
+priv fn number(s: str) -> Option<f32> {
+    let v = std.num.parse_f32(s.trim()) ?? std.f32.NAN
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// What can't be read keeps its default.
+pub fn Settings.parse(text: str) -> Settings {
+    let s = Settings {}
+    for line in text.split("\n") {
+        let .Some((k, v)) = halves(line, "=") else { continue }
+        let key = k.trim()
+        if key == "backdrop" { s.frosted = v.trim().lower() != "clear" }
+        let .Some(f) = number(v) else { continue }
+        if key == "transparency" { s.transparency = std.f32.clamp(f, 0.0, 1.0) }
+        if key == "glow" { s.glow = std.f32.clamp(f, 0.0, 2.0) }
+        if key == "shine" { s.shine = std.f32.clamp(f, 0.0, 2.0) }
+        if key == "ambient" { s.ambient = std.f32.clamp(f, 0.0, 2.0) }
+    }
+    s
+}
+
+pub fn Settings.to_text(s: Settings) -> str {
+    let three = [fmt.fixed(v.to_f64(), 3) for v in [s.transparency, s.glow, s.shine, s.ambient]]
+    "transparency=${three[0]}\nglow=${three[1]}\nshine=${three[2]}\nambient=${three[3]}\nbackdrop=${if s.frosted { "frosted" } else { "clear" }}\n"
+}
+
+/// One slider with its name and value.
+priv fn setting_row(mut ui: gui.Ui, x: f32, w: f32, y: f32, label: str, mut value: f32, max: f32, accent: gui.Color) {
+    let _ = ui.text(gui.pos2(x, y), .LeftTop, label, gui.font(12.5), glass.text2())
+    let _ = ui.text(gui.pos2(x + w, y), .RightTop, "${fmt.f0(value * 100.0)}%", gui.font_sb(12.5), glass.TEXT)
+    let r = gui.rect_at(gui.pos2(x + 8.0, y + 22.0), w - 16.0, 22.0)
+    let _ = glass.slider(mut ui, gui.id("setting").with(label), r, mut value, 0.0, max, accent)
+}
+
+fn App.settings_popover(mut a: App) needs { os.Host, desk.All } {
+    let appear = a.ui.animate_bool(gui.id("settings-appear"), a.settings_open, 0.16)
+    if appear <= 0.01 { return }
+    let size = gui.vec2(316.0, 404.0)
+    let btn = a.settings_btn
+    let open = a.settings_open
+    a.ui.begin_area(gui.id("settings-pop"), .Foreground, gui.pos2(btn.right() - size.x + 6.0, btn.bottom() + 10.0 - (1.0 - appear) * 10.0))
+    a.ui.set_opacity(appear)
+    if !open { a.ui.disable() }
+    let (pop, _) = a.ui.allocate(size.x, size.y, .Click)
+    a.settings_body(pop)
+    let _ = a.ui.end_area()
+    let outside = a.ui.pointer.any_pressed() && (if a.ui.pointer.interact_pos is .Some(p) { !pop.contains(p) && !btn.contains(p) } else { false })
+    if outside { a.settings_open = false }
+}
+
+fn App.settings_body(mut a: App, rect: gui.Rect) needs { os.Host, desk.All } {
+    // Denser glass than the cards so the controls stay readable over busy content.
+    glass.shadow(mut a.ui, rect, 24.0, 44, 16, 80)
+    glass.gradient_rrect(mut a.ui, rect, 24.0, gui.rgba(34, 34, 52, 242), gui.rgba(22, 22, 34, 248))
+    glass.material(mut a.ui, rect, 24.0, glass.Mat { shadow: .None, fill: (16, 6), band: 18.0, band_strength: 1.25, spot: 12 })
+    let x = rect.left() + 22.0
+    let w = rect.width() - 44.0
+    let y = rect.top() + 18.0
+    let _ = a.ui.text(gui.pos2(x, y), .LeftTop, "Appearance", gui.font_sb(16.0), glass.TEXT)
+    let _ = a.ui.text(gui.pos2(x, y + 23.0), .LeftTop, "Tune the liquid glass and its light", gui.font(12.0), glass.text3())
+    y += 58.0
+
+    let s = a.settings
+    setting_row(mut a.ui, x, w, y, "Window transparency", mut s.transparency, 1.0, glass.TEAL)
+    y += 58.0
+    setting_row(mut a.ui, x, w, y, "Glow intensity", mut s.glow, 2.0, glass.ORANGE)
+    y += 58.0
+    setting_row(mut a.ui, x, w, y, "Glass shine", mut s.shine, 2.0, glass.BLUE)
+    y += 58.0
+    setting_row(mut a.ui, x, w, y, "Ambient light", mut s.ambient, 2.0, glass.PURPLE)
+    y += 58.0
+
+    let _ = a.ui.text(gui.pos2(x, y + 7.0), .LeftTop, "Backdrop", gui.font(12.5), glass.text2())
+    if !a.glass_ok { let _ = a.ui.text(gui.pos2(x, y + 25.0), .LeftTop, "Blur needs Windows 11", gui.font(10.5), glass.text3()) }
+    let seg = gui.rect_at(gui.pos2(x + w - 170.0, y), 170.0, 30.0)
+    let b: u64 = if s.frosted { 0 } else { 1 }
+    if glass.segmented(mut a.ui, gui.id("backdrop"), seg, ["Frosted", "Clear"], mut b) { s.frosted = b == 0 }
+    y += 48.0
+
+    let half = (w - 10.0) / 2.0
+    let reset = gui.rect_at(gui.pos2(x, y), half, 32.0)
+    let done = gui.rect_at(gui.pos2(x + half + 10.0, y), half, 32.0)
+    if glass.pill_button(mut a.ui, gui.id("settings-reset"), reset, "Reset", .Glass, false).clicked { s = Settings {} }
+    if glass.pill_button(mut a.ui, gui.id("settings-done"), done, "Done", .Accent, true).clicked { a.settings_open = false }
+
+    a.set_look(s)
+}
+
+/// New Appearance settings: applied now, saved once the pointer is up.
+fn App.set_look(mut a: App, s: Settings) needs { os.Host, desk.All } {
+    if s == a.settings { return }
+    if s.frosted != a.settings.frosted { desk.Pc.set_backdrop(a.cx.hwnd, s.frosted) }
+    a.settings = s
+    a.settings_dirty = true
+}

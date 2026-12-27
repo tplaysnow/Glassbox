@@ -1,0 +1,233 @@
+/// What Windows and the drives answer about a disk, turned into the model: identity, temperature, partitions.
+/// Port of the parsers in `src/storage/disks.rs`.
+namespace storage.disks
+
+/// Free gaps smaller than this are alignment slack, not "unallocated space".
+priv const MIN_GAP: u64 = 16 << 20
+/// `DRIVE_LAYOUT_INFORMATION_EX` before its entries, and one `PARTITION_INFORMATION_EX`.
+priv const LAYOUT_HEAD: u64 = 48
+priv const ENTRY_BYTES: u64 = 144
+
+// ------------------------------------------------------------------ small readers
+
+// None if out of range.
+priv fn fits(b: [u8], at: u64, n: u64) -> bool { at <= b.len() && b.len() - at >= n }
+priv fn u8_at(b: [u8], at: u64) -> Option<u8> { if fits(b, at, 1) { .Some(b[at]) } else { .None } }
+priv fn u32_at(b: [u8], at: u64) -> Option<u32> { if fits(b, at, 4) { .Some(std.bytes.load_u32_le(b, at)) } else { .None } }
+priv fn i64_at(b: [u8], at: u64) -> Option<i64> { if fits(b, at, 8) { .Some(std.bytes.load_i64_le(b, at)) } else { .None } }
+
+/// NUL-terminated ASCII at the offset stored at `field` (0 = absent), trimmed.
+priv fn text_at(b: [u8], field: u64) -> str {
+    let from = (u32_at(b, field) ?? 0).to_u64()
+    if from == 0 || from >= b.len() { return "" }
+    let end = from
+    while end < b.len() && b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[from..end]).trim()
+}
+
+// ------------------------------------------------------------------ identity
+
+priv struct Identity { model: str, serial: str, firmware: str, bus: storage.Bus, removable: bool }
+
+/// From `STORAGE_BUS_TYPE`.
+priv fn bus_of(t: u32) -> storage.Bus {
+    match t {
+        17 => .Nvme
+        11 | 3 | 2 => .Sata // SATA, ATA, ATAPI
+        7 => .Usb
+        10 => .Sas
+        1 | 9 | 6 => .Scsi // SCSI, iSCSI, Fibre Channel
+        8 => .Raid
+        12 | 13 => .SdCard // SD, MMC
+        14 | 15 | 16 => .Virtual // virtual, file-backed, Storage Spaces
+        _ => .Unknown
+    }
+}
+
+/// `STORAGE_DEVICE_DESCRIPTOR`
+priv fn parse_identity(b: [u8]) -> Identity {
+    let vendor = text_at(b, 12)
+    let product = text_at(b, 16)
+    let serial = text_at(b, 24)
+    // NVMe EUI-64 style serials come back as "0025_38B5_…_1234.": the trailing dot is Windows' formatting.
+    if serial.contains("_") { serial = util.trim_end_matches(serial, ".") }
+    Identity {
+        model: model_name(vendor, product)
+        serial
+        firmware: text_at(b, 20)
+        bus: bus_of(u32_at(b, 28) ?? 0)
+        removable: (u8_at(b, 10) ?? 0) != 0
+    }
+}
+
+/// `text` is one of `known`, whatever its case.
+priv fn is_one_of(text: str, known: [str]) -> bool {
+    for k in known { if std.text.eq_ignore_ascii_case(text, k) { return true } }
+    false
+}
+
+/// The product id is the model. USB/SAS devices split "SanDisk" / "Ultra": put the vendor back.
+priv fn model_name(vendor: str, product: str) -> str {
+    if !is_one_of(vendor, ["", "ATA", "NVME", "SCSI", "USB", "GENERIC", "(STANDARD DISK DRIVES)"]) && !std.text.ascii_lower_str(product).starts_with(std.text.ascii_lower_str(vendor)) {
+        return "$vendor $product".trim()
+    }
+    if product.is_empty() { vendor.clone() } else { product.clone() }
+}
+
+priv fn plausible_temp(c: i16) -> Option<f32> { if c >= 1 && c <= 150 { .Some(c.to_f32()) } else { .None } }
+
+/// `STORAGE_TEMPERATURE_DATA_DESCRIPTOR`: (current °C, warning threshold °C).
+priv fn parse_temperature(b: [u8]) -> Option<(f32, Option<f32>)> {
+    if b.len() < 14 { return .None }
+    let count = std.num.min(std.bytes.load_u16_le(b, 12), 16).to_u64()
+    if count == 0 { return .None }
+    // Sensor index 0 is the device's composite temperature; without one, the first sensor has to do.
+    let at: u64 = 24
+    for i in 0..count {
+        let x = 24 + i * 16
+        if !fits(b, x, 2) { return .None }
+        if std.bytes.load_u16_le(b, x) == 0 { at = x; break }
+    }
+    if !fits(b, at, 6) { return .None }
+    let now = plausible_temp(std.bytes.load_i16_le(b, at + 2))?
+    let warn = plausible_temp(std.bytes.load_i16_le(b, 10))
+    .Some((now, if warn is .Some(_) { warn } else { plausible_temp(std.bytes.load_i16_le(b, at + 4)) }))
+}
+
+// ------------------------------------------------------------------ partitions
+
+priv struct RawPart {
+    style: storage.PartStyle
+    number: u32
+    offset: u64
+    length: u64
+    kind: storage.PartKind
+    /// GPT partition name.
+    name: str = ""
+}
+
+priv struct Layout {
+    style: storage.PartStyle = .Unknown
+    parts: Vec<RawPart> = []
+    /// Usable byte range for partitions.
+    usable: (u64, u64)
+    /// Partitions are complete (gaps can be computed).
+    complete: bool = false
+}
+
+priv fn style_of(s: u32) -> storage.PartStyle { match s { 0 => .Mbr, 1 => .Gpt, 2 => .Raw, _ => .Unknown } }
+
+/// GPT partition types that get a name of their own: both halves of the GUID as it is written, and the name.
+priv const GPT_NAMES: [(u64, u64, str); 10] = [
+    (0x5808C8AA_7E8F_42E0, 0x85D2_E1E90434CFB3, "Dynamic disk metadata")
+    (0xAF9B60A0_1431_4F62, 0xBC68_3311714A69AD, "Dynamic disk data")
+    (0xE75CAF8F_F680_4CEE, 0xAFA3_B001E56EFC2D, "Storage Spaces")
+    (0x558D43C5_A1AC_43C0, 0xAAC8_D1472B2923D1, "Storage Replica")
+    (0x0FC63DAF_8483_4772, 0x8E79_3D69D8477DE4, "Linux")
+    (0x0657FD6D_A4AB_43C4, 0x84E5_0933C84B4F4F, "Linux swap")
+    (0xE6D6D379_F507_44C2, 0xA23C_238F2A3DF928, "Linux LVM")
+    (0x21686148_6449_6E6F, 0x744E_656564454649, "BIOS boot")
+    (0x7C3457EF_0000_11AA, 0xAA11_00306543ECAC, "Apple APFS")
+    (0x48465300_0000_11AA, 0xAA11_00306543ECAC, "Apple HFS+")
+]
+
+/// None for an unused slot.
+priv fn gpt_kind(hi: u64, lo: u64) -> Option<storage.PartKind> {
+    if hi == 0 && lo == 0 { return .None }
+    if hi == 0xC12A7328_F81F_11D2 && lo == 0xBA4B_00A0C93EC93B { return .Some(.Efi) }
+    if hi == 0xE3C9E316_0B5C_4DB8 && lo == 0x817D_F92DF00215AE { return .Some(.Msr) }
+    if hi == 0xEBD0A0A2_B9E5_4433 && lo == 0x87C0_68B6B72699C7 { return .Some(.Data) }
+    if hi == 0xDE94BBA4_06D1_4D40 && lo == 0xA16A_BFD50179D6AC { return .Some(.Recovery) }
+    for (a, b, name) in GPT_NAMES { if hi == a && lo == b { return .Some(.Other(name.clone())) } }
+    .Some(.Other("Other"))
+}
+
+/// None for unused slots and extended-partition containers (their logical drives are listed separately).
+priv fn mbr_kind(t: u8) -> Option<storage.PartKind> {
+    .Some(match t {
+        0x00 | 0x05 | 0x0F | 0x85 => { return .None }
+        0x01 | 0x04 | 0x06 | 0x07 | 0x0B | 0x0C | 0x0E => storage.PartKind.Data
+        0x27 => storage.PartKind.Recovery
+        0xEF => storage.PartKind.Efi
+        0x42 => storage.PartKind.Other("Dynamic disk")
+        0x12 | 0x17 | 0x1B | 0x1C | 0x1E => storage.PartKind.Other("Hidden")
+        0x82 => storage.PartKind.Other("Linux swap")
+        0x83 => storage.PartKind.Other("Linux")
+        0x8E => storage.PartKind.Other("Linux LVM")
+        0xEE => storage.PartKind.Other("GPT protective")
+        _ => storage.PartKind.Other("Type ${std.text.fmt_hex_u64_upper(t.to_u64(), 2)}h")
+    })
+}
+
+/// One `PARTITION_INFORMATION_EX` at `at`.
+priv fn parse_entry(b: [u8], at: u64) -> Option<RawPart> {
+    if !fits(b, at, ENTRY_BYTES) { return .None }
+    let style = style_of(std.bytes.load_u32_le(b, at))
+    let offset = std.bytes.load_i64_le(b, at + 8)
+    let length = std.bytes.load_i64_le(b, at + 16)
+    if length <= 0 || offset < 0 { return .None }
+    let u = at + 32
+    let name = ""
+    let kind = match style {
+        .Gpt => {
+            // A GUID's first three numbers are little endian, the rest is plain bytes.
+            let hi = (std.bytes.load_u32_le(b, u).to_u64() << 32) | (std.bytes.load_u16_le(b, u + 4).to_u64() << 16) | std.bytes.load_u16_le(b, u + 6).to_u64()
+            let units: Vec<u16> = [std.bytes.load_u16_le(b, u + 40 + i * 2) for i in 0..36u64]
+            name = os.from_wide(units).trim()
+            gpt_kind(hi, std.bytes.load_u64_be(b, u + 8))?
+        }
+        .Mbr => mbr_kind(b[u])?
+        _ => { return .None }
+    }
+    .Some(RawPart { style, number: std.bytes.load_u32_le(b, at + 24), offset: offset.to_u64(), length: length.to_u64(), kind, name })
+}
+
+/// `DRIVE_LAYOUT_INFORMATION_EX` of a disk of `size` bytes.
+priv fn parse_layout(b: [u8], size: u64) -> Option<Layout> {
+    let style = style_of(u32_at(b, 0)?)
+    let count = u32_at(b, 4)?.to_u64()
+    let out = Layout { style, usable: (0, size), complete: true }
+    if style is .Gpt {
+        let start = i64_at(b, 24) ?? 0
+        let len = i64_at(b, 32) ?? 0
+        if start > 0 && len > 0 { out.usable = (start.to_u64(), std.num.min(start.to_u64() + len.to_u64(), std.num.max(size, 1))) }
+    }
+    for i in 0..std.num.min(count, b.len() / ENTRY_BYTES) {
+        if parse_entry(b, LAYOUT_HEAD + i * ENTRY_BYTES) is .Some(p) { out.parts.push(p) }
+    }
+    .Some(out)
+}
+
+priv fn push_gap(mut out: Vec<storage.Partition>, from: u64, to: u64) {
+    if to > from && to - from >= MIN_GAP { out.push(storage.Partition { offset: from, length: to - from, kind: .Unallocated }) }
+}
+
+/// Ordered partitions with labels and unallocated gaps. `extents` says where each of `vols` lies.
+priv fn partitions(number: u32, lay: Layout, vols: [storage.Volume], extents: [Vec<storage.volumes.Extent>]) -> Vec<storage.Partition> {
+    let parts = lay.parts.clone()
+    parts.sort_by { a, b => a.offset.cmp(b.offset) }
+    let out: Vec<storage.Partition> = Vec.with_capacity(parts.len() + 2)
+    let cur = lay.usable.0
+    for p in parts {
+        if lay.complete { push_gap(mut out, cur, p.offset) }
+        let end = p.offset.saturating_add(p.length)
+        cur = std.num.max(cur, end)
+        let part = storage.Partition { number: p.number, offset: p.offset, length: p.length, kind: p.kind.clone(), label: part_name(p.name) }
+        for i in 0..vols.len() {
+            if extents[i].any({ e => e.disk == number && e.offset >= p.offset && e.offset < end }) {
+                let v = vols[i]
+                part.letter = v.letter
+                part.label = if !v.label.is_empty() { v.label.clone() } else if v.is_system { "Windows" } else if v.letter is .None { v.root.clone() } else { "" }
+                break
+            }
+        }
+        out.push(move part)
+    }
+    if lay.complete { push_gap(mut out, cur, lay.usable.1) }
+    out
+}
+
+/// A partition's own name, unless it only says what kind it is.
+priv fn part_name(name: str) -> str {
+    if is_one_of(name, ["basic data partition", "microsoft reserved partition", "efi system partition"]) { "" } else { name.clone() }
+}

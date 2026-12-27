@@ -1,0 +1,186 @@
+/// The process table: one call to Windows gives names, parents, times, memory and I/O of every process
+/// without opening any. Port of `NtProcs` and `sysinfo_sample` in `src/collector.rs`.
+namespace collector
+
+priv const SYSTEM_PROCESS_INFORMATION: u32 = 5
+priv const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004
+priv const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023
+
+// SYSTEM_PROCESS_INFORMATION field offsets (64-bit layout).
+priv const OFF_CREATE: u64 = 32
+priv const OFF_USER: u64 = 40
+priv const OFF_KERNEL: u64 = 48
+priv const OFF_NAME_LEN: u64 = 56
+priv const OFF_NAME_PTR: u64 = 64
+priv const OFF_PID: u64 = 80
+priv const OFF_PPID: u64 = 88
+priv const OFF_WORKING_SET: u64 = 144
+priv const OFF_READ_BYTES: u64 = 232
+priv const OFF_WRITE_BYTES: u64 = 240
+/// Bytes of each entry we read (through WriteTransferCount).
+priv const ENTRY_MIN: u64 = 248
+
+/// Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01.
+priv const EPOCH_DIFF_SECS: i64 = 11_644_473_600
+priv const TICKS_PER_SEC: i64 = 10_000_000
+
+priv fn unix_secs(filetime: i64) -> u64 { std.num.max(filetime / TICKS_PER_SEC - EPOCH_DIFF_SECS, 0).to_u64() }
+
+/// One process as sampled this tick (cumulative counters; deltas are taken later).
+@derive(Copy)
+priv struct Raw {
+    pid: u32 = 0
+    ppid: u32 = 0
+    /// CreateTime, 100 ns since 1601. Distinguishes a reused PID.
+    create: i64 = 0
+    /// User + kernel time, 100 ns.
+    cpu: i64 = 0
+    read: u64 = 0
+    write: u64 = 0
+    mem: u64 = 0
+    /// The image name: its address inside the table's buffer and its UTF-16 units; 0 when unknown.
+    name_at: u64 = 0
+    name_n: u64 = 0
+}
+
+/// Reusable buffer for the process table, at an address that never moves while it is used.
+priv struct Table {
+    at: u64 = 0
+    cap: u64 = 0
+    /// False once Windows' process table turned out to be unusable: then each process is asked by itself.
+    whole: bool = true
+}
+
+priv fn table_grow(mut t: Table, bytes: u64) needs { os.Host } {
+    os.free(t.at)
+    t.at = os.alloc(bytes)
+    t.cap = if t.at == 0 { 0 } else { bytes }
+}
+
+/// Takes the process sample; on the first failure of the one-call way switches to the other for good.
+/// True unless it just did.
+priv fn take_sample(mut t: Table, mut out: Vec<Raw>) -> bool needs { os.Host } {
+    if t.whole && read_whole(mut t, mut out) { return true }
+    let first = t.whole
+    t.whole = false
+    read_one_by_one(mut t, mut out)
+    !first
+}
+
+/// One call for every process on the machine. False if it failed or the result does not look sane.
+priv fn read_whole(mut t: Table, mut out: Vec<Raw>) -> bool needs { os.Host } {
+    out.clear()
+    let .Some(len) = fill(mut t) else { return false }
+    if parse(t, len, mut out) { return true }
+    out.clear()
+    false
+}
+
+/// The bytes Windows wrote.
+priv fn fill(mut t: Table) -> Option<u64> needs { os.Host } {
+    if t.at == 0 { table_grow(mut t, 1 << 20) }
+    for _ in 0..8 {
+        if t.at == 0 { return .None }
+        let needed: u32 = 0
+        let status = os.Processes.query_system(SYSTEM_PROCESS_INFORMATION, os.ptr(t.at), t.cap.to_u32(), mut needed)
+        if status >= 0 { return .Some(std.num.min(needed.to_u64(), t.cap)) }
+        if status.to_u32() != STATUS_INFO_LENGTH_MISMATCH && status.to_u32() != STATUS_BUFFER_TOO_SMALL { return .None }
+        // Processes and threads come and go between calls: leave headroom.
+        let want = if needed.to_u64() > t.cap { needed.to_u64() + (256 << 10) } else { t.cap * 2 }
+        if want > 512 << 20 { return .None }
+        table_grow(mut t, want)
+    }
+    .None
+}
+
+priv fn parse(t: Table, len: u64, mut out: Vec<Raw>) -> bool needs { os.Host } {
+    let e: [u8; 248] = [0; 248]
+    let off: u64 = 0
+    let saw_system = false
+    while true {
+        if off + ENTRY_MIN > len { return false } // truncated or malformed chain
+        let _ = os.Kernel.copy_out(mut e, os.ptr(t.at + off), std.ffi.CSize.from_u64(ENTRY_MIN))
+        let r = Raw {
+            pid: std.bytes.load_u64_le(e, OFF_PID).to_u32()
+            ppid: std.bytes.load_u64_le(e, OFF_PPID).to_u32()
+            create: std.bytes.load_u64_le(e, OFF_CREATE).to_i64()
+            cpu: std.bytes.load_u64_le(e, OFF_USER).to_i64().saturating_add(std.bytes.load_u64_le(e, OFF_KERNEL).to_i64())
+            read: signed(std.bytes.load_u64_le(e, OFF_READ_BYTES))
+            write: signed(std.bytes.load_u64_le(e, OFF_WRITE_BYTES))
+            mem: std.bytes.load_u64_le(e, OFF_WORKING_SET)
+        }
+        // The name lives inside our buffer; only trust it if it really does.
+        let bytes = std.bytes.load_u16_le(e, OFF_NAME_LEN).to_u64()
+        let at = std.bytes.load_u64_le(e, OFF_NAME_PTR)
+        if bytes >= 2 && at % 2 == 0 && at >= t.at && at - t.at <= len && at - t.at + bytes <= len {
+            r.name_at = at
+            r.name_n = bytes / 2
+        }
+        if r.pid == 4 { saw_system = true }
+        if r.pid != 0 { out.push(r) } // PID 0 is the System Idle Process
+        let next = std.bytes.load_u32_le(e, 0).to_u64()
+        if next == 0 { break }
+        off += next
+    }
+    // Sanity: the System process must be there, and a real machine has more than a handful.
+    saw_system && out.len() >= 8
+}
+
+/// A counter Windows reports as signed; never below 0.
+priv fn signed(v: u64) -> u64 { std.num.max(v.to_i64(), 0).to_u64() }
+
+/// If the process table is unusable: the list of processes, and every one's numbers through a handle.
+priv fn read_one_by_one(mut t: Table, mut out: Vec<Raw>) needs { os.Host } {
+    out.clear()
+    let list = os.Processes.toolhelp(os.TH32CS_SNAPPROCESS, 0)
+    if list == os.INVALID_HANDLE { return }
+    defer { let _ = os.Kernel.close(list) }
+    // The names go where the whole table would have been.
+    let used: u64 = 0
+    let e = os.ProcessEntry {}
+    let more = os.Processes.first(list, mut e)
+    while more != 0 {
+        if e.pid != 0 {
+            let r = Raw { pid: e.pid, ppid: e.parent, create: EPOCH_DIFF_SECS * TICKS_PER_SEC }
+            ask_one(mut r)
+            let n: u64 = 0
+            while n < 260 && e.exe[n] != 0 { n += 1 }
+            if used + n * 2 <= t.cap && n > 0 {
+                r.name_at = t.at + used
+                r.name_n = n
+                let _ = os.Kernel.copy_in_wide(os.ptr(r.name_at), e.exe, std.ffi.CSize.from_u64(n * 2))
+                used += n * 2
+            }
+            out.push(r)
+        }
+        more = os.Processes.next(list, mut e)
+    }
+}
+
+/// Start (in whole seconds), processor time (in whole milliseconds), memory and I/O of `r.pid`, if Windows
+/// lets us open it.
+priv fn ask_one(mut r: Raw) needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, r.pid)
+    if h == 0 { return }
+    defer { let _ = os.Kernel.close(h) }
+    let (c, x, k, u) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+    if os.Kernel.process_times(h, mut c, mut x, mut k, mut u) != 0 {
+        r.create = c.ticks() / TICKS_PER_SEC * TICKS_PER_SEC
+        r.cpu = (k.ticks() + u.ticks()) / 10_000 * 10_000
+    }
+    let m = os.ProcessMemory {}
+    if os.Processes.memory_of(h, mut m, m.bytes) != 0 { r.mem = m.working_set }
+    let io = os.IoCounters {}
+    if os.Processes.io_of(h, mut io) != 0 {
+        r.read = io.read_bytes
+        r.write = io.write_bytes
+    }
+}
+
+/// `units` UTF-16 units at `at` as text, NULs and all. Broken surrogates become U+FFFD.
+priv fn text_at(at: u64, units: u64) -> str needs { os.Host } {
+    if at == 0 || units == 0 { return "" }
+    let out: Vec<u16> = Vec.filled(units, 0u16)
+    let _ = os.Kernel.copy_out_wide(mut out, os.ptr(at), std.ffi.CSize.from_u64(units * 2))
+    std.utf16.utf16_to_utf8_lossy(out)
+}

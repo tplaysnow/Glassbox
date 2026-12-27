@@ -1,0 +1,111 @@
+namespace gpuui
+
+priv const MB: u64 = 1 << 20
+priv const GB: u64 = 1 << 30
+
+test "memory wording" {
+    assert size(16 * GB) == "16 GB"
+    assert size(128 * MB) == "128 MB"
+    assert size(GB * 159 / 10) == "15.9 GB"
+    assert size(2048 * GB) == "2 TB"
+    assert used_of(5 * GB + 400 * MB, 16 * GB) == "5.4 of 16 GB"
+    assert used_of(16 * GB, 16 * GB) == "16 of 16 GB"
+    assert used_of(420 * MB, 16 * GB) == "0.4 of 16 GB"
+    assert used_of(60 * MB, 16 * GB) == "60 MB of 16 GB"
+    assert used_of(0, 128 * MB) == "0 of 128 MB"
+    assert used_of(100 * MB, 128 * MB) == "100 of 128 MB"
+    assert used_of(900 * MB, 24 * GB) == "0.9 of 24 GB"
+    // More in use than there is, as drivers sometimes say.
+    assert used_of(std.u64.MAX, 1) == "16777216 TB of 1 B"
+}
+
+test "memory line picks the memory that matters" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let v = gpu.demo_view(0.0, "", os.Instant { ns: 5 })
+        assert memory_line(v.gpus[0]) == .Some(("5.4 of 16 GB", "VRAM"))
+        assert memory_line(v.gpus[1]) == .Some(("0.4 of 16 GB", "shared"))
+        assert std.f32.abs((memory_frac(v.gpus[0]) ?? 0.0) - 0.3375) < 0.01
+        let g = v.gpus[0].clone()
+        g.dedicated_used = .None
+        assert memory_line(g) == .Some(("16 GB", "VRAM"))
+        g.dedicated_total = .None
+        g.shared_total = .None
+        g.shared_used = .Some(420 * MB)
+        assert memory_line(g) == .Some(("420 MB in use", "shared"))
+        g.shared_used = .None
+        assert memory_line(g) is .None && memory_frac(g) is .None
+    } }
+}
+
+test "sensor wording" {
+    assert temp(57.6) == "58 °C"
+    assert temp(std.f32.NAN) == "—"
+    assert pct(37.4) == "37%"
+    assert pct(140.0) == "100%"
+    assert pct(std.f32.NAN) == "—"
+    assert clock(2610) == "2.61 GHz"
+    assert clock(11201) == "11.2 GHz"
+    assert clock(405) == "405 MHz"
+    assert pcie((4, 16)) == "PCIe 4.0 ×16" && pcie((0, 8)) == "PCIe ×8" && pcie((3, 0)) == "PCIe 3.0"
+    assert pcie_line(.Some((4, 16)), .Some((4, 16))) == .Some("PCIe 4.0 ×16")
+    assert pcie_line(.Some((1, 16)), .Some((4, 16))) == .Some("PCIe 1.0 ×16 · max 4.0 ×16")
+    assert pcie_line(.None, .Some((4, 16))) == .Some("PCIe 4.0 ×16 max")
+    assert pcie_line(.None, .None) is .None
+    assert date("2026-10-21") == "October 21, 2026" && date(" 2026-01-05 ") == "January 5, 2026"
+    assert date("10/21/2026") == "10/21/2026"
+    assert date("2026-13-01") == "2026-13-01" && date("2026-1") == "2026-1" && date("2026-10-21-7") == "2026-10-21-7" && date("") == ""
+    assert temp_word(45.0) == "Cool" && temp_word(70.0) == "Normal" && temp_word(80.0) == "Warm" && temp_word(90.0) == "Hot" && temp_word(std.f32.NAN) == ""
+}
+
+test "the temperature ramp is continuous" {
+    assert temp_color(-10.0) == gui.rgb(90, 200, 250) && temp_color(std.f32.NAN) == gui.rgb(90, 200, 250)
+    assert temp_color(120.0) == glass.RED
+    let prev = temp_color(30.0)
+    for t in 31..100u64 {
+        let c = temp_color(t.to_f32())
+        assert apart(c.r, prev.r) <= 30 && apart(c.g, prev.g) <= 30 && apart(c.b, prev.b) <= 40
+        prev = c
+    }
+}
+
+priv fn apart(a: u8, b: u8) -> u8 { std.num.max(a, b) - std.num.min(a, b) }
+
+test "engines have their colours" {
+    assert engine_color("3D") == ACCENT && engine_color("3D 1") == ACCENT && engine_color("Graphics") == ACCENT && engine_color("Graphics 1") == glass.GREEN
+    assert engine_color("Copy") == glass.TEAL && engine_color("Video Decode") == glass.PURPLE && engine_color("Video Encode") == glass.ORANGE
+    assert engine_color("Cuda") == glass.BLUE && engine_color("Compute_0") == glass.BLUE && engine_color("Video Processing") == gui.rgb(94, 92, 230) && engine_color("") == glass.GREEN
+}
+
+test "the busiest engine is the last of equals" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let g = gpu.demo_view(0.0, "one", os.Instant { ns: 5 }).gpus[0].clone()
+        let loads: [f32; 5] = [std.f32.NAN, 7.0, 2.0, 7.0, 1.0]
+        for i in 0..5u64 { g.engines[i].util = loads[i] }
+        assert (if busiest(g) is .Some(e) { e.name.clone() } else { "" }) == "Video Encode"
+        for e in mut g.engines { e.util = std.f32.NAN }
+        assert busiest(g) is .None
+    } }
+}
+
+test "a name is shortened, its tail is not" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let ui = gui.Ui.new()
+        let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 400.0, 300.0) }
+        ui.begin_frame(mut input)
+        let f = gui.font(11.5)
+        assert elide_head(mut ui, "RTX 4080", " · 58 °C", 400.0, f) == "RTX 4080 · 58 °C"
+        let s = elide_head(mut ui, "Grafik für Zwölf Übergroße Bildschirme", " · 58 °C", 120.0, f)
+        assert s.ends_with("… · 58 °C") && s.starts_with("Grafik") && !s.contains(" …")
+        assert ui.line_of(s, f, gui.WHITE).size().x <= 120.0
+        // Nor is there a wide space before the "…".
+        for w in 60..160u64 { assert !elide_head(mut ui, "画面\u{3000}画面\u{3000}画面\u{3000}画面\u{3000}画面", " · 58 °C", w.to_f32(), f).contains("\u{3000}…") }
+        // No room for any of it.
+        assert elide_head(mut ui, "RTX 4080", " · 58 °C", 5.0, f) == "58 °C"
+        assert elide_head(mut ui, "", "", 0.0, f) == ""
+        assert fit(mut ui, ["Clocks held back by power limit", "Held back"], 90.0, f, gui.WHITE) == ui.line_of("Held back", f, gui.WHITE)
+        assert fit(mut ui, ["Clocks held back by power limit", "Clocks are held back"], 50.0, f, gui.WHITE).elided
+        let frame = gui.Frame {}
+        let out = gui.Output {}
+        ui.end_frame(mut frame, mut out)
+    } }
+}

@@ -1,0 +1,137 @@
+/// GPU ▸ Overview: the details, and the same as text for "Copy details". Port of the part "details" of
+/// src/gpuui/overview.rs.
+namespace gpuui.overview
+
+/// A key/value row; `copy` makes a click copy the value.
+priv struct Kv { key: str = "", val: str = "", copy: bool = false }
+
+/// The rows of a column. Those from earlier frames stay, so that their texts find memory.
+priv struct Rows { all: Vec<Kv> = [], n: u64 = 0 }
+
+priv fn shown(r: Rows) -> [Kv] { r.all[0..r.n] }
+
+priv fn add_row(mut r: Rows, key: str, val: str, copy: bool) {
+    if r.n == r.all.len() { r.all.push(Kv {}) }
+    r.all[r.n].key = key.clone()
+    r.all[r.n].val.clear()
+    r.all[r.n].copy = copy
+    r.n += 1
+    more(mut r, val)
+}
+
+/// The value of the last row goes on with `s`.
+priv fn more(mut r: Rows, s: str) { r.all[r.n - 1].val.push(s) }
+
+priv fn add_memory(mut r: Rows, key: str, used: Option<u64>, total: Option<u64>) {
+    let .Some(t) = total else { return }
+    if t > 0 { add_row(mut r, key, if used is .Some(u) { gpuui.used_of(u, t) } else { gpuui.size(t) }, false) }
+}
+
+priv fn add_clock(mut r: Rows, key: str, now: Option<u32>, max: Option<u32>) {
+    match (now, max) {
+        (.Some(n), .Some(m)) => { add_row(mut r, key, gpuui.clock(n), false); more(mut r, " · max "); more(mut r, gpuui.clock(m)) }
+        (.Some(n), .None) => { add_row(mut r, key, gpuui.clock(n), false) }
+        (.None, .Some(m)) => { add_row(mut r, key, "max ${gpuui.clock(m)}", false) }
+        _ => {}
+    }
+}
+
+/// The rows of "Driver" and "Hardware". Values the driver doesn't report are left out, never guessed.
+priv fn detail_rows(g: gpu.Gpu, mut driver: Rows, mut hardware: Rows) {
+    let s = g.sensors
+    driver.n = 0
+    if g.driver_version is .Some(v) { add_row(mut driver, "Driver version", v, true) }
+    if g.vendor_driver is .Some(v) { add_row(mut driver, "Vendor driver", g.vendor.label(), false); more(mut driver, " "); more(mut driver, v) }
+    if g.driver_date is .Some(d) { add_row(mut driver, "Driver date", gpuui.date(d), false) }
+    if g.wddm is .Some(w) { add_row(mut driver, "Driver model", w, false) }
+    if g.location is .Some(l) { add_row(mut driver, "Location", l, true) }
+    if g.sensors_from is .Some(f) { add_row(mut driver, "Sensors", f, false) } else { add_row(mut driver, "Sensors", "None reported", false) }
+
+    hardware.n = 0
+    add_memory(mut hardware, "Dedicated memory", g.dedicated_used, g.dedicated_total)
+    add_memory(mut hardware, "Shared memory", g.shared_used, g.shared_total)
+    add_clock(mut hardware, "Core clock", s.core_mhz, s.core_max_mhz)
+    add_clock(mut hardware, "Memory clock", s.mem_mhz, s.mem_max_mhz)
+    if s.pstate is .Some(ps) { add_row(mut hardware, "Performance state", if ps == 0 { "P0 (fastest)" } else { "P$ps" }, false) }
+    if s.pcie is .Some(_) || s.pcie_max is .Some(_) { add_row(mut hardware, "PCIe link", "", false); gpuui.add_pcie_line(mut hardware.all[hardware.n - 1].val, s.pcie, s.pcie_max) }
+    match (s.fan_pct, s.fan_rpm) {
+        (.Some(f), .Some(r)) => { add_row(mut hardware, "Fan", "${fmt.f0(f)}%", false); more(mut hardware, " · $r RPM") }
+        (.Some(f), .None) => { add_row(mut hardware, "Fan", "${fmt.f0(f)}%", false) }
+        (.None, .Some(r)) => { add_row(mut hardware, "Fan", "$r RPM", false) }
+        _ => {}
+    }
+    if s.power_w is .Some(w) { add_row(mut hardware, "Power draw", "${fmt.f0(w)} W", false) } else if s.power_pct is .Some(p) { add_row(mut hardware, "Power", "${fmt.f0(p)}% of maximum", false) }
+    if s.power_limit_w is .Some(l) { add_row(mut hardware, "Power limit", "${fmt.f0(l)} W", false) }
+    if !s.throttle.is_empty() {
+        add_row(mut hardware, "Clocks held back by", s.throttle[0], false)
+        for i in 1..s.throttle.len() { more(mut hardware, ", "); more(mut hardware, s.throttle[i]) }
+    }
+}
+
+/// How high the content of the details is, in two columns or in one.
+priv fn details_h(st: State, two_col: bool) -> f32 { if two_col { 22.0 + std.num.max(st.driver.n, st.hardware.n).to_f32() * KV } else { 44.0 + 13.0 + (st.driver.n + st.hardware.n).to_f32() * KV } }
+
+priv fn details_panel(mut ui: gui.Ui, r: gui.Rect, st: State, mut cx: pages.Cx, two_col: bool) {
+    let (driver, hardware) = (shown(st.driver), shown(st.hardware))
+    let any = driver.any({ k => k.copy }) || hardware.any({ k => k.copy })
+    let content = panel_frame(mut ui, r, "Details", if any { "Click a value to copy" } else { "" })
+    let (at, scrolls) = begin_content(mut ui, content, "gpu-ov-details", details_h(st, two_col))
+    let from_driver: Option<u64> = .None
+    let from_hardware: Option<u64> = .None
+    if two_col {
+        let cw = (at.width() - 40.0) / 2.0
+        from_driver = kv_column(mut ui, gui.rect_at(at.min, cw, at.height()), "Driver", driver)
+        from_hardware = kv_column(mut ui, gui.rect_at(gui.pos2(at.min.x + cw + 40.0, at.min.y), cw, at.height()), "Hardware", hardware)
+        let x = at.min.x + cw + 20.0
+        let bottom = at.min.y + 22.0 + std.num.max(driver.len(), hardware.len()).to_f32() * KV - 4.0
+        ui.segment(gui.pos2(x, at.min.y + 4.0), gui.pos2(x, bottom), gui.stroke(1.0, glass.white(14)))
+    } else {
+        let a_h = 22.0 + driver.len().to_f32() * KV
+        from_driver = kv_column(mut ui, gui.rect_at(at.min, at.width(), a_h), "Driver", driver)
+        let y = at.min.y + a_h + 6.5
+        ui.segment(gui.pos2(at.min.x, y), gui.pos2(at.max.x, y), gui.stroke(1.0, glass.white(18)))
+        from_hardware = kv_column(mut ui, at.with_min_y(at.min.y + a_h + 13.0), "Hardware", hardware)
+    }
+    end_content(mut ui, scrolls)
+    if from_hardware is .Some(i) { copy_row(mut ui, hardware[i], mut cx) } else if from_driver is .Some(i) { copy_row(mut ui, driver[i], mut cx) }
+}
+
+priv fn copy_row(mut ui: gui.Ui, k: Kv, mut cx: pages.Cx) {
+    ui.copy_text(k.val)
+    cx.toast("${k.key} copied", false)
+}
+
+/// A column of key/value rows under a section label; returns the row whose value was clicked, to copy it.
+priv fn kv_column(mut ui: gui.Ui, r: gui.Rect, section: str, rows: [Kv]) -> Option<u64> {
+    let out: Option<u64> = .None
+    ui.begin_scope(r)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    netui.widgets.section(mut ui, r.width(), section)
+    ui.add_space(2.0)
+    if rows.len() == 0 {
+        let (at, _) = ui.allocate(r.width(), KV, .Hover)
+        let _ = ui.text(at.left_center(), .LeftCenter, "Not reported", gui.font(12.5), glass.text3())
+    }
+    for i in 0..rows.len() { if netui.widgets.kv(mut ui, r.width(), rows[i].key, rows[i].val, rows[i].copy).1 { out = .Some(i) } }
+    let _ = ui.end_scope()
+    out
+}
+
+/// Plain-text summary for "Copy details" (support tickets, forum posts). Only what the driver reports.
+priv fn summary(g: gpu.Gpu) -> str {
+    let s = "GPU: ${g.name}\nType: ${g.kind.label()} (${g.vendor.label()})\n"
+    let (driver, hardware) = (Rows {}, Rows {})
+    detail_rows(g, mut driver, mut hardware)
+    for k in shown(driver) { s.push("${k.key}: ${plain(k.val)}\n") }
+    for k in shown(hardware) { s.push("${k.key}: ${plain(k.val)}\n") }
+    s.push("Utilization: ${gpuui.pct(g.util)}\n")
+    if g.sensors.temp_c is .Some(t) { s.push("Temperature: ${plain(gpuui.temp(t))}\n") }
+    if !g.engines.is_empty() {
+        let engines = ["${e.name} ${gpuui.pct(e.util)}" for e in g.engines]
+        s.push("Engines: ${std.text.join(engines, ", ")}\n")
+    }
+    s
+}
+
+/// Display text as plain ASCII-friendly text for the clipboard.
+priv fn plain(v: str) -> str { v.replace("·", "-").replace("×", "x").replace("—", "-") }

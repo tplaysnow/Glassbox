@@ -1,0 +1,115 @@
+/// How much of each pixel a glyph covers. Port of ab_glyph_rasterizer 0.1.10 (Apache-2.0, from font-rs by
+/// Raph Levien): every line leaves its signed area in the pixels it crosses, and a running sum over the
+/// rows turns that into coverage. The arithmetic is the original's step by step, so each pixel comes out
+/// with the same bits.
+namespace gui
+
+/// A grid of `w` x `h` pixels that is used again for each glyph.
+struct Raster {
+    pub w: i64 = 0
+    pub h: i64 = 0
+    /// How many of `sums` belong to this glyph: four more than there are pixels, as the right edge of the
+    /// last row writes a little past it.
+    priv len: u64 = 0
+    pub sums: Vec<f32> = []
+}
+
+/// Empties the grid and gives it a new size.
+fn Raster.reset(mut r: Raster, w: u64, h: u64) {
+    r.w = w.to_i64()
+    r.h = h.to_i64()
+    r.len = w * h + 4
+    if r.sums.len() < r.len { r.sums = Vec.filled(r.len, 0.0f32) } else { for i in 0..r.len { r.sums[i] = 0.0 } }
+}
+
+/// Adds `v` at `i`; `false` outside the grid.
+@inline
+fn Raster.add(mut r: Raster, i: i64, v: f32) -> bool {
+    if i < 0 || i.to_u64() >= r.len { return false }
+    r.sums[i.to_u64()] += v
+    true
+}
+
+fn Raster.line(mut r: Raster, from: Pos2, to: Pos2) {
+    if std.f32.abs(from.y - to.y) <= std.f32.EPSILON { return }
+    let down = from.y < to.y
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let p0 = if down { from } else { to }
+    let p1 = if down { to } else { from }
+    let dxdy = (p1.x - p0.x) / (p1.y - p0.y)
+    let x = p0.x
+    if p0.y < 0.0 { x -= p0.y * dxdy }
+    let end = std.f32.ceil(p1.y).to_u64().to_i64()
+    for y in p0.y.to_u64().to_i64()..(if end < r.h { end } else { r.h }) {
+        let row = y * r.w
+        let dy = std.f32.min((y + 1).to_f32(), p1.y) - std.f32.max(y.to_f32(), p0.y)
+        let next = x + dxdy * dy
+        let d = dy * dir
+        let x0 = if x < next { x } else { next }
+        let x1 = if x < next { next } else { x }
+        let x0_floor = std.f32.floor(x0)
+        let x0i = x0_floor.to_i64()
+        let x1_ceil = std.f32.ceil(x1)
+        let x1i = x1_ceil.to_i64()
+        let first = row + x0i
+        // Leaving the grid skips the rest of the row and keeps `x`, as the original does.
+        if first < 0 { continue }
+        if x1i <= x0i + 1 {
+            let mid = 0.5 * (x + next) - x0_floor
+            if !r.add(first, d - d * mid) { continue }
+            if !r.add(first + 1, d * mid) { continue }
+        } else {
+            let s = 1.0 / (x1 - x0)
+            let x0f = x0 - x0_floor
+            let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            let x1f = x1 - x1_ceil + 1.0
+            let am = 0.5 * s * x1f * x1f
+            if !r.add(first, d * a0) { continue }
+            if x1i == x0i + 2 {
+                if !r.add(first + 1, d * (1.0 - a0 - am)) { continue }
+            } else {
+                let a1 = s * (1.5 - x0f)
+                if !r.add(first + 1, d * (a1 - a0)) { continue }
+                for xi in x0i + 2..x1i - 1 { let _ = r.add(row + xi, d * s) }
+                let a2 = a1 + (x1i - x0i - 3).to_f32() * s
+                if !r.add(row + x1i - 1, d * (1.0 - a2 - am)) { continue }
+            }
+            if !r.add(row + x1i, d * am) { continue }
+        }
+        x = next
+    }
+}
+
+@inline
+priv fn along(t: f32, a: Pos2, b: Pos2) -> Pos2 { Pos2 { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) } }
+
+/// A quadratic curve as a few lines, more the further it bends.
+fn Raster.quad(mut r: Raster, p0: Pos2, p1: Pos2, p2: Pos2) {
+    let dev_x = p0.x - 2.0 * p1.x + p2.x
+    let dev_y = p0.y - 2.0 * p1.y + p2.y
+    let dev = dev_x * dev_x + dev_y * dev_y
+    if dev < 0.333 {
+        r.line(p0, p2)
+        return
+    }
+    let n = 1 + std.f32.floor(std.f32.sqrt(std.f32.sqrt(3.0 * dev))).to_u64()
+    let step = 1.0 / n.to_f32()
+    let p = p0
+    let t: f32 = 0.0
+    for _ in 0..n - 1 {
+        t += step
+        let q = along(t, along(t, p0, p1), along(t, p1, p2))
+        r.line(p, q)
+        p = q
+    }
+    r.line(p, p2)
+}
+
+/// Draws an outline, `k` pixels to a font unit, moved by (`dx`, `dy`) pixels. The y axis turns around.
+fn Raster.draw(mut r: Raster, o: Outline, k: f32, dx: f32, dy: f32) {
+    for c in o.curves {
+        let a = Pos2 { x: c.a.x * k + dx, y: c.a.y * -k + dy }
+        let end = Pos2 { x: c.c.x * k + dx, y: c.c.y * -k + dy }
+        if c.quad { r.quad(a, Pos2 { x: c.b.x * k + dx, y: c.b.y * -k + dy }, end) } else { r.line(a, end) }
+    }
+}

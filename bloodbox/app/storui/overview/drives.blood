@@ -1,0 +1,338 @@
+/// All drives together at the top of the Overview page, and a card for each. Port of src/storui/overview.rs.
+namespace storui.overview
+
+/// How long the liquid in a card's tube moves after the pointer arrives.
+priv const SLOSH_SECS: f32 = 2.2
+
+// ------------------------------------------------------------------ all drives
+
+priv fn hero(mut ui: gui.Ui, r: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx, intro: f32) needs { os.Host, desk.All } {
+    let d = v.drives
+    let t = totals(d)
+    let used = t.total.saturating_sub(t.free)
+    let share: f32 = if t.total > 0 { used.to_f32() / t.total.to_f32() } else { 0.0 }
+    let compact = r.height() < 160.0
+    let bar_h: f32 = if compact { 22.0 } else { 26.0 }
+    let bar = gui.rect_at(gui.pos2(r.min.x + PAD, r.max.y - PAD - 15.0 - bar_h), r.width() - 2.0 * PAD, bar_h)
+
+    // What the whole PC reads and writes.
+    let reads = last_of(d.read_hist)
+    let writes = last_of(d.write_hist)
+    let most = highest(d.write_hist, highest(d.read_hist, 1_048_576.0)) * 1.15
+    let load = std.f32.clamp((reads + writes) / most, 0.0, 1.0)
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, glass.BLUE, 0.22 + 0.5 * load, gui.pos2(bar.center().x, bar.min.y))
+
+    let x = r.min.x + PAD
+    let label = glass.caps(mut ui, gui.pos2(x + 13.0, r.min.y + 16.0), "All drives", glass.text2())
+    dot(mut ui, gui.pos2(x + 4.0, label.center().y), glass.BLUE)
+    let total = size_parts(t.total)
+    let number = glass.big_value(mut ui, gui.pos2(x - 1.0, r.min.y + 32.0), total.value, total.unit, if compact { 26.0 } else { 30.0 })
+    if t.n == 0 { say(mut st.line, ["No local drives with media"]) } else { say(mut st.line, [size(t.free), " free across ", "${t.n} drive", util.s(t.n)]) }
+    let g = ui.line_of(st.line, gui.font(12.5), glass.text2())
+    let text_end = std.f32.max(number.max.x, x + g.size().x)
+    ui.galley(gui.pos2(x, number.max.y + 3.0), g)
+    if !compact {
+        say(mut st.line, [size(used), " used · ", fmt.f0(share * 100.0), "%"])
+        let g = ui.line_of(st.line, gui.font(11.5), glass.text3())
+        text_end = std.f32.max(text_end, x + g.size().x)
+        ui.galley(gui.pos2(x, number.max.y + 21.0), g)
+    }
+
+    let pill = gui.rect_at(gui.pos2(r.max.x - PAD - 140.0, r.min.y + 18.0), 140.0, 32.0)
+    if glass.pill_button(mut ui, gui.id("stor-ov-analyze"), pill, "Analyze space", .Accent, false).clicked { analyze(v, mut cx, main_root(d)) }
+
+    // The rates, between the totals and the button.
+    let right = pill.min.x - 22.0
+    let room = right - (text_end + 28.0)
+    if room > 150.0 { activity(mut ui, mut st, d, right, r.min.y + 20.0, reads, writes, most, std.f32.min(room - 150.0 - 24.0, if r.width() > 1300.0 { 380.0 } else { 260.0 })) }
+
+    st.bars.clear()
+    let local = has_local(d)
+    for i in 0..d.volumes.len() { if counts(d.volumes[i], local) { st.bars.push(i) } }
+    capacity_bar(mut ui, bar, mut st, d, intro)
+}
+
+priv fn last_of(hist: [f32]) -> f32 { if hist.len() == 0 { 0.0 } else { finite(hist[hist.len() - 1]) } }
+
+/// The drive to analyze first: Windows', or the first one that counts.
+priv fn main_root(d: storage.Drives) -> str {
+    for v in d.volumes { if v.is_system { return v.root.clone() } }
+    let local = has_local(d)
+    for v in d.volumes { if counts(v, local) { return v.root.clone() } }
+    "C:\\"
+}
+
+/// "Read" and "Write" with their rates, their right edge at `right`, and their graph `graph_w` wide on the left if it fits.
+priv fn activity(mut ui: gui.Ui, mut st: State, d: storage.Drives, right: f32, top: f32, reads: f32, writes: f32, most: f32, graph_w: f32) {
+    let x = right - 150.0
+    let _ = glass.caps(mut ui, gui.pos2(x, top - 2.0), "Activity", glass.text3())
+    for writing in [false, true] {
+        let y = top + 26.0 + (if writing { 1.0f32 } else { 0.0 }) * 20.0
+        dot_small(mut ui, gui.pos2(x + 4.0, y), if writing { WRITE } else { READ })
+        let _ = ui.text(gui.pos2(x + 14.0, y), .LeftCenter, if writing { "Write" } else { "Read" }, gui.font(12.5), glass.text2())
+        let _ = ui.text(gui.pos2(right, y), .RightCenter, fmt.rate((if writing { writes } else { reads }).to_f64()), gui.font_sb(12.5), glass.TEXT)
+    }
+    if graph_w <= 70.0 { return }
+    let r = gui.rect_at(gui.pos2(x - 24.0 - graph_w, top + 4.0), graph_w, 50.0)
+    take_finite(mut st.hist, d.write_hist)
+    glass.sparkline(mut ui, r, st.hist, most, storage.STOR_HIST, WRITE)
+    take_finite(mut st.hist, d.read_hist)
+    glass.sparkline(mut ui, r, st.hist, most, storage.STOR_HIST, READ)
+}
+
+/// A piece of glass for each drive in `st.bars`, as wide as the drive is large and filled as far as it is used.
+priv fn capacity_bar(mut ui: gui.Ui, bar: gui.Rect, mut st: State, d: storage.Drives, intro: f32) {
+    let gap: f32 = 4.0
+    let bars = std.mem.take(mut st.bars)
+    let widths = std.mem.take(mut st.widths)
+    spread(mut widths, bars.len(), bar.width(), gap, 12.0) { i => d.volumes[bars[i]].total.to_f64() }
+    let x = bar.min.x
+    for i in 0..bars.len() {
+        capacity(mut ui, gui.rect_at(gui.pos2(x, bar.min.y), widths[i], bar.height()), gap, mut st, d.volumes[bars[i]], intro)
+        x += widths[i] + gap
+    }
+    st.bars = move bars
+    st.widths = move widths
+}
+
+priv fn capacity(mut ui: gui.Ui, seg: gui.Rect, gap: f32, mut st: State, v: storage.Volume, intro: f32) {
+    let resp = ui.interact(seg.expand2(gap / 2.0, 4.0), gui.id("stor-ov-seg").with(v.root), .Click)
+    let hot = resp.hovered
+    let chosen = is_chosen(st, v)
+    let fill = v.fill()
+    let color = storui.glyphs.fill_color(fill)
+    let radius = std.f32.min(std.f32.round(seg.height() * 0.36), seg.width() / 2.0)
+    if chosen { glass.glow(mut ui, seg.expand(2.0), radius + 2.0, glass.rgba(glass.BLUE, 90), 14.0) }
+    // The clear glass, and the glowing liquid in it.
+    glass.gradient_rrect(mut ui, seg, radius, gui.black(46), gui.black(22))
+    glass.gradient_rrect(mut ui, seg, radius, glass.white(if hot { 16 } else { 9 }), glass.white(3))
+    let used_w = seg.width() * fill * intro
+    if used_w > 0.5 {
+        let f = gui.rect_at(seg.min, used_w, seg.height())
+        glass.glow(mut ui, f, radius, glass.rgba(color, if hot { 120 } else { 80 }), 14.0)
+        glass.gradient_rrect(mut ui, f, radius, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.28), 240), glass.rgba(color, 175))
+        let light = gui.rect(f.min.add(2.0, 1.5), gui.pos2(f.max.x - 2.0, f.min.y + f.height() * 0.45))
+        if light.width() > 4.0 { glass.gradient_rrect(mut ui, light, radius * 0.7, glass.white(80), glass.white(0)) }
+    }
+    glass.lens_band(mut ui, seg, radius, 4.0, 0.9, .Some((color, 0.2)))
+    glass.rim_tinted(mut ui, seg, radius, if hot || chosen { 1.3 } else { 0.85 }, .Some((if chosen { glass.BLUE } else { color }, 0.3)))
+
+    // Its name and free space below, if they fit.
+    let y = seg.max.y + 4.0
+    st.line.clear()
+    if v.letter is .Some(l) { st.line.push(storage.letter_text(l)); st.line.push(":") } else { st.line.push(if v.label.is_empty() { v.root } else { v.label }) }
+    let n = ui.line_of(st.line, gui.font_sb(11.5), if chosen { glass.TEAL } else { glass.TEXT })
+    say(mut st.line, [size(v.free), " free"])
+    let f = ui.line_of(st.line, gui.font(11.0), glass.text3())
+    if n.size().x + 8.0 + f.size().x <= seg.width() - 2.0 {
+        ui.galley(gui.pos2(seg.min.x + 2.0, y), n)
+        ui.galley(gui.pos2(seg.min.x + 2.0 + n.size().x + 6.0, y + 0.5), f)
+    } else if n.size().x <= seg.width() { ui.galley(gui.pos2(seg.min.x + 2.0, y), n) }
+    if hot {
+        ui.set_cursor(.PointingHand)
+        st.line.clear()
+        add_name(mut st.line, v)
+        for part in ["\n", size(v.used()), " of ", size(v.total), " used · ", size(v.free), " free (", fmt.f0(fill * 100.0), "% full)"] { st.line.push(part) }
+        tip(mut ui, st.line)
+    }
+    if resp.clicked { st.sel = .Some(v.root.clone()) }
+}
+
+priv fn is_chosen(st: State, v: storage.Volume) -> bool { if st.sel is .Some(s) { same(s, v.root) } else { false } }
+
+// ------------------------------------------------------------------ cards
+
+priv fn grid_cols(w: f32) -> u64 {
+    let most = std.num.max(std.f32.floor((w + GAP) / (400.0 + GAP)).to_u64(), 4)
+    std.num.clamp(std.f32.floor((w + GAP) / (CARD_MIN_W + GAP)).to_u64(), 1, most)
+}
+
+priv fn grid(mut ui: gui.Ui, r: gui.Rect, mut st: State, d: storage.Drives, intro: f32, detail_open: bool) needs { os.Host, desk.All } {
+    let n = d.volumes.len()
+    let cols = grid_cols(r.width())
+    st.cols = cols
+    let card_w = (r.width() - GAP * (cols - 1).to_f32()) / cols.to_f32()
+    let rows = (n + cols - 1) / cols
+    let gaps = rows.saturating_sub(1).to_f32() * GAP
+    let inset: f32 = 4.0
+    // The cards grow, with longer tubes, if all rows fit with room to spare.
+    let fit = (r.height() - inset - 2.0 - gaps) / std.num.max(rows, 1).to_f32()
+    let card_h = if fit > CARD_H { std.f32.min(fit, CARD_H_MAX) } else { CARD_H }
+    // What scrolls reaches into the window's padding, so that the shadows of the cards aren't cut off.
+    let (ext_x, ext_right, ext_bottom) = (16.0f32, if detail_open { 6.0f32 } else { 16.0 }, 14.0f32)
+    let to: Option<f32> = .None
+    if std.mem.take(mut st.scroll_to) is .Some(i) {
+        let top = inset + (i / cols).to_f32() * (card_h + GAP)
+        if top < st.scrolled { to = .Some(top - inset) } else if st.view_h > card_h && top + card_h + ext_bottom > st.scrolled + st.view_h { to = .Some(top + card_h + ext_bottom - st.view_h) }
+    }
+    ui.begin_scope(gui.ltrb(r.min.x - ext_x, r.min.y, r.max.x + ext_right, r.max.y + ext_bottom))
+    ui.begin_scroll(ui.id().with("stor-ov-grid"), offset: to)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (all, _) = ui.allocate(ui.available_width(), inset + rows.to_f32() * card_h + gaps + ext_bottom, .Hover)
+    let origin = gui.pos2(all.min.x + ext_x, all.min.y + inset)
+    for i in 0..n {
+        let at = origin.plus(gui.vec2((i % cols).to_f32() * (card_w + GAP), (i / cols).to_f32() * (card_h + GAP)))
+        drive_card(mut ui, gui.rect_at(at, card_w, card_h), d.volumes[i], d, mut st, intro)
+    }
+    let s = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = s.offset
+    st.view_h = s.inside.height()
+}
+
+priv fn drive_card(mut ui: gui.Ui, place: gui.Rect, v: storage.Volume, d: storage.Drives, mut st: State, intro: f32) needs { os.Host, desk.All } {
+    let id = gui.id("stor-ov-card").with(v.root)
+    let resp = ui.interact(place, id, .Click)
+    let (sprung, _) = glass.spring(mut ui, id.with("lift"), if resp.hovered { 1.0 } else { 0.0 })
+    let lift = std.f32.clamp(sprung, -0.2, 1.3)
+    let r = place.translate(0.0, -3.0 * lift)
+    let chosen = is_chosen(st, v)
+    let has_media = v.total > 0
+    let fill = v.fill()
+    let color = if has_media { storui.glyphs.fill_color(fill) } else { gui.rgb(142, 142, 147) }
+    let tube = gui.rect_at(r.min.add(PAD, PAD), 30.0, r.height() - 2.0 * PAD)
+
+    if chosen { glass.glow(mut ui, r, netui.widgets.RADIUS, glass.rgba(glass.BLUE, 70), 28.0) }
+    let k = std.f32.clamp(lift, 0.0, 1.0)
+    glass.material(mut ui, r, netui.widgets.RADIUS, glass.Mat {
+        tint: if chosen { .Some((glass.BLUE, 0.07)) } else { .None }
+        edge_tint: .Some(if chosen { (glass.BLUE, 0.6) } else { (color, 0.16 + 0.24 * k) })
+        band_strength: 1.0 + 0.4 * k + (if chosen { 0.35f32 } else { 0.0 })
+        rim: 1.0 + 0.35 * k
+        shadow: .Some(((36.0 + 14.0 * k).to_u8(), (12.0 + 5.0 * k).to_i8(), (46.0 + 26.0 * k).to_u8()))
+        spot: (10.0 + 24.0 * k).to_u8()
+        spill: .Some((gui.pos2(tube.center().x, tube.max.y - tube.height() * fill * 0.5), glass.rgba(color, (16.0 + 40.0 * fill).to_u8()), r.width() * 0.9))
+    })
+    let wave = slosh(mut ui, id, resp.hovered) * k
+    liquid_tube(mut ui, tube, if has_media { fill * intro } else { 0.0 }, color, wave)
+    card_words(mut ui, r, tube.max.x + 16.0, v, d, mut st)
+
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    // As in the process list: a click chooses (the x and Escape close), a double click opens the drive as well.
+    if resp.clicked { st.sel = .Some(v.root.clone()) }
+    if resp.double_clicked && has_media { desk.Pc.open_folder(v.root) }
+}
+
+/// What a card says to the right of its tube.
+priv fn card_words(mut ui: gui.Ui, r: gui.Rect, x0: f32, v: storage.Volume, d: storage.Drives, mut st: State) {
+    let has_media = v.total > 0
+    let fill = v.fill()
+    let x1 = r.max.x - PAD
+    let w = x1 - x0
+    // On higher cards the words stay in the middle beside the longer tube.
+    let down = std.f32.max((r.height() - CARD_H) / 2.0, 0.0)
+    let top = r.min.y + PAD - 2.0 + down
+    let badge = gui.rect_at(gui.pos2(x1 - 30.0, top), 30.0, 30.0)
+    let disk = disk_of(d, v)
+    let (media, bus) = media_of(disk)
+    storui.glyphs.drive_badge(mut ui, badge, v.kind, media, bus)
+    let name_w = badge.min.x - 8.0 - x0
+    st.line.clear()
+    add_name(mut st.line, v)
+    ui.galley(gui.pos2(x0, top), glass.elided(mut ui, st.line, name_w, gui.font_sb(14.5), glass.TEXT))
+    say_kind(mut st.line, v, disk)
+    ui.galley(gui.pos2(x0, top + 21.0), glass.elided(mut ui, st.line, name_w, gui.font(12.0), glass.text2()))
+
+    if has_media {
+        let used = size_parts(v.used())
+        let _ = glass.big_value(mut ui, gui.pos2(x0 - 1.0, top + 44.0), used.value, used.unit, 24.0)
+        say(mut st.line, ["of ", size(v.total), " used"])
+        ui.galley(gui.pos2(x0, top + 77.0), glass.elided(mut ui, st.line, w, gui.font(12.5), glass.text2()))
+        say(mut st.line, [size(v.free), " free"])
+        ui.galley(gui.pos2(x0, top + 95.0), glass.elided(mut ui, st.line, w, gui.font_sb(12.5), if fill >= 0.9 { glass.lerp_color(glass.RED, gui.WHITE, 0.45) } else { glass.TEXT }))
+    } else {
+        let _ = ui.text(gui.pos2(x0, top + 50.0), .LeftTop, match v.kind { .Optical => "No disc", .Removable => "No media", _ => "Not ready" }, gui.font_sb(20.0), glass.text2())
+        ui.galley(gui.pos2(x0, top + 80.0), glass.elided(mut ui, "Insert media to see its space", w, gui.font(12.0), glass.text3()))
+    }
+
+    // What is read and written right now.
+    let y = top + 122.0
+    if v.read_ps + v.write_ps >= 1.0 {
+        let x = x0
+        for writing in [false, true] {
+            dot_small(mut ui, gui.pos2(x + 3.0, y), if writing { WRITE } else { READ })
+            say(mut st.line, [if writing { "W " } else { "R " }, fmt.rate(if writing { v.write_ps } else { v.read_ps })])
+            let g = ui.line_of(st.line, gui.font(11.5), glass.text2())
+            if x + 10.0 + g.size().x > x1 { break }
+            ui.galley(gui.pos2(x + 10.0, y - g.size().y / 2.0), g)
+            x += 10.0 + g.size().x + 12.0
+        }
+    } else if has_media { let _ = ui.text(gui.pos2(x0, y), .LeftCenter, "Idle", gui.font(11.5), glass.text3()) }
+
+    let at = gui.pos2(x0, r.max.y - PAD - 8.0 - down)
+    let chips = [
+        (has_media && fill >= 0.9, "Almost full", glass.RED), (v.is_system, "System", glass.BLUE), (v.read_only, "Read-only", glass.ORANGE)
+        (v.kind == .Removable, "Removable", glass.GREEN), (v.kind == .Network, "Network", glass.TEAL)
+    ]
+    for i in 0..chips.len() {
+        if !chips[i].0 { continue }
+        let chip_w = ui.line_of(chips[i].1, gui.font_sb(11.0), glass.TEXT).size().x + 16.0
+        if at.x + chip_w > x1 + 2.0 { break }
+        let _ = netui.widgets.chip(mut ui, at, chips[i].1, chips[i].2, i == 0)
+        at.x += chip_w + 6.0
+    }
+}
+
+priv fn media_of(disk: Option<view storage.Disk>) -> (storage.Media, storage.Bus) { if disk is .Some(k) { (k.media, k.bus) } else { (storage.Media.Unknown, storage.Bus.Unknown) } }
+
+/// How strongly the liquid in a card moves: it starts when the pointer arrives and is still after `SLOSH_SECS`, so a
+/// pointer that rests on a card doesn't keep the app painting.
+priv fn slosh(mut ui: gui.Ui, id: gui.Id, hovered: bool) -> f32 {
+    let key = id.with("slosh")
+    if !hovered { ui.forget(key); return 0.0 }
+    let start = ui.kept(key) ?? ui.time
+    ui.keep(key, start)
+    let left = 1.0 - std.f32.clamp((ui.time - start).to_f32() / SLOSH_SECS, 0.0, 1.0)
+    left * left
+}
+
+/// An upright glass tube with glowing liquid up to `level` (0..1) and a bright line where it ends. `wave` (0..1) makes the
+/// surface move; only then it asks for frames.
+priv fn liquid_tube(mut ui: gui.Ui, r: gui.Rect, level: f32, color: gui.Color, wave: f32) needs { os.Crt } {
+    let radius = r.width() / 2.0
+    glass.gradient_rrect(mut ui, r, radius, gui.black(50), gui.black(22))
+    glass.gradient_rrect(mut ui, r, radius, glass.white(9), glass.white(3))
+    let full: f32 = if std.f32.is_finite(level) { std.f32.clamp(level, 0.0, 1.0) } else { 0.0 }
+    let inside = r.shrink(3.0)
+    if full > 0.002 && inside.height() > inside.width() { liquid(mut ui, inside, full, color, wave) }
+    // Glass over the liquid: a streak of light, the bent light along the edge, and the rim.
+    let streak = gui.ltrb(r.min.x + radius * 0.34, r.min.y + radius * 0.7, r.min.x + radius * 0.62, r.max.y - radius * 0.7)
+    if streak.is_positive() { glass.gradient_rrect(mut ui, streak, streak.width() / 2.0, glass.white(52), glass.white(8)) }
+    glass.lens_band(mut ui, r, radius, 5.0, 1.0, .Some((color, 0.2)))
+    glass.rim_tinted(mut ui, r, radius, 1.1, .Some((color, 0.25)))
+}
+
+priv fn liquid(mut ui: gui.Ui, r: gui.Rect, level: f32, color: gui.Color, wave: f32) needs { os.Crt } {
+    let radius = r.width() / 2.0
+    let surface = r.max.y - r.height() * level
+    let t = ui.time.to_f32()
+    let height: f32 = if level < 0.985 { 1.7 * wave } else { 0.0 }
+    glass.glow(mut ui, r.with_min_y(std.f32.max(surface, r.min.y)), radius, glass.rgba(color, 95), 18.0)
+    // Lit in the middle and dark at the walls, at the top and at the bottom.
+    let top = (glass.rgba(glass.lerp_color(color, gui.WHITE, 0.32), 245), glass.rgba(glass.lerp_color(color, gui.BLACK, 0.38), 235))
+    let bottom = (glass.rgba(glass.lerp_color(color, gui.BLACK, 0.12), 225), glass.rgba(glass.lerp_color(color, gui.BLACK, 0.5), 220))
+    let line = ui.take_points()
+    ui.begin_mesh()
+    for i in 0..21 {
+        let k = i.to_f32() / 20.0
+        let x = r.min.x + r.width() * k
+        let dx = x - r.center().x
+        let cap = std.f32.sqrt(std.f32.max(radius * radius - dx * dx, 0.0))
+        let (highest_y, lowest_y) = (r.min.y + radius - cap, r.max.y - radius + cap)
+        let y = std.f32.min(std.f32.max(surface + height * os.Crt.sinf(t * 2.8 + k * 5.2), highest_y), lowest_y)
+        // A cylinder is brightest a little left of its middle.
+        let off = std.f32.abs(k - 0.4) / 0.6
+        let shade = std.f32.min(off * off * 0.85, 1.0)
+        ui.vertex(gui.pos2(x, y), glass.lerp_color(top.0, top.1, shade))
+        ui.vertex(gui.pos2(x, lowest_y), glass.lerp_color(bottom.0, bottom.1, shade))
+        if y < lowest_y - 0.6 { line.push(gui.pos2(x, y)) }
+    }
+    ribbon(mut ui, 20)
+    ui.end_mesh()
+    if line.len() >= 2 {
+        ui.line(line, gui.stroke(4.0, glass.rgba(color, 70)))
+        ui.line(line, gui.stroke(1.3, glass.white(215)))
+    }
+    ui.give_points(move line)
+    if height > 0.01 { ui.request_repaint() }
+}

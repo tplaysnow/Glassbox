@@ -1,0 +1,234 @@
+/// What the Devices page calls things: tags, services, ports, web pages. Part of `netui.devices`
+/// (src/netui/devices.rs).
+namespace netui.devices
+
+priv fn capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = std.text.decode_char(s, 0).len
+    let out = std.text.upper(s[0..first])
+    out.push(s[first..])
+    out
+}
+
+priv fn seen_text(d: net.Device) -> str needs { os.Host } {
+    if d.last_seen == 0 { return "Offline" }
+    "Seen ${fmt.ago(d.last_seen)}"
+}
+
+/// "Apple · Phone", "Synology DS920+ · Storage (NAS)". This PC and routers have a tag that says what they are.
+priv fn secondary(d: net.Device) -> str {
+    let model = ""
+    if d.upnp is .Some(u) && u.model is .Some(m) && !util.trim(m).is_empty() { model = m.clone() }
+    let out = ""
+    if d.vendor is .Some(v) {
+        out.push(v)
+        if !model.is_empty() && !std.text.lower(model).contains(std.text.lower(v)) { out.push(" "); out.push(model) }
+    } else if !model.is_empty() { out = move model } else if d.randomized_mac { out = "Private address" }
+    if d.vendor is .Some(_) || !out.is_empty() { out.push(" · ") }
+    if d.is_self { if d.os_hint is .Some(o) { out.push(o) } else { out.push("This PC") } } else { out.push(if d.is_gateway { "Gateway" } else { d.kind.label() }) }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Tag { New, ThisPc, Router }
+priv fn tag_label(t: Tag) -> str { match t { .New => "New", .ThisPc => "This PC", .Router => "Router" } }
+priv fn tag_tint(t: Tag) -> gui.Color { match t { .New => glass.ORANGE, .ThisPc => glass.BLUE, .Router => glass.TEAL } }
+
+/// A device's tags, and how many it has.
+priv fn row_tags(d: net.Device) -> ([Tag; 3], u64) {
+    let out: [Tag; 3] = [.New; 3]
+    let n: u64 = 0
+    if d.is_new { n += 1 }
+    if d.is_self { out[n] = .ThisPc; n += 1 }
+    if d.is_gateway || d.kind == .Router { out[n] = .Router; n += 1 }
+    (out, n)
+}
+
+priv fn port_tag(p: net.OpenPort) -> str {
+    let svc = if p.service.is_empty() { net.ports.name(p.port) ?? "" } else { p.service.clone() }
+    if svc.is_empty() { "${p.port}" } else { service_label(svc) }
+}
+
+/// The name on screen of a service from `net.ports.name`: brands as they write themselves, protocols in capitals.
+priv fn service_label(svc: str) -> str {
+    let named = match svc {
+        "airplay" => "AirPlay"
+        "homekit" => "HomeKit"
+        "iphone-sync" => "iPhone sync"
+        "apple-remote" => "Apple Remote"
+        "apple-push" => "Apple Push"
+        "cast" => "Cast"
+        "androidtv" | "androidtv-pair" => "Android TV"
+        "upnp" | "upnp-host" => "UPnP"
+        "sonos" => "Sonos"
+        "plex" => "Plex"
+        "plex-dlna" => "Plex DLNA"
+        "roku" => "Roku"
+        "spotify" => "Spotify"
+        "steam" => "Steam"
+        "xbox" => "Xbox"
+        "minecraft" => "Minecraft"
+        "battle.net" => "Battle.net"
+        "home-assistant" => "Home Assistant"
+        "node-red" => "Node-RED"
+        "synology-drive" => "Synology Drive"
+        "dsm-https" => "Synology DSM"
+        "teamviewer" => "TeamViewer"
+        "tailscale" => "Tailscale"
+        "zerotier" => "ZeroTier"
+        "wireguard" => "WireGuard"
+        "openvpn" => "OpenVPN"
+        "syncthing" => "Syncthing"
+        "samsung-tv" => "Samsung TV"
+        "tp-link" => "TP-Link"
+        "ubiquiti" => "Ubiquiti"
+        "tuya" => "Tuya"
+        "yeelight" => "Yeelight"
+        "dahua" => "Dahua"
+        "onvif" => "ONVIF"
+        "jetdirect" => "JetDirect"
+        "bittorrent" => "BitTorrent"
+        "transmission" => "Transmission"
+        "deluge" => "Deluge"
+        "dropbox" => "Dropbox"
+        "docker" | "docker-tls" => "Docker"
+        "kubernetes" => "Kubernetes"
+        "elasticsearch" => "Elasticsearch"
+        "influxdb" => "InfluxDB"
+        "mongodb" => "MongoDB"
+        "mysql" => "MySQL"
+        "mssql" => "SQL Server"
+        "postgres" => "PostgreSQL"
+        "redis" => "Redis"
+        "memcached" => "Memcached"
+        "cockpit" => "Cockpit"
+        "webmin" => "Webmin"
+        "winbox" => "WinBox"
+        "winrm" | "winrm-tls" => "WinRM"
+        "ps-remote" => "PS Remoting"
+        "ms-teams" => "Teams"
+        "zoom" => "Zoom"
+        "vmware" => "VMware"
+        "netbios" | "netbios-ns" | "netbios-dgm" => "NetBIOS"
+        "intel-amt" | "intel-amt-tls" => "Intel AMT"
+        "http-alt" | "http-dev" => "HTTP"
+        "https-alt" => "HTTPS"
+        "rtsp-alt" => "RTSP"
+        "vnc-http" => "VNC"
+        "coap" => "CoAP"
+        "tr-069" => "TR-069"
+        "wmp-http" => "Media Player"
+        "delivery-opt" => "Delivery Opt."
+        _ => ""
+    }
+    if !named.is_empty() { return named }
+    // Short pieces are acronyms ("dns-tls" is "DNS TLS"), longer ones are words ("kerberos").
+    let parts: Vec<str> = []
+    for t in svc.split("-") {
+        let word = t == "telnet" || t == "syslog" || t == "rsync" || t == "proxy" || t == "cluster"
+        parts.push(if !t.is_empty() && t.len() <= 6 && !word { std.text.ascii_upper_str(t) } else { capitalize(t) })
+    }
+    std.text.join(parts, " ")
+}
+
+/// Services that devices tell about themselves (mDNS). The ones with "" say nothing to a user.
+priv const KNOWN: [(str, str); 34] = [
+    ("_airplay._tcp", "AirPlay")
+    ("_raop._tcp", "AirPlay audio")
+    ("_googlecast._tcp", "Google Cast")
+    ("_ipp._tcp", "Printing (IPP)")
+    ("_ipps._tcp", "Printing (IPPS)")
+    ("_printer._tcp", "Printing (LPD)")
+    ("_pdl-datastream._tcp", "Printing (raw)")
+    ("_uscan._tcp", "Scanning")
+    ("_scanner._tcp", "Scanning")
+    ("_smb._tcp", "File sharing")
+    ("_afpovertcp._tcp", "File sharing (AFP)")
+    ("_nfs._tcp", "NFS")
+    ("_adisk._tcp", "Time Machine")
+    ("_ssh._tcp", "SSH")
+    ("_sftp-ssh._tcp", "SFTP")
+    ("_rfb._tcp", "Screen sharing")
+    ("_http._tcp", "Web page")
+    ("_https._tcp", "Web page")
+    ("_companion-link._tcp", "Apple Continuity")
+    ("_apple-mobdev2._tcp", "Apple device sync")
+    ("_rdlink._tcp", "Apple remote")
+    ("_hap._tcp", "HomeKit")
+    ("_homekit._tcp", "HomeKit")
+    ("_matter._tcp", "Matter")
+    ("_matterc._udp", "Matter")
+    ("_spotify-connect._tcp", "Spotify Connect")
+    ("_sonos._tcp", "Sonos")
+    ("_amzn-wplay._tcp", "Fire TV")
+    ("_androidtvremote2._tcp", "Android TV")
+    ("_mqtt._tcp", "MQTT")
+    ("_daap._tcp", "Music sharing")
+    ("_workstation._tcp", "Workstation")
+    ("_sleep-proxy._udp", "Sleep proxy")
+    ("_device-info._tcp", "")
+]
+
+/// Friendly names for what a device advertises, each once.
+pub fn service_names(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in raw {
+        let key = std.text.lower(util.trim_end_matches(util.trim_end_matches(util.trim(s), "."), ".local"))
+        let name = service_name(s, key)
+        if !name.is_empty() && !out.any({ o => std.text.eq_ignore_ascii_case(o, name) }) { out.push(move name) }
+    }
+    out
+}
+
+priv fn service_name(raw: str, key: str) -> str {
+    for k in KNOWN { if k.0 == key { return k.1.clone() } }
+    if key.starts_with("urn:") { return upnp_type(raw) ?? "" }
+    let from: u64 = 0
+    while from < key.len() && key.byte(from) == '_' { from += 1 }
+    util.trim_end_matches(util.trim_end_matches(key[from..], "._tcp"), "._udp")
+}
+
+/// "urn:schemas-upnp-org:device:MediaRenderer:1" -> "Media renderer".
+priv fn upnp_type(urn: str) -> Option<str> {
+    let parts = urn.split(":")
+    for i in 0..parts.len() {
+        if parts[i] != "device" && parts[i] != "service" { continue }
+        if i + 1 >= parts.len() { return .None }
+        return match parts[i + 1] {
+            "MediaRenderer" => .Some("Media renderer")
+            "MediaServer" => .Some("Media server")
+            "InternetGatewayDevice" | "WANDevice" | "WANConnectionDevice" => .Some("Internet gateway")
+            "ZonePlayer" => .Some("Sonos player")
+            "dial" => .Some("DIAL casting")
+            "Basic" => .None
+            _ => .Some(parts[i + 1].clone())
+        }
+    }
+    .None
+}
+
+/// Where a device has a web page.
+@derive(Copy)
+priv struct Web { port: u16, secure: bool }
+
+/// https on 443, then http on 80, then 8443 and 8080, then any other. Only addresses of the local network.
+priv fn web_of(d: net.Device) -> Option<Web> {
+    if !(net.is_private(d.ip) || net.is_link_local(d.ip)) { return .None }
+    let best: Option<Web> = .None
+    let rank: u64 = 9
+    for p in d.ports {
+        let secure = p.port == 443 || p.port == 8443 || p.service == "https"
+        if !secure && p.port != 80 && p.port != 8080 && p.service != "http" { continue }
+        let r: u64 = match p.port { 443 => 0, 80 => 1, 8443 => 2, 8080 => 3, _ => 4 }
+        if r < rank { rank = r; best = .Some(Web { port: p.port, secure }) }
+    }
+    best
+}
+
+priv fn url_of(ip: std.sys.Ipv4Addr, w: Web) -> str {
+    let scheme = if w.secure { "https" } else { "http" }
+    if w.port == (if w.secure { 443u16 } else { 80 }) { "$scheme://${ip.text()}/" } else { "$scheme://${ip.text()}:${w.port}/" }
+}
+
+/// The address of the device's web page, if it has one open.
+pub fn web_url(d: net.Device) -> Option<str> { if web_of(d) is .Some(w) { .Some(url_of(d.ip, w)) } else { .None } }

@@ -1,0 +1,473 @@
+/// Tests of `delete.blood`: every guard that keeps a file from being deleted, each with a file that only that
+/// guard can save.
+namespace storage.cleanup
+
+priv fn is_child(real: str, parent: str, name: str) -> bool { is_child_path(units(real), units(parent), units(name)) }
+
+/// A FILE_FULL_DIR_INFO record, padded to 8 bytes.
+priv fn record(last: bool, attrs: u32, ea: u32, name: str, size: u64) -> Vec<u8> {
+    let n = units(name)
+    let size_of = (NAME_AT + n.len() * 2 + 7) / 8 * 8
+    let b: Vec<u8> = Vec.filled(size_of, 0u8)
+    if !last { std.bytes.store_u32_le_slice(mut b, 0, size_of.to_u32()) }
+    std.bytes.store_u64_le_slice(mut b, 24, 7) // written
+    std.bytes.store_u64_le_slice(mut b, 40, size)
+    std.bytes.store_u32_le_slice(mut b, 56, attrs)
+    std.bytes.store_u32_le_slice(mut b, 60, (n.len() * 2).to_u32())
+    std.bytes.store_u32_le_slice(mut b, 64, ea)
+    for i in 0..n.len() { b[NAME_AT + i * 2] = (n[i] & 0xFF).to_u8(); b[NAME_AT + i * 2 + 1] = (n[i] >> 8).to_u8() }
+    b
+}
+
+test "child paths and listings" {
+    let parent = r"\Device\HarddiskVolume3\Windows\Temp\x"
+    assert is_child(r"\Device\HarddiskVolume3\Windows\Temp\x\app.exe", parent, "app.exe")
+    assert is_child(r"\Device\HarddiskVolume3\WINDOWS\temp\X\App.EXE", parent, "app.exe")
+    assert !is_child(r"\Device\HarddiskVolume3\Program Files\SomeApp\app.exe", parent, "app.exe")
+    assert !is_child(r"\Device\HarddiskVolume3\Windows\Temp\x\y\app.exe", parent, "app.exe")
+    assert !is_child(r"\Device\HarddiskVolume3\Windows\Temp\xx\app.exe", parent, "app.exe")
+    assert !is_child(r"\Device\HarddiskVolume3\Windows\Temp\x\app.exe2", parent, "app.exe")
+    assert !is_child(r"\Device\HarddiskVolume3\Windows\Temp\x", parent, "")
+    assert !is_child(r"\a", "", "a")
+    // Only ASCII case is ignored.
+    assert !is_child("\\d\\É", "\\d", "é") && is_child("\\d\\É", "\\D", "É")
+    assert !is_child("\\d\\[", "\\d", "{")
+    // ".", a file, a junction; then a truncated record that must be ignored.
+    let link = os.FILE_ATTRIBUTE_DIRECTORY | os.FILE_ATTRIBUTE_REPARSE_POINT
+    let buf = record(false, os.FILE_ATTRIBUTE_DIRECTORY, 0, ".", 0)
+    buf.append_copy(record(false, 0x20, 99, "cache.bin", 4096))
+    buf.append_copy(record(true, link, 0xA000_0003, "link", 0))
+    let out = Listing {}
+    parse_full_dir(buf, mut out)
+    assert out.entries.len() == 2
+    let e = out.entries[0].entry
+    assert lossy(name_in(out, out.entries[0])) == "cache.bin" && e.size == 4096 && e.written == 7 && e.tag == 0
+    let e = out.entries[1].entry
+    assert lossy(name_in(out, out.entries[1])) == "link" && e.is_link() && e.tag == 0xA000_0003
+    // A record whose name runs past the end of the buffer: stop without reading out of bounds.
+    buf.truncate(buf.len() - 10)
+    let out = Listing {}
+    parse_full_dir(buf, mut out)
+    assert out.entries.len() == 1
+    let none: [u8; 7] = [0; 7]
+    parse_full_dir(none, mut out)
+    assert out.entries.len() == 1
+}
+
+test "only plain names are opened" {
+    provide { std.Unsafe } { provide { os.Host } {
+        for bad in ["", ".", "..", r"a\b", r"..\a", "a/b", "a:b", "file::$$DATA", r"\"] {
+            assert !is_plain_name(units(bad)) && open_in(0, units(bad), 0, 0, 0) == .Err(ERROR_INVALID_NAME)
+        }
+        assert !is_plain_name([0x61, 0, 0x62])
+        assert !is_plain_name(Vec.filled(32_768, 0x61u16)) && is_plain_name(Vec.filled(32_767, 0x61u16))
+        assert is_plain_name(units("...")) && is_plain_name(units(".a")) && is_plain_name(units("a b."))
+    } }
+}
+
+/// Everything in `root` counts as old when the cutoff lies in the future, so only the other guards can save it.
+priv fn delete_all(root: str) -> Tally needs { os.Host } {
+    let t = Tally {}
+    delete_old(root, Scope {}, now_ticks() + DAY, mut t)
+    t
+}
+
+test "delete old is not redirected by a mount point" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // root\x is pinned and listed; then "another process" empties x and makes it a mount point to `outside`.
+        let case = scratch("redirect")?
+        let root = "$case\\item"
+        let x = "$root\\x"
+        let outside = "$case\\outside"
+        std.sys.Fs.make_dir_all("$x\\sub")?
+        std.sys.Fs.make_dir_all("$outside\\sub")?
+        for f in ["victim.txt", "sub\\deep.txt"] {
+            old_file("$x\\$f", 100)?
+            old_file("$outside\\$f", 100)?
+        }
+        old_file("$root\\plain.txt", 100)?
+        let attacked = false
+        let t = Tally {}
+        let w = start_walk(root, Scope {}, now_ticks() + DAY, mut t)
+        while step(mut w, mut t) {
+            if attacked || w.stack.len() != 2 || w.stack[1].name != units("x") { continue }
+            // Removing x's contents works while it is pinned; renaming or deleting x doesn't.
+            unlink("$x\\victim.txt")
+            unlink("$x\\sub\\deep.txt")
+            unlink("$x\\sub")
+            assert os.Kernel.move_file(os.wide(x), os.wide("$root\\x2"), 0) == 0
+            assert open_path(x, DELETE) is .None
+            set_mount_point(x, outside)
+            // The attack is real: opening x\victim.txt by path now reaches outside\victim.txt.
+            assert lands_at("$x\\victim.txt").ends_with(r"\outside\victim.txt")
+            attacked = true
+        }
+        assert attacked
+        // The file and the subfolder listed in x were both refused.
+        assert t.redirected == 2
+        assert exists("$outside\\victim.txt") && exists("$outside\\sub\\deep.txt")
+        // Ordinary old files are still deleted.
+        assert !exists("$root\\plain.txt") && t.deleted == 1
+        unlink(x) // the junction only
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+test "pinned lookups stay in the pinned folder" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("pinned")?
+        let x = "$case\\x"
+        let outside = "$case\\outside"
+        std.sys.Fs.make_dir_all(x)?
+        std.sys.Fs.make_dir_all("$outside\\sub")?
+        old_file("$x\\victim.txt", 10)?
+        old_file("$outside\\victim.txt", 10)?
+        let victim = units("victim.txt")
+        let h = pin_dir(storage.actions.long_path(case)).ok() ?? 0
+        assert h != 0
+        let top = Pinned { h, real: real_path(h) ?? [] }
+        let .Ok(xp) = pin_child(top, units("x")) else { assert false; return }
+        let buffer: Vec<u8> = Vec.filled(LISTING_BYTES, 0u8)
+        let .Ok(list) = read_pinned(xp.h, mut buffer) else { assert false; return }
+        assert [lossy(name_in(list, e)) for e in list.entries] == ["victim.txt"]
+        // Entries open fine before the attack, and are recognized as x's own.
+        let h = open_in(xp.h, victim, FILE_READ_ATTRIBUTES, os.FILE_SHARE_READ, 0).ok() ?? 0
+        assert h != 0 && is_entry_of(h, xp, victim) && !is_entry_of(h, top, victim)
+        close(h)
+        assert open_in(xp.h, units(r"..\outside\victim.txt"), FILE_READ_ATTRIBUTES, 0, 0) == .Err(123)
+        unlink("$x\\victim.txt")
+        set_mount_point(x, outside)
+        assert lands_at("$x\\victim.txt").ends_with(r"\outside\victim.txt")
+        if open_in(xp.h, victim, FILE_READ_ATTRIBUTES, os.FILE_SHARE_READ, 0) is .Ok(h) {
+            // A redirected open must not pass the check.
+            assert !is_entry_of(h, xp, victim)
+            close(h)
+        }
+        // The second guard: a handle that did go through the link (opened by path here) fails the check, and the
+        // file it holds is not deleted.
+        let h = open_path("$x\\victim.txt", DELETE | FILE_READ_ATTRIBUTES) ?? 0
+        assert h != 0 && !is_entry_of(h, xp, victim)
+        let t = Tally {}
+        delete_open_file(h, xp, victim, now_ticks() + DAY, mut t)
+        close(h)
+        assert t == Tally { redirected: 1 } && exists("$outside\\victim.txt")
+        assert pin_child(xp, units("sub")) is .Err(_)
+        // x itself is now a link: removing it through its parent's pin is refused too.
+        close(xp.h)
+        assert pin_child(top, units("x")) is .Err(e) && e == IS_LINK
+        let t = Tally {}
+        remove_dir(top, units("x"), units(x), now_ticks() + DAY, mut t)
+        assert t == Tally {} && exists(x) && exists("$outside\\sub")
+        close(top.h)
+        unlink(x)
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// A file goes only when it was created, written and read more than a day ago: any one of them saves it.
+test "age limits" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("age")?
+        let cutoff = now_ticks() - DAY
+        let old = cutoff - 1
+        let names = ["created", "accessed", "written", "all", "at the limit", "just past it"]
+        for n in names { new_file("$case\\$n", 10)? }
+        // The access time is set last of all: something may read a new file at any moment, which only makes it newer.
+        set_times("$case\\created", cutoff + 1, old, old)
+        set_times("$case\\accessed", old, cutoff + 1, old)
+        set_times("$case\\written", old, old, cutoff + 1)
+        set_times("$case\\at the limit", cutoff, cutoff, cutoff)
+        age("$case\\all")
+        keep_old(["$case\\all"])
+        set_times("$case\\just past it", old, old, old)
+        let t = Tally {}
+        delete_old(case, Scope {}, cutoff, mut t)
+        assert t == Tally { freed: 20, deleted: 2, recent: 4 }
+        assert [n.clone() for n in names if exists("$case\\$n")] == ["created", "accessed", "written", "at the limit"]
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Listed as old, but used before its turn came: it stays.
+test "a file used since it was listed" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("touched")?
+        old_file("$case\\a.txt", 10)?
+        keep_old(["$case\\a.txt"])
+        let cutoff = now_ticks() - DAY
+        let t = Tally {}
+        let w = start_walk(case, Scope {}, cutoff, mut t)
+        assert w.stack[0].list.entries.len() == 1 && w.stack[0].list.entries[0].entry.newest() < cutoff
+        set_times("$case\\a.txt", cutoff - DAY, now_ticks(), cutoff - DAY)
+        while step(mut w, mut t) {}
+        assert t == Tally { recent: 1 } && exists("$case\\a.txt")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Any app that has a file open keeps it, also one that would let others delete it.
+test "files in use" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("in-use")?
+        std.sys.Fs.make_dir_all("$case\\sub")?
+        for f in ["open.txt", "sub\\open.txt", "closed.txt"] { old_file("$case\\$f", 10)? }
+        let a = open_path("$case\\open.txt", os.GENERIC_READ) ?? 0
+        let b = open_path("$case\\sub\\open.txt", os.GENERIC_READ) ?? 0
+        assert a != 0 && b != 0
+        assert delete_all(case) == Tally { freed: 10, deleted: 1, in_use: 2 }
+        assert exists("$case\\open.txt") && exists("$case\\sub\\open.txt") && !exists("$case\\closed.txt")
+        close(a)
+        close(b)
+        assert delete_all(case) == Tally { freed: 20, deleted: 2, dirs_removed: 1 }
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// What Windows doesn't let us open is counted and named, and the user learns what would help.
+test "access denied" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("denied")?
+        old_file("$case\\a.txt", 10)?
+        keep_old(["$case\\a.txt"])
+        // A file that is about to be deleted denies every open. This one gets its life back below.
+        let h = open_path("$case\\a.txt", DELETE) ?? 0
+        let at = os.alloc(8)
+        os.store_u32(at, 1)
+        assert h != 0 && set_info(h, FILE_DISPOSITION_INFO, at, 1) == 0
+        let item = cleaner(case)
+        assert delete_old_item(item) == .Ok((0, "Nothing to remove right now · 1 item couldn't be accessed"))
+        item.needs_admin = true
+        let plain: Result<(u64, str), str> = .Ok((0, "Nothing to remove right now · 1 item couldn't be accessed"))
+        let words: Result<(u64, str), str> = .Err("Needs administrator rights. Restart ${brand.NAME} as administrator to clean this.")
+        assert delete_old_item(item) == (if win.is_admin() { plain } else { words })
+        os.store_u32(at, 0)
+        assert set_info(h, FILE_DISPOSITION_INFO, at, 1) == 0
+        os.free(at)
+        close(h)
+        assert exists("$case\\a.txt")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Links inside an item's folder stay, and so does everything they lead to.
+test "links are left alone" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("links")?
+        for d in ["item\\sub\\link", "outside\\deep"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        old_file("$case\\outside\\a.txt", 10)?
+        old_file("$case\\outside\\deep\\b.txt", 10)?
+        set_mount_point("$case\\item\\sub\\link", "$case\\outside")
+        assert delete_all("$case\\item") == Tally { links: 1 }
+        assert exists("$case\\item\\sub\\link") && exists("$case\\outside\\a.txt") && exists("$case\\outside\\deep\\b.txt")
+        // Neither a link nor a file is pinned as a folder.
+        assert pin_dir(storage.actions.long_path("$case\\item\\sub\\link")) == .Err(IS_LINK)
+        assert pin_dir(storage.actions.long_path("$case\\outside\\a.txt")) == .Err(IS_LINK)
+        unlink("$case\\item\\sub\\link")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Files that stand for something elsewhere (symlinks, cloud placeholders, dedup files) stay, also when they
+/// became that after they were listed.
+test "reparse points are left alone" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("reparse")?
+        for f in ["cloud.bin", "later.bin"] { old_file("$case\\$f", 10)? }
+        tag_file("$case\\cloud.bin")
+        age("$case\\cloud.bin")
+        // Counted for a review, but not as something that can be freed.
+        let cutoff = now_ticks() + DAY
+        assert walk_size(case, Scope {}, false, .None, os.Flag.new()) == (20, 2)
+        assert walk_size(case, Scope {}, false, .Some(cutoff), os.Flag.new()) == (10, 1)
+        let t = Tally {}
+        let w = start_walk(case, Scope {}, cutoff, mut t)
+        tag_file("$case\\later.bin")
+        while step(mut w, mut t) {}
+        assert t == Tally { links: 2 } && exists("$case\\cloud.bin") && exists("$case\\later.bin")
+        unlink("$case\\cloud.bin")
+        unlink("$case\\later.bin")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// The protection rules have the last word about a path, whatever else speaks for deleting it.
+test "protected paths" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("protected")?
+        std.sys.Fs.make_dir_all("$case\\sub")?
+        old_file("$case\\a.txt", 10)?
+        let t = Tally {}
+        let cutoff = now_ticks() + DAY
+        let w = start_walk(case, Scope {}, cutoff, mut t)
+        // The folder that is open is still the test's own; only its path, which nothing is opened by, says otherwise.
+        w.stack[0].path = units(r"\\?\C:\Windows\System32")
+        let i = w.stack[0].list.entries.find_index({ e => !e.entry.is_dir() }) ?? 9
+        delete_file(w.stack[0], w.stack[0].list.entries[i], cutoff, mut t)
+        assert t == Tally { protected: 1 } && exists("$case\\a.txt")
+        remove_dir(w.stack[0].dir, units("sub"), units(r"\\?\C:\Windows\System32\sub"), cutoff, mut t)
+        assert t == Tally { protected: 1 } && exists("$case\\sub")
+        close(w.stack[0].dir.h)
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Empty subfolders go when they too are a day old; the root and anything that still holds something stay.
+test "emptied folders" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("folders")?
+        for d in ["old\\inner", "new", "holds", "changed"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        let files = ["$case\\old\\inner\\a.txt", "$case\\new\\b.txt", "$case\\holds\\c.txt"]
+        for f in files { old_file(f, 10)? }
+        new_file("$case\\holds\\kept.txt", 10)?
+        keep_old(files)
+        for d in ["old\\inner", "old", "holds", ""] { age("$case\\$d") }
+        let cutoff = now_ticks() - DAY
+        // Something was in here until just now.
+        set_times("$case\\changed", cutoff - DAY, cutoff - DAY, cutoff + 1)
+        let t = Tally {}
+        delete_old(case, Scope {}, cutoff, mut t)
+        assert t == Tally { freed: 30, deleted: 3, dirs_removed: 2, recent: 1 }
+        assert !exists("$case\\old") && exists("$case\\new") && exists("$case\\changed") && exists("$case\\holds\\kept.txt") && exists(case)
+        // The age is looked at again when it is opened to be removed.
+        let h = pin_dir(storage.actions.long_path(case)).ok() ?? 0
+        let t = Tally {}
+        remove_dir(Pinned { h, real: real_path(h) ?? [] }, units("new"), units("\\\\?\\$case\\new"), cutoff, mut t)
+        close(h)
+        assert h != 0 && t == Tally {} && exists("$case\\new")
+        // A folder that is in use stays, although it is empty.
+        let h = open_path("$case\\new", os.GENERIC_READ) ?? 0
+        assert h != 0 && delete_all(case).dirs_removed == 2
+        close(h)
+        assert exists("$case\\new") && !exists("$case\\holds")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Explorer keeps other things next to its thumbnail caches.
+test "thumbnail caches only" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("thumbs")?
+        std.sys.Fs.make_dir_all("$case\\sub")?
+        let names = ["thumbcache_16.db", "ICONCACHE_32.DB", "other.db", "thumbcache_16.db-wal", "sub\\thumbcache_16.db"]
+        for n in names { old_file("$case\\$n", 10)? }
+        keep_old(["$case\\$n" for n in names])
+        let item = cleaner(case)
+        item.id = "thumbnails"
+        assert measure(item, os.Flag.new()) == (20, 2)
+        assert delete_old_item(item) == .Ok((20, "Freed 20 B"))
+        assert [n.clone() for n in names if exists("$case\\$n")] == ["other.db", "thumbcache_16.db-wal", "sub\\thumbcache_16.db"]
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// The data of a file with a second name is still there afterwards: that frees nothing.
+test "hard links free nothing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("hard-links")?
+        std.sys.Fs.make_dir_all("$case\\item")?
+        old_file("$case\\other name.bin", 100)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$case\\other name.bin"), std.path.OsPath.from_str("$case\\item\\a.bin"))?
+        assert delete_all("$case\\item") == Tally { deleted: 1 }
+        assert !exists("$case\\item\\a.bin") && exists("$case\\other name.bin")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Read-only files are deleted too. On file systems that only know the old way, the attribute goes first, and
+/// comes back if the file can't be deleted.
+test "read-only files" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("read-only")?
+        for d in ["a", "full"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        for n in ["a\\new way", "old way", "full\\x"] { old_file("$case\\$n", 10)? }
+        let access = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+        for n in ["a\\new way", "old way", "full"] {
+            let h = open_path("$case\\$n", access) ?? 0
+            assert h != 0
+            set_attributes(h, FILE_ATTRIBUTE_READONLY)
+            close(h)
+        }
+        assert delete_all("$case\\a") == Tally { freed: 10, deleted: 1 }
+        let h = open_path("$case\\old way", access) ?? 0
+        assert h != 0 && mark_delete_classic(h, FILE_ATTRIBUTE_READONLY) == 0
+        close(h)
+        assert !exists("$case\\old way")
+        // A folder that isn't empty can't be deleted (ERROR_DIR_NOT_EMPTY).
+        let h = open_path("$case\\full", access) ?? 0
+        assert h != 0 && mark_delete_classic(h, FILE_ATTRIBUTE_READONLY) == 145
+        assert (attributes("$case\\full") ?? 0) & FILE_ATTRIBUTE_READONLY != 0
+        set_attributes(h, 0)
+        close(h)
+        assert exists("$case\\full\\x")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Names that a path can't say ("dot." is "dot" to Win32) are still the entries they are listed as.
+test "names Win32 would change" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("names")?
+        old_file("$case\\dot", 10)?
+        let long = "\\\\?\\$case\\dot."
+        let h = os.Kernel.create_file(os.wide(long), os.GENERIC_WRITE, 0, .None, 1, 0, 0) // CREATE_NEW
+        assert h != os.INVALID_HANDLE
+        close(h)
+        // The one that is to stay is in use.
+        let kept = open_path("$case\\dot", os.GENERIC_READ) ?? 0
+        assert kept != 0 && delete_all(case) == Tally { deleted: 1, in_use: 1 }
+        close(kept)
+        assert exists("$case\\dot") && os.Kernel.file_attributes(os.wide(long)) == os.INVALID_FILE_ATTRIBUTES
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Folders nested deeper than `MAX_DEPTH` are neither counted nor cleaned.
+test "depth limit" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("depth")?
+        // Each folder is made inside the one before: such a path is too long for most programs.
+        let deep = "\\\\?\\$case\\item"
+        std.sys.Fs.make_dir_all("$case\\item")?
+        for level in 1..MAX_DEPTH + 2 {
+            deep.push("\\d")
+            assert make_folder(deep)
+            if level >= MAX_DEPTH { write_deep("$deep\\f") }
+        }
+        // The root is at depth 1, so the folder at depth MAX_DEPTH + 1 is the last one entered.
+        let root = "$case\\item"
+        assert walk_size(root, Scope {}, false, .Some(now_ticks() + DAY), os.Flag.new()) == (1, 1)
+        assert walk_size(root, Scope {}, false, .None, os.Flag.new()) == (2, 2)
+        let t = Tally {}
+        delete_old(root, Scope {}, now_ticks() + DAY, mut t)
+        assert t == Tally { freed: 1, deleted: 1 }
+        assert walk_size(root, Scope {}, false, .None, os.Flag.new()) == (1, 1)
+        // Take it apart from the bottom up.
+        unlink("$deep\\f")
+        for _i in 1..MAX_DEPTH + 2 {
+            unlink(deep)
+            deep = deep[0..deep.len() - 2].clone()
+        }
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Makes a folder whatever the length of its path.
+priv fn make_folder(path: str) -> bool needs { os.Host } {
+    let kernel = os.Kernel.load_library(os.wide("kernel32.dll"), 0, 0x800)
+    let at = os.pin_wide(path)
+    let ok = os.Call.c2(os.addr(os.Kernel.proc_address(kernel, c"CreateDirectoryW")), at, 0).to_i32() != 0
+    os.free(at)
+    ok
+}
+
+/// A file of one byte.
+priv fn write_deep(path: str) needs { os.Host } {
+    let h = os.Kernel.create_file(os.wide(path), os.GENERIC_WRITE, 0, .None, 1, 0, 0)
+    assert h != os.INVALID_HANDLE
+    // FILE_END_OF_FILE_INFO
+    let at = os.alloc(8)
+    os.store_u64(at, 1)
+    assert set_info(h, 6, at, 8) == 0
+    os.free(at)
+    close(h)
+}

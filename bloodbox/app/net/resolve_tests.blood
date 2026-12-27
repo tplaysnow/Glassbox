@@ -1,0 +1,70 @@
+namespace net.resolve
+
+fn ip(s: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(s) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+test "reverse names: the question" {
+    assert arpa(ip("192.0.2.17")) == "17.2.0.192.in-addr.arpa"
+    assert arpa(ip("2001:db8::567:89ab")) == "b.a.9.8.7.6.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+}
+
+test "reverse names: what is worth asking" {
+    for s in ["127.0.0.1", "0.0.0.0", "224.0.0.251", "255.255.255.255", "::1", "::", "ff02::1", "fe80::1"] { assert !resolvable(ip(s)) }
+    for s in ["192.0.2.1", "192.168.1.1", "2001:db8::1", "fd00::1"] { assert resolvable(ip(s)) }
+    assert local_net(ip("10.0.0.1")) && local_net(ip("169.254.1.1")) && local_net(ip("fd00::1")) && !local_net(ip("192.0.2.1")) && !local_net(ip("2001:db8::1"))
+}
+
+test "reverse names: what counts as one" {
+    assert clean(" printer.lan.. ") == .Some("printer.lan") && clean("") is .None && clean(".") is .None && clean("192.0.2.1") is .None
+    assert clean("\u{a0}printer.\u{3000}") == .Some("printer") && clean("\u{3000}") is .None
+}
+
+test "reverse names: the queue and the cache" {
+    let s = Inner {}
+    let t = os.Instant { ns: 1_000_000_000_000 }
+    let _ = s.ask(ip("192.0.2.9"), t)
+    let i = s.ask(ip("192.0.2.1"), t)
+    assert i == 0 && s.queue.len() == 2 && s.cache.len() == 2
+    // Already asked for.
+    let _ = s.ask(ip("192.0.2.1"), t)
+    assert s.queue.len() == 2
+    assert s.land(ip("192.0.2.1"), .Ok(.Some("one.example")), t)
+    assert !s.land(ip("192.0.2.1"), .Ok(.Some("one.example")), t)
+    s.queue.clear()
+    let _ = s.ask(ip("192.0.2.1"), t.plus(599.0))
+    assert s.queue.is_empty()
+    // Old: asked again, and it keeps showing. A failure doesn't take it away; "no name" does.
+    let _ = s.ask(ip("192.0.2.1"), t.plus(601.0))
+    assert s.queue.len() == 1 && s.cache[0].name == .Some("one.example")
+    assert !s.land(ip("192.0.2.1"), .Err(9002), t.plus(601.0)) && s.cache[0].name == .Some("one.example")
+    assert !s.land(ip("192.0.2.1"), .Ok(.None), t.plus(601.0)) && s.cache[0].name is .None
+    assert s.cache[0].expires == t.plus(601.0).plus(120.0)
+}
+
+test "reverse names: a full queue drops the oldest" {
+    let s = Inner {}
+    let t = os.Instant { ns: 0 }
+    for i in 0..513u32 { let _ = s.ask(.V4(std.sys.Ipv4Addr.from_bits(0xC000_0200 + i)), t) }
+    assert s.queue.len() == 512 && s.queue[0] == .V4(std.sys.Ipv4Addr.from_bits(0xC000_0201))
+    assert !s.cache[0].queued && s.cache[1].queued
+}
+
+test "reverse names: a thousand addresses need four threads" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let r = Resolver.new(net.NetHub.new(os.Waker.none()))
+        let start = os.now()
+        for round in 0..10u32 {
+            // This PC's own addresses have no names worth asking for, so nobody is asked.
+            with(r) { mut s => for i in 0..100u32 { let _ = s.ask(.V4(std.sys.Ipv4Addr.from_bits(0x7F00_0001 + round * 100 + i)), start) } }
+            r.staff()
+            // Asking again meanwhile adds nobody.
+            r.staff()
+            assert with(r, { mut s => s.workers }) <= MAX_WORKERS
+            while with(r, { mut s => s.workers }) > 0 && start.elapsed() < 20.0 { os.sleep_ms(1) }
+        }
+        assert with(r, { mut s => s.queue.is_empty() && s.cache.len() == 1000 && !s.cache.any({ e => e.queued }) })
+        os.sleep_ms(50)
+        let n = os.resting<net.Job>(r.hub.crew)
+        // A worker may still be on its way to rest when the next round begins.
+        assert n >= 1 && n <= 2 * MAX_WORKERS
+    } }
+}

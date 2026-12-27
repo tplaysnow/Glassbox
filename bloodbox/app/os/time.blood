@@ -1,0 +1,25 @@
+/// Clocks. Times that measure (ages, deadlines) are `Instant`s; dates are unix seconds.
+namespace os
+
+/// A moment on the clock that never jumps.
+@derive(Copy, Eq, Ord, Show)
+pub struct Instant { pub ns: u64 }
+
+pub fn now() -> Instant needs { std.sys.Clock } { Instant { ns: std.sys.Clock.now() } }
+
+/// Seconds from `t` until now.
+pub fn Instant.elapsed(t: Instant) -> f64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(t.ns).to_f64() / 1.0e9 }
+
+/// Seconds from `earlier` to `t`, or 0 when `earlier` is later.
+pub fn Instant.since(t: Instant, earlier: Instant) -> f64 { t.ns.saturating_sub(earlier.ns).to_f64() / 1.0e9 }
+
+/// `secs` after `t`.
+pub fn Instant.plus(t: Instant, secs: f64) -> Instant { Instant { ns: t.ns + (std.f64.max(secs, 0.0) * 1.0e9).to_u64() } }
+
+/// Seconds since 1970, UTC.
+pub fn unix_now() -> u64 needs { std.sys.Clock } { (std.num.max(std.time.wall_ns(), 0) / 1_000_000_000).to_u64() }
+
+/// Milliseconds since 1970, UTC.
+pub fn unix_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.time.wall_ns(), 0) / 1_000_000).to_u64() }
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms.to_i64())) }

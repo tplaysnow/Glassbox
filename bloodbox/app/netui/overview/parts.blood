@@ -1,0 +1,138 @@
+/// Building blocks that the Overview and Interfaces pages share. Port of the first part of src/netui/overview.rs.
+namespace netui.overview
+
+/// Text on up to `rows` rows that break between words (`glass.wrapped` also breaks inside them), ending in "…" if
+/// there is more.
+pub fn wrap(mut ui: gui.Ui, text: str, max_w: f32, font: gui.Font, color: gui.Color, rows: u64) -> gui.Galley { ui.rows_within(text, std.f32.max(max_w, 8.0), rows, font, color) }
+
+/// The accent of a link.
+pub fn link_color(kind: net.LinkKind) -> gui.Color {
+    match kind {
+        .Ethernet => glass.BLUE
+        .WiFi => glass.TEAL
+        .Cellular => glass.GREEN
+        .Vpn => glass.PURPLE
+        .Virtual => gui.rgb(94, 92, 230)
+        .Bluetooth => gui.rgb(64, 156, 255)
+        .Loopback | .Other => gui.rgb(142, 142, 160)
+    }
+}
+
+/// Four rising bars, lit by the signal's quality (0 to 100).
+pub fn signal_bars(mut ui: gui.Ui, r: gui.Rect, quality: u8, color: gui.Color) {
+    let lit: u64 = if quality >= 75 { 4 } else if quality >= 50 { 3 } else if quality >= 25 { 2 } else if quality >= 1 { 1 } else { 0 }
+    let gap = std.f32.max(r.width() * 0.12, 1.5)
+    let w = (r.width() - gap * 3.0) / 4.0
+    let radius = std.f32.min(w * 0.4, 2.5)
+    for i in 0..4u64 {
+        let h = r.height() * (0.34 + 0.22 * i.to_f32())
+        let x = r.left() + i.to_f32() * (w + gap)
+        let b = gui.ltrb(x, r.bottom() - h, x + w, r.bottom())
+        if i < lit {
+            glass.glow(mut ui, b, radius + 1.0, glass.rgba(color, 80), 9.0)
+            glass.gradient_rrect(mut ui, b, radius, glass.lerp_color(color, gui.WHITE, 0.4), glass.rgba(color, 225))
+        } else { ui.rect(b, radius, glass.white(28)) }
+    }
+}
+
+/// A link's glyph in a round glass badge of its colour.
+pub fn badge(mut ui: gui.Ui, c: gui.Pos2, d: f32, kind: net.LinkKind, lit: bool) {
+    let color = link_color(kind)
+    let r = gui.rect_around(c, d, d)
+    if lit { glass.glow(mut ui, r, d / 2.0, glass.rgba(color, 46), 14.0) }
+    glass.capsule(mut ui, r, 0.0, .Some((color, if lit { 0.34 } else { 0.08 })))
+    netui.glyphs.link(mut ui, c, d * 0.56, kind, if lit { glass.TEXT } else { glass.text2() })
+}
+
+/// A small glowing dot of a legend, as on the cards of the Processes tab.
+pub fn legend_dot(mut ui: gui.Ui, c: gui.Pos2, accent: gui.Color) {
+    glass.glow(mut ui, gui.rect_around(c, 8.0, 8.0), 4.0, glass.rgba(accent, 170), 10.0)
+    ui.disc(c, 3.5, glass.lerp_color(accent, gui.WHITE, 0.25))
+}
+
+/// Text that is copied when it is clicked: under the pointer it gets a soft plate. True when it is clicked.
+pub fn copyable(mut ui: gui.Ui, id: gui.Id, at: gui.Pos2, align: gui.Align2, text: str, font: gui.Font, color: gui.Color, max_w: f32) -> bool {
+    let g = glass.elided(mut ui, text, max_w, font, color)
+    let r = align.anchor(at, g.size().x, g.size().y)
+    let hit = r.expand2(5.0, 2.0)
+    let resp = ui.interact(hit, id, .Click)
+    if resp.hovered {
+        ui.rect(hit, 6.0, glass.white(14))
+        ui.set_cursor(.Copy)
+    }
+    ui.galley(r.min, g)
+    resp.clicked
+}
+
+/// Something for the clipboard, and what to say about it.
+pub struct Copied { pub text: str, pub toast: str }
+
+/// Puts it on the clipboard, if there is something.
+pub fn copy(mut ui: gui.Ui, mut cx: pages.Cx, copied: Option<Copied>) {
+    if copied is .Some(c) {
+        ui.copy_text(c.text)
+        cx.toast(c.toast, false)
+    }
+}
+
+/// Rows of what something is and its value, under the title `section` unless it is "". A click on a value that can be
+/// copied sets `copied`.
+pub fn kv_column(mut ui: gui.Ui, r: gui.Rect, section: str, rows: [Kv], mut copied: Option<Copied>) {
+    ui.begin_scope(r)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    if !section.is_empty() {
+        netui.widgets.section(mut ui, r.width(), section)
+        ui.add_space(2.0)
+    }
+    for row in rows {
+        let (_, clicked) = netui.widgets.kv(mut ui, r.width(), row.key, row.value, row.copy.is_some())
+        if clicked && row.copy is .Some(text) { copied = .Some(Copied { text: text.clone(), toast: "${row.key} copied" }) }
+    }
+    let _ = ui.end_scope()
+}
+
+/// A graph of values with gaps: where there was no answer (NaN) the line breaks, and a small red dot marks it below.
+pub fn spark_gaps(mut ui: gui.Ui, r: gui.Rect, values: [f32], max: f32, cap: u64, color: gui.Color) {
+    let n = values.len()
+    if n == 0 || !r.is_positive() { return }
+    let dx = r.width() / (std.num.max(cap, 2) - 1).to_f32()
+    let i: u64 = 0
+    while i < n {
+        if !std.f32.is_finite(values[i]) {
+            let x = r.right() - (n - 1 - i).to_f32() * dx
+            if x >= r.left() - 0.5 { ui.disc(gui.pos2(x, r.bottom() - 1.0), 1.8, glass.rgba(glass.RED, 220)) }
+            i += 1
+            continue
+        }
+        let from = i
+        while i < n && std.f32.is_finite(values[i]) { i += 1 }
+        let end = r.right() - (n - i).to_f32() * dx
+        if i - from < 2 {
+            let y = r.bottom() - std.f32.clamp(values[from] / std.f32.max(max, 1.0e-6), 0.0, 1.0) * r.height()
+            ui.disc(gui.pos2(end, y), 1.8, glass.lerp_color(color, gui.WHITE, 0.35))
+        } else if i == n { glass.sparkline(mut ui, r, values[from..i], max, cap, color) } else { spark_run(mut ui, r, values[from..i], end, dx, max, color) }
+    }
+}
+
+/// A stretch before a gap: it looks like `glass.sparkline`, without the bright head.
+priv fn spark_run(mut ui: gui.Ui, r: gui.Rect, values: [f32], end: f32, dx: f32, max: f32, color: gui.Color) {
+    let top = std.f32.max(max, 1.0e-6)
+    let n = values.len()
+    let points = ui.take_points()
+    for i in 0..n { points.push(gui.pos2(end - (n - 1 - i).to_f32() * dx, r.bottom() - std.f32.clamp(values[i] / top, 0.0, 1.0) * r.height())) }
+    ui.begin_mesh()
+    for p in points {
+        let lift = (r.bottom() - p.y) / r.height()
+        ui.vertex(p, glass.rgba(color, (60.0 + 90.0 * lift).to_u8()))
+        ui.vertex(gui.pos2(p.x, r.bottom()), gui.CLEAR)
+    }
+    for i in 0..n.to_u32() - 1 {
+        ui.triangle(2 * i, 2 * i + 1, 2 * i + 2)
+        ui.triangle(2 * i + 1, 2 * i + 3, 2 * i + 2)
+    }
+    ui.end_mesh()
+    ui.line(points, gui.stroke(10.0, glass.rgba(color, 22)))
+    ui.line(points, gui.stroke(5.0, glass.rgba(color, 52)))
+    ui.line(points, gui.stroke(1.8, glass.lerp_color(color, gui.WHITE, 0.35)))
+    ui.give_points(move points)
+}

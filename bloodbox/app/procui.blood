@@ -1,0 +1,335 @@
+/// The Processes tab: the five stat cards, the toolbar, the table and the details beside it. Port of the parts of
+/// src/app.rs that draw it. The window (`shell`) calls these functions in the order Rust's `update` does.
+///
+/// Snapshots come from the sampler once a second and go back to it when the next one replaces them, so a routine
+/// sample moves a few numbers and hardly touches the heap. Between samples nothing is worked out again.
+namespace procui
+
+/// Samples in a graph.
+priv const HIST: u64 = 90
+
+/// A process's CPU use, in a ring that all processes write at the same place: sample `k` is at `k % HIST`.
+@derive(Copy)
+priv struct Past { n: u32 = 0, cpu: [f32; 90] = [0.0; 90] }
+
+/// What the rows were built from.
+priv struct RowsKey { sample: u64 = 0, order: Order = Order {}, folds: u64 = 0, search: str = "" }
+
+pub struct State {
+    pub snap: Option<collector.Snapshot> = .None
+    pub selected: Option<u32> = .None
+    /// What is typed in the search field.
+    pub search: str = ""
+    pub view: View = .List
+    /// The row that says "this app". The lab sets the PID its made-up list has for it.
+    pub my_pid: u32 = 0
+
+    priv sort: SortKey = .Cpu
+    priv desc: bool = true
+    /// Branches of the tree that are folded, and how often that changed.
+    priv folded: Vec<u32> = []
+    priv folds: u64 = 0
+    priv armed: Option<Armed> = .None
+    /// GLASSBOX_SELECT: a PID or a name to select once data arrives.
+    priv pending: Option<str> = .None
+
+    /// Samples seen so far, and whose names `pages.Cx` has.
+    priv samples: u64 = 0
+    priv refs_for: u64 = 0
+    priv cpu_hist: Vec<f32> = []
+    priv mem_hist: Vec<f32> = []
+    priv io_hist: Vec<f32> = []
+    priv net_hist: Vec<f32> = []
+    /// Where each PID is in the snapshot, and the CPU use of each process, in the snapshot's order.
+    priv index: Map<u32, u32> = Map.new()
+    priv pasts: Vec<Past> = []
+    priv icons: Map<str, gui.TextureId> = Map.new()
+
+    priv rows: Vec<Row> = []
+    priv rows_key: Option<RowsKey> = .None
+    priv tree: Tree = Tree {}
+    priv scroll_to: Option<u64> = .None
+    /// Scroll to this PID once the table has been rebuilt.
+    priv scroll_to_pid: Option<u32> = .None
+    /// How far the table was scrolled in the last frame, and how high it was.
+    priv scrolled: f32 = 0.0
+    priv view_h: f32 = 0.0
+
+    /// Memory that is used again: other pasts, texts, the values of a graph, PIDs.
+    priv spare_pasts: Vec<Past> = []
+    priv lines: Lines = Lines {}
+    priv gpu_line: GpuLine = GpuLine {}
+    priv values: Vec<f32> = []
+    priv gone: Vec<u32> = []
+}
+
+/// Reads the page's test hooks (GLASSBOX_SELECT, GLASSBOX_VIEW).
+pub fn State.new() -> State needs { os.Host } {
+    let tree = if os.env("GLASSBOX_VIEW") is .Some(v) { std.text.ascii_lower_str(v) == "tree" } else { false }
+    State { view: if tree { .Tree } else { .List }, pending: os.env("GLASSBOX_SELECT"), my_pid: os.Kernel.current_process_id() }
+}
+
+// ------------------------------------------------------------------ data
+
+/// Takes what the sampler has. Every frame, whatever tab is on screen: the graphs go on while another is.
+pub fn State.pump(mut st: State, mut ui: gui.Ui) needs { os.Host, desk.All } {
+    while true {
+        let news = desk.Procs.take()
+        for i in 0..news.icons.len() { load_icon(mut st, mut ui, news.icons[i]) }
+        let .Some(s) = std.mem.take(mut news.snapshot) else { break }
+        if ingest(mut st, move s) is .Some(old) { desk.Procs.give_back(move old) }
+    }
+    select_pending(mut st)
+}
+
+priv fn load_icon(mut st: State, mut ui: gui.Ui, i: collector.Icon) {
+    let p = i.picture
+    if p.w == 0 || p.h == 0 || p.rgba.len() != p.w * p.h * 4 { return }
+    let px: Vec<u8> = Vec.with_capacity<u8>(p.rgba.len())
+    for k in 0..p.w * p.h {
+        let c = gui.rgba(p.rgba[k * 4], p.rgba[k * 4 + 1], p.rgba[k * 4 + 2], p.rgba[k * 4 + 3])
+        px.push(c.r)
+        px.push(c.g)
+        px.push(c.b)
+        px.push(c.a)
+    }
+    st.icons.insert(i.path.clone(), ui.load_picture(p.w.to_u32(), p.h.to_u32(), move px))
+}
+
+/// GLASSBOX_SELECT: the busiest process with that PID or name.
+priv fn select_pending(mut st: State) {
+    let .Some(want) = st.pending else { return }
+    let .Some(s) = st.snap else { return }
+    let best: Option<u64> = .None
+    for i in 0..s.procs.len() {
+        let p = s.procs[i]
+        if "${p.pid}" != want && !std.text.eq_ignore_ascii_case(p.name, want) { continue }
+        if best is .Some(b) && util.cmp_f32(s.procs[b].cpu, p.cpu) == .Greater { continue }
+        best = .Some(i)
+    }
+    if best is .Some(i) {
+        st.selected = .Some(s.procs[i].pid)
+        st.pending = .None
+    }
+}
+
+priv fn push_hist(mut h: Vec<f32>, v: f32) {
+    if h.len() >= HIST { h.drop_front(1) }
+    h.push(v)
+}
+
+/// A process's CPU use, oldest first, into `out`. `last` is the number of the newest sample.
+priv fn past_values(p: Past, last: u64, mut out: Vec<f32>) {
+    out.clear()
+    let n = p.n.to_u64()
+    for i in 0..n { out.push(p.cpu[(last + HIST + 1 + i - n) % HIST]) }
+}
+
+/// The CreateTime of `pid`, if it is in `s`.
+priv fn create_of(s: collector.Snapshot, pid: u32) -> Option<i64> { if s.find(pid) is .Some(i) { .Some(s.procs[i].create) } else { .None } }
+
+/// Makes `s` what the page shows. Returns the snapshot it replaces.
+priv fn ingest(mut st: State, move s: collector.Snapshot) -> Option<collector.Snapshot> {
+    st.samples += 1
+    push_hist(mut st.cpu_hist, s.cpu_total)
+    push_hist(mut st.mem_hist, mem_percent(s))
+    push_hist(mut st.io_hist, (s.io_read_ps + s.io_write_ps).to_f32())
+    push_hist(mut st.net_hist, (s.net_rx_ps + s.net_tx_ps).to_f32())
+    let same = if st.snap is .Some(old) { same_pids(old, s) } else { false }
+    if !same { regroup(mut st, s) }
+    let slot = st.samples % HIST
+    for i in 0..s.procs.len() {
+        st.pasts[i].cpu[slot] = s.procs[i].cpu
+        st.pasts[i].n = std.num.min(st.pasts[i].n + 1, HIST.to_u32())
+    }
+
+    // A PID whose CreateTime changed belongs to a different process now.
+    if st.selected is .Some(sel) {
+        let was: Option<i64> = if st.snap is .Some(old) { create_of(old, sel) } else { .None }
+        match (create_of(s, sel), was) {
+            (.None, _) => { st.selected = .None }
+            (.Some(now), .Some(before)) if now != before => { st.selected = .None }
+            _ => {}
+        }
+    }
+    if st.armed is .Some(c) && create_of(s, c.pid) != .Some(c.create) { st.armed = .None }
+    if !same && !st.folded.is_empty() {
+        let index = std.mem.take(mut st.index)
+        st.folded.retain { pid => index.contains(pid) }
+        st.index = move index
+    }
+    std.mem.replace(mut st.snap, .Some(move s))
+}
+
+/// Both have the same processes in the same places, going by their PIDs.
+priv fn same_pids(a: collector.Snapshot, b: collector.Snapshot) -> bool {
+    if a.procs.len() != b.procs.len() { return false }
+    for i in 0..a.procs.len() { if a.procs[i].pid != b.procs[i].pid { return false } }
+    true
+}
+
+/// Puts `pasts` and `index` in the order of `s`: whoever is still there keeps the past.
+priv fn regroup(mut st: State, s: collector.Snapshot) {
+    std.mem.swap(mut st.pasts, mut st.spare_pasts)
+    st.pasts.clear()
+    for p in s.procs { st.pasts.push(if st.index.get_cloned(p.pid) is .Some(i) { st.spare_pasts[i.to_u64()] } else { Past {} }) }
+    st.index.clear()
+    for i in 0..s.procs.len() { st.index.insert(s.procs[i].pid, i.to_u32()) }
+}
+
+/// Filters and sorts the rows anew if the snapshot or a setting that shapes them changed: not on every frame of a
+/// hover or a scroll.
+priv fn refresh_rows(mut st: State, s: collector.Snapshot) {
+    let order = Order { sort: st.sort, desc: st.desc, view: st.view }
+    if st.rows_key is .Some(k) && k.sample == st.samples && k.order == order && k.folds == st.folds && k.search == st.search { return }
+    build_rows(mut st.rows, mut st.tree, s.procs, st.index, order, st.search, st.folded)
+    st.rows_key = .Some(RowsKey { sample: st.samples, order, folds: st.folds, search: st.search.clone() })
+}
+
+/// Brings `cx.procs` up to date, once per snapshot (`refresh_proc_refs`).
+pub fn State.fill_procs(mut st: State, mut cx: pages.Cx) {
+    let .Some(s) = st.snap else { return }
+    if st.refs_for == st.samples { return }
+    st.gone.clear()
+    for pid in cx.procs.keys_view() { if !st.index.contains(pid) { st.gone.push(pid) } }
+    for pid in st.gone { let _ = cx.procs.remove(pid) }
+    for p in s.procs {
+        let icon: Option<gui.TextureId> = if p.exe is .Some(e) { st.icons.get_cloned_str(e) } else { .None }
+        // Nearly always the same name: then nothing is copied.
+        if cx.procs.get_view(p.pid) is .Some(r) && r.name == p.name && r.icon == icon { continue }
+        cx.procs.insert(p.pid, pages.ProcRef { name: p.name.clone(), icon })
+    }
+    st.refs_for = st.samples
+}
+
+/// The `n` processes that use the most memory, for the GPU demo (`busiest_pids`).
+pub fn State.busiest(st: State, n: u64) -> Vec<u32> {
+    let .Some(s) = st.snap else { return [] }
+    let all: Vec<(u64, u32)> = [(p.mem, p.pid) for p in s.procs if p.pid > 4 && p.exe is .Some(_)]
+    all.sort_unstable_by { a, b => b.0.cmp(a.0).then(b.1.cmp(a.1)) }
+    [all[i].1 for i in 0..std.num.min(n, all.len())]
+}
+
+/// Selects a process and brings it into view, for another page (Rust's `Action::ShowProcess`): the search is cleared, so
+/// that it can be there. What is folded in the tree stays folded.
+pub fn State.show_process(mut st: State, pid: u32) {
+    st.search.clear()
+    st.selected = .Some(pid)
+    st.scroll_to_pid = .Some(pid)
+}
+
+/// The same for AI apps (Rust's `reveal_process`): leaves the search alone, and opens whatever is folded above the
+/// process in the tree.
+pub fn State.reveal(mut st: State, pid: u32) {
+    st.selected = .Some(pid)
+    st.scroll_to_pid = .Some(pid)
+    let .Some(s) = st.snap else { return }
+    let at = s.find(pid)
+    for _ in 0..64 {
+        let .Some(i) = at else { return }
+        let .Some(up) = tasks.parent(s, s.procs[i]) else { return }
+        let parent = up.pid
+        if st.folded.contains(parent) {
+            st.folded.retain { p => p != parent }
+            st.folds += 1
+        }
+        at = s.find(parent)
+    }
+}
+
+/// Refresh speed: 500, 1000, 2000 ms, or 0 for paused (`set_speed`).
+pub fn State.set_speed(mut st: State, ms: u32) needs { os.Host, desk.All } {
+    desk.Procs.set_interval_ms(ms)
+    desk.Gpu.set_interval_ms(ms)
+    if ms != 0 { desk.Procs.refresh_now() }
+}
+
+// ------------------------------------------------------------------ input
+
+/// The part of `handle_keys` that is about this page. Only called while it is on screen.
+pub fn State.keys(mut st: State, mut ui: gui.Ui, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let search = gui.id("search")
+    let typing = ui.wants_keyboard()
+    let (up, down, home, end) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown), ui.key_pressed(.Home), ui.key_pressed(.End))
+    if ui.mods.ctrl && ui.key_pressed(.Char('F')) { ui.request_focus(search) }
+    if ui.key_pressed(.Escape) {
+        // The focus is dropped on Escape before any widget runs, so the search field's focus is last frame's.
+        if typing || ui.had_focus(search) {
+            st.search.clear()
+            ui.surrender_focus(search)
+        } else if st.armed is .Some(_) { st.armed = .None } else { st.selected = .None }
+    }
+    let n = st.rows.len()
+    if n > 0 && (up || down || !typing && (home || end)) {
+        let next: u64 = if home && !typing { 0 } else if end && !typing { n - 1 } else if row_of(st.rows, st.selected) is .Some(at) {
+            if up { at.saturating_sub(1) } else { std.num.min(at + 1, n - 1) }
+        } else { 0 }
+        st.selected = .Some(st.rows[next].pid)
+        st.scroll_to = .Some(next)
+    }
+    // A fresh press only: holding Delete must not arm and then confirm by repeating.
+    if ui.key_first_pressed(.Delete) && !typing { delete_pressed(mut st, ui.time, mut cx) }
+}
+
+priv fn delete_pressed(mut st: State, now: f64, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let .Some(pid) = st.selected else { return }
+    let .Some(s) = std.mem.take(mut st.snap) else { return }
+    if create_of(s, pid) is .Some(create) {
+        match confirm_click(armed_age(st.armed, now, pid, create, false), false, confirm_min_secs()) {
+            .Act => end_process(mut st, s, pid, create, false, mut cx)
+            .Ignore => {}
+            .Arm => {
+                st.armed = .Some(Armed { pid, create, tree: false, at: now })
+                cx.toast("Press Delete again to end this process", false)
+            }
+        }
+    }
+    st.snap = .Some(move s)
+}
+
+// ------------------------------------------------------------------ painting
+
+/// The stat cards that lead to a tab of their own.
+@derive(Copy, Eq, Show)
+pub enum Card { Gpu, Disk, Net }
+
+/// Paints the tab into the window `full`, below the title bar's bottom edge `top`. Tells which card was clicked and
+/// where it is.
+pub fn show(mut ui: gui.Ui, full: gui.Rect, top: f32, mut st: State, graphics: gpu.GpuView, mut cx: pages.Cx) -> Option<(Card, gui.Rect)> needs { os.Host, desk.All } {
+    let pad: f32 = 16.0
+    let (left, right) = (full.min.x + pad, full.max.x - pad)
+    // Lent out for the frame, then put back.
+    let now = std.mem.take(mut st.snap)
+    let row = gui.ltrb(left, top + 2.0, right, top + 126.0)
+    let go = cards(mut ui, row, now, mut st, graphics)
+    let bar = gui.ltrb(left, row.max.y + 14.0, right, row.max.y + 48.0)
+    toolbar(mut ui, bar, now, mut st, mut cx)
+    content(mut ui, gui.ltrb(left, bar.max.y + 12.0, right, full.max.y - pad), now, mut st, mut cx)
+    st.snap = move now
+    go
+}
+
+/// The table, and the details that slide in beside it.
+priv fn content(mut ui: gui.Ui, rect: gui.Rect, now: Option<collector.Snapshot>, mut st: State, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let .Some(s) = now else {
+        glass.card(mut ui, rect, 22.0)
+        let _ = ui.text(rect.center(), .Center, "Reading processes…", gui.font(14.0), glass.text2())
+        return
+    }
+    let target: f32 = if st.selected is .Some(_) { std.f32.min(DETAIL_W, rect.width() * 0.45) } else { 0.0 }
+    let dw = ui.animate_value(gui.id("detail-w"), target, 0.2)
+    let gap = 12.0 * std.f32.min(dw / DETAIL_W, 1.0)
+    let table_rect = gui.rect(rect.min, gui.pos2(rect.max.x - dw - gap, rect.max.y))
+    glass.card(mut ui, table_rect, 22.0)
+    table(mut ui, table_rect, s, mut st)
+    if dw > 1.0 {
+        let shown = gui.rect(gui.pos2(rect.max.x - dw, rect.min.y), rect.max)
+        glass.card(mut ui, shown, 22.0)
+        // Laid out at full width; it slides in from the right.
+        let whole = gui.rect_at(shown.min, std.f32.max(target, dw), rect.height())
+        ui.begin_scope(whole)
+        ui.clip = shown
+        detail(mut ui, whole, s, mut st, mut cx)
+        let _ = ui.end_scope()
+    }
+}

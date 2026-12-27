@@ -1,0 +1,74 @@
+/// Vector glyphs for the GPU tab: a graphics card (discrete GPUs) and a chip (integrated ones). Port of src/gpuui/glyphs.rs.
+///
+/// Line art on a 24-unit grid centered on a point, scaled to `size` points, with rounded corners and round caps, in the same
+/// hand as the Storage glyphs. Fine details (fan blades and hubs, the die) appear only at sizes that show them crisply.
+namespace gpuui.glyphs
+
+@derive(Copy)
+priv struct Pen { c: gui.Pos2, u: f32, w: f32, color: gui.Color }
+
+/// Three swept blades around the hub, five points each, as offsets from it.
+priv const BLADES: [[gui.Vec2; 5]; 3] = blades()
+
+priv fn blades() -> [[gui.Vec2; 5]; 3] {
+    let out: [[gui.Vec2; 5]; 3] = [[gui.Vec2 {}; 5]; 3]
+    for k in 0..3u64 {
+        let start: f32 = k.to_f32() * 6.2831853071795864 / 3.0 - 0.6
+        for i in 0..5u64 {
+            let t = i.to_f32() / 4.0
+            let (r, a) = (1.0 + 1.9 * t, start + 1.0 * t)
+            // In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+            out[k][i] = gui.Vec2 { x: r * std.f64.cos(a.to_f64()).to_f32(), y: r * std.f64.sin(a.to_f64()).to_f32() }
+        }
+    }
+    out
+}
+
+/// The GPU's glyph: a graphics card with two fans, or a chip for integrated graphics. (Rust's `glyphs::gpu`; that name is
+/// a namespace here.)
+pub fn card(mut ui: gui.Ui, c: gui.Pos2, size: f32, kind: gpu.GpuKind, color: gui.Color) {
+    let pen = Pen { c, u: size / 24.0, w: std.f32.clamp(1.1 + size * 0.022, 1.2, 2.4), color }
+    let fine = size >= 19.0
+    if kind == .Integrated {
+        pen.rrect(mut ui, gui.ltrb(-7.0, -7.0, 7.0, 7.0), 2.0)
+        if fine { pen.rrect(mut ui, gui.ltrb(-3.2, -3.2, 3.2, 3.2), 1.0) }
+        for k in [-3.6f32, 0.0, 3.6] {
+            pen.line(mut ui, [gui.vec2(k, -7.0), gui.vec2(k, -10.4)])
+            pen.line(mut ui, [gui.vec2(k, 7.0), gui.vec2(k, 10.4)])
+            pen.line(mut ui, [gui.vec2(-7.0, k), gui.vec2(-10.4, k)])
+            pen.line(mut ui, [gui.vec2(7.0, k), gui.vec2(10.4, k)])
+        }
+        return
+    }
+    // Bracket (with its bent tab at the top), the shroud with two fans, and the PCIe connector tab
+    // hanging under the board, so it reads as a card rather than a face.
+    pen.line(mut ui, [gui.vec2(-12.9, -8.8), gui.vec2(-11.0, -8.8), gui.vec2(-11.0, 8.6)])
+    pen.rrect(mut ui, gui.ltrb(-8.2, -6.8, 11.8, 4.6), 2.2)
+    pen.line(mut ui, [gui.vec2(-5.4, 4.6), gui.vec2(-5.4, 7.6), gui.vec2(5.2, 7.6), gui.vec2(5.2, 4.6)])
+    for x in [-2.6f32, 6.2] {
+        let hub = gui.vec2(x, -1.1)
+        ui.ring(pen.at(hub), 3.6 * pen.u, gui.stroke(pen.w, color))
+        if size >= 34.0 {
+            for b in BLADES { pen.line(mut ui, [hub.plus(b[0]), hub.plus(b[1]), hub.plus(b[2]), hub.plus(b[3]), hub.plus(b[4])]) }
+        } else if fine { ui.disc(pen.at(hub), std.f32.max(0.9 * pen.u, pen.w * 0.55), color) }
+    }
+}
+
+priv fn Pen.at(pen: Pen, v: gui.Vec2) -> gui.Pos2 { pen.c.plus(v.times(pen.u)) }
+
+/// A line through at least two points with round ends.
+priv fn Pen.line(pen: Pen, mut ui: gui.Ui, to: [gui.Vec2]) {
+    let points = ui.take_points()
+    for v in to { points.push(pen.at(v)) }
+    ui.disc(points[0], pen.w * 0.5, pen.color)
+    ui.disc(points[points.len() - 1], pen.w * 0.5, pen.color)
+    ui.line(points, gui.stroke(pen.w, pen.color))
+    ui.give_points(move points)
+}
+
+priv fn Pen.rrect(pen: Pen, mut ui: gui.Ui, r: gui.Rect, radius: f32) {
+    let points = ui.take_points()
+    glass.rounded_points(mut points, gui.rect(pen.at(gui.vec2(r.min.x, r.min.y)), pen.at(gui.vec2(r.max.x, r.max.y))), radius * pen.u)
+    ui.closed_line(points, gui.stroke(pen.w, pen.color))
+    ui.give_points(move points)
+}

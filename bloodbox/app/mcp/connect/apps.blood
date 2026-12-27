@@ -1,0 +1,502 @@
+/// The AI apps we can set up: how to tell that they are on this PC, where their settings are, and what our entry
+/// looks like in them. Port of `src/mcp/connect/apps.rs`. What our entry is called everywhere is `brand.ID`.
+namespace mcp.connect.apps
+
+/// Turns this program into the bridge (see `mcp.bridge`).
+priv const FLAG: str = "--mcp"
+
+/// How an app is set up.
+@derive(Copy, Eq, Show)
+pub enum By {
+    /// Its own command does it.
+    Command
+    /// By changing its settings file.
+    File
+    /// A link opens the app, which asks the user.
+    Link
+}
+
+pub struct App {
+    pub id: str
+    pub name: str
+    pub by: By
+    /// What the user does once it is set up.
+    pub next: str
+}
+
+/// In the order they are listed.
+pub const APPS: [App; 9] = [
+    App { id: "claude-code", name: "Claude Code", by: .Command, next: "Start a new Claude Code session to use it." }
+    App { id: "claude-desktop", name: "Claude", by: .File, next: "Quit Claude completely and open it again." }
+    App { id: "codex", name: "Codex", by: .File, next: "Restart Codex to use it." }
+    App { id: "opencode", name: "OpenCode", by: .File, next: "Ready to use in OpenCode." }
+    App { id: "lm-studio", name: "LM Studio", by: .File, next: "Restart LM Studio to use it." }
+    App { id: "cursor", name: "Cursor", by: .File, next: "Restart Cursor to use it." }
+    App { id: "vscode", name: "VS Code", by: .Link, next: "Start a new chat in VS Code to use it." }
+    App { id: "devin", name: "Devin Desktop", by: .File, next: "Start a new Devin session to use it." }
+    App { id: "gemini", name: "Gemini CLI", by: .File, next: "Restart Gemini CLI to use it." }
+]
+
+/// Which of `APPS` that is.
+pub fn index_of(id: str) -> Option<u64> {
+    for i in 0..APPS.len() { if APPS[i].id == id { return .Some(i) } }
+    .None
+}
+
+// ------------------------------------------------------------------ this PC
+
+/// What happens to a link that an app is to be opened with.
+@derive(Copy)
+pub enum Opener {
+    /// Windows opens it.
+    Windows
+    /// It is only noted down (made-up folders, tests).
+    Notes(os.Global)
+}
+
+/// The links that were noted down, and whether they lead anywhere.
+pub struct Notes { pub urls: Vec<str> = [], pub works: bool = true }
+
+/// Where things are on this PC. Tests make up their own, so they never come near anyone's real settings.
+pub struct Places {
+    pub home: str
+    pub roaming: str
+    pub local: str
+    /// The folders programs are looked for in.
+    pub path: Vec<str>
+    /// For users who keep the settings of an app somewhere else.
+    pub claude: Option<str> = .None
+    pub codex: Option<str> = .None
+    pub opencode: Option<str> = .None
+    /// This program. None if its path can't be written as text.
+    pub exe: Option<str>
+    pub opener: Opener
+    /// How long the command of an app may take, in seconds.
+    pub patience: f64 = 20.0
+}
+
+pub fn join(dir: str, name: str) -> str { std.path.join_in(.Windows, dir, name) }
+
+/// An environment variable; "" if it is set, but empty.
+pub fn var(name: str) -> Option<str> needs { os.Host } {
+    let none: [u16; 1] = [0]
+    if os.Kernel.get_env(os.wide(name), mut none, 0) == 0 { return .None }
+    .Some(os.env(name) ?? "")
+}
+
+/// This PC as the environment describes it. None if that says nothing about the user's folder.
+///
+/// GLASSBOX_MCP_HOME=<folder>: that folder instead, laid out like a user's, with programs in `bin` (testing).
+pub fn Places.here() -> Option<Places> needs { os.Host } { described_by() { name => var(name) } }
+
+priv fn described_by(env: str -> Option<str>) -> Option<Places> needs { os.Host } {
+    // Whatever it says, real settings are out of reach then: even for a real Claude Code in there.
+    if env("GLASSBOX_MCP_HOME") is .Some(home) {
+        let home = mcp.connect.file.absolute(home)?
+        return .Some(Places { claude: .Some(home.clone()), ..Places.inside(home) })
+    }
+    let p = Places.inside(env("USERPROFILE").filter { d => is_full(d) }?)
+    if env("APPDATA") is .Some(d) && is_full(d) { p.roaming = d }
+    if env("LOCALAPPDATA") is .Some(d) && is_full(d) { p.local = d }
+    // Where Claude Code installs itself comes last.
+    let path: Vec<str> = []
+    for d in std.path.split_paths_in(.Windows, env("PATH") ?? "") { if is_usable(d) { path.push(d.clone()) } }
+    path.push(join(p.home, r".local\bin"))
+    p.path = path
+    p.claude = env("CLAUDE_CONFIG_DIR").filter { d => is_full(d) }
+    p.codex = env("CODEX_HOME").filter { d => is_full(d) }
+    p.opencode = env("OPENCODE_CONFIG_DIR").filter { d => is_full(d) }
+    if p.opencode is .None && env("XDG_CONFIG_HOME") is .Some(d) && is_full(d) { p.opencode = .Some(join(d, "opencode")) }
+    p.opener = .Windows
+    .Some(p)
+}
+
+pub fn is_full(path: str) -> bool { std.path.is_fully_qualified_win(path) }
+
+/// What is in WindowsApps are only stand-ins for Store apps. One called claude.exe is the wrong Claude.
+priv fn is_usable(dir: str) -> bool { is_full(dir) && !std.text.eq_ignore_ascii_case(name_of(dir), "WindowsApps") }
+
+priv fn name_of(path: str) -> str { std.path.file_name_in(.Windows, path) ?? "" }
+
+/// A user's folder that stands for itself: nothing outside is looked at, and links open nothing.
+pub fn Places.inside(home: str) -> Places needs { os.Host } {
+    Places {
+        home: home.clone()
+        roaming: join(home, r"AppData\Roaming")
+        local: join(home, r"AppData\Local")
+        // The second is where Claude Code installs itself, whether PATH knows that or not.
+        path: [join(home, "bin"), join(home, r".local\bin")]
+        exe: this_exe()
+        opener: .Notes(os.Global.new<Notes>(Notes {}))
+    }
+}
+
+/// Opens a link in the app it belongs to; false if there is none.
+pub fn Places.open(p: Places, url: str) -> bool needs { os.Host } {
+    match p.opener {
+        .Windows => open_link(url)
+        .Notes(n) => n.with<Notes, bool> { mut n => n.urls.push(url.clone()); n.works }
+    }
+}
+
+/// Looks for a program like the command prompt does. `name` may have its extension.
+pub fn Places.program(p: Places, name: str) -> Option<str> needs { os.Host } {
+    for d in p.path {
+        for ext in ["", ".exe", ".cmd"] {
+            let f = join(d, "$name$ext")
+            if (has_extension(f, "exe") || has_extension(f, "cmd")) && mcp.connect.file.is_file(f) { return .Some(f) }
+        }
+    }
+    .None
+}
+
+pub fn has_extension(path: str, ext: str) -> bool { std.text.eq_ignore_ascii_case(std.path.extension_in(.Windows, path) ?? "", ext) }
+
+/// The file Claude Code keeps its servers in, among much else.
+priv fn Places.claude_file(p: Places) -> str needs { os.Host } {
+    // The place of old versions, which newer ones go on using if it is there.
+    let old = if p.claude is .Some(d) { join(d, ".config.json") } else { join(p.home, r".claude\.config.json") }
+    if mcp.connect.file.is_file(old) { return old }
+    join(if p.claude is .Some(d) { d } else { p.home }, ".claude.json")
+}
+
+/// Claude keeps its settings in one of several places, depending on its version and where it came from. The
+/// newest file is the one in use.
+priv fn Places.claude_desktop_file(p: Places) -> Option<str> needs { os.Host } {
+    let data = join(p.local, "Claude-Data")
+    let versions = mcp.connect.file.folders(data)
+    let homes: Vec<str> = [join(p.roaming, "Claude")]
+    // From the Microsoft Store.
+    for d in mcp.connect.file.folders(join(p.local, "Packages")) { if is_claude(d) { homes.push(join(d, r"LocalCache\Roaming\Claude")) } }
+    for d in versions { if is_claude(d) { homes.push(d.clone()) } }
+    let best = Newest {}
+    for d in versions { best.file(in_folder(d)) }
+    for d in homes { best.file(in_folder(d)) }
+    best.file(in_folder(data))
+    if best.path is .Some(_) { return best.path }
+    for d in homes { best.folder(d) }
+    if best.path is .None { best.folder(data) }
+    if best.path is .Some(d) { .Some(in_folder(d)) } else { .None }
+}
+
+priv fn in_folder(dir: str) -> str { join(dir, "claude_desktop_config.json") }
+priv fn is_claude(dir: str) -> bool { std.text.ascii_lower_str(name_of(dir)).starts_with("claude_") }
+
+/// The one written to last, of those that are there. Of two just as new, the later one.
+priv struct Newest { path: Option<str> = .None, written: i64 = 0 }
+priv fn Newest.file(mut n: Newest, move path: str) needs { os.Host } { n.consider(move path, false) }
+priv fn Newest.folder(mut n: Newest, path: str) needs { os.Host } { n.consider(path.clone(), true) }
+priv fn Newest.consider(mut n: Newest, move path: str, folder: bool) needs { os.Host } {
+    let .Ok(m) = mcp.connect.file.meta(path, true) else { return }
+    if m.is_dir() == folder && (n.path is .None || m.written >= n.written) {
+        n.written = m.written
+        n.path = .Some(move path)
+    }
+}
+
+/// The path of this program.
+pub fn this_exe() -> Option<str> needs { os.Host } {
+    let path = os.exe_path()
+    // What isn't valid text can't be passed on.
+    if path == "" || path.contains("\u{FFFD}") { .None } else { .Some(usual(path)) }
+}
+
+/// A path without the `\\?\` that some programs start others with.
+pub fn usual(path: str) -> str {
+    if !path.starts_with(r"\\?\") { return path.clone() }
+    let rest = path[4..].clone()
+    if mcp.connect.text.peek(rest, 1) == ':' { rest } else if rest.starts_with("UNC\\") { "\\${rest[3..]}" } else { path.clone() }
+}
+
+priv fn open_link(url: str) -> bool needs { os.Host } {
+    let scheme = url[0..std.text.skip_bytes(url, 0) { b => b != ':' }].clone()
+    // For links nobody handles, Windows would offer to look for an app in the Store.
+    let kind: u32 = 0
+    let data: [u8; 8] = [0; 8]
+    let bytes: u32 = 8
+    let code = os.Registry.get_value(os.HKEY_CLASSES_ROOT, os.wide(scheme), os.wide("URL Protocol"), 0xFFFF, mut kind, mut data, mut bytes)
+    (code == 0 || code == os.ERROR_MORE_DATA.to_i32()) && storage.actions.shell_execute("open", url, .None) is .Ok(_)
+}
+
+// ------------------------------------------------------------------ settings files
+
+/// Where in a settings file servers are listed.
+@derive(Copy, Eq, Show)
+pub enum Lists { Usual, OpenCode, VsCode, Codex }
+
+/// More than one if that changed between versions. The first one that is there is the one to add to.
+priv fn Lists.paths(l: Lists) -> Vec<Vec<str>> {
+    match l {
+        .Usual => [["mcpServers"]]
+        // Version 2 has the first; version 1 only knows the second, which version 2 reads as well.
+        .OpenCode => [["mcp", "servers"], ["mcp"]]
+        .VsCode => [["servers"]]
+        .Codex => [["mcp_servers"]]
+    }
+}
+
+/// A settings file, and where in it servers are listed.
+@derive(Eq, Show)
+pub struct Spot { pub file: str, pub lists: Lists = .Usual }
+
+/// The settings files of `app` our entry can be in; a new one goes in the first. None if the app isn't on this PC.
+/// `program` looks for a program.
+pub fn spots(app: App, p: Places, program: str -> Option<str>) -> Option<Vec<Spot>> needs { os.Host } {
+    match app.id {
+        "claude-code" => {
+            let _ = program("claude")?
+            .Some([Spot { file: p.claude_file() }])
+        }
+        "claude-desktop" => .Some([Spot { file: p.claude_desktop_file()? }])
+        "codex" => {
+            let dir = p.kept(p.codex, ".codex")
+            if mcp.connect.file.is_dir(dir) { .Some([Spot { file: join(dir, "config.toml"), lists: .Codex }]) } else { .None }
+        }
+        "opencode" => {
+            let dir = p.kept(p.opencode, r".config\opencode")
+            if !mcp.connect.file.is_dir(dir) { let _ = program("opencode")? }
+            // It reads both, and the first of these has the last word.
+            let there: Vec<Spot> = []
+            for name in ["opencode.jsonc", "opencode.json"] {
+                let file = join(dir, name)
+                if mcp.connect.file.is_file(file) { there.push(Spot { file, lists: .OpenCode }) }
+            }
+            if there.is_empty() { there.push(Spot { file: join(dir, "opencode.json"), lists: .OpenCode }) }
+            .Some(there)
+        }
+        "lm-studio" => {
+            // It keeps a note of where its folder is: with old versions, and for some users, that is elsewhere.
+            let note: Option<str> = .None
+            if mcp.connect.file.read(join(p.home, ".lmstudio-home-pointer")) is .Ok(.Some(t)) && is_full(mcp.trim(t)) { note = .Some(mcp.trim(t)) }
+            one(p.kept(note, ".lmstudio"), "mcp.json")
+        }
+        "cursor" => one(join(p.home, ".cursor"), "mcp.json")
+        "vscode" => {
+            let user = join(p.roaming, r"Code\User")
+            if !mcp.connect.file.is_dir(user) { return .None }
+            let all: Vec<Spot> = [Spot { file: join(p.home, r".copilot\mcp-config.json") }, Spot { file: join(user, "mcp.json"), lists: .VsCode }]
+            for d in mcp.connect.file.folders(join(user, "profiles")) { all.push(Spot { file: join(d, "mcp.json"), lists: .VsCode }) }
+            .Some(all)
+        }
+        "devin" => one(join(p.roaming, "devin"), "mcp_config.json")
+        "gemini" => one(join(p.home, ".gemini"), "settings.json")
+        _ => .None
+    }
+}
+
+priv fn one(dir: str, file: str) -> Option<Vec<Spot>> needs { os.Host } {
+    if mcp.connect.file.is_dir(dir) { .Some([Spot { file: join(dir, file) }]) } else { .None }
+}
+
+/// The folder the user has put it in, if that is there, else the usual one.
+priv fn Places.kept(p: Places, elsewhere: Option<str>, dir: str) -> str needs { os.Host } {
+    if elsewhere is .Some(d) && mcp.connect.file.is_dir(d) { d.clone() } else { join(p.home, dir) }
+}
+
+/// What to change in our entry, member by member.
+priv struct Change { key: str, value: mcp.json.Json }
+
+/// `list` and what is in it.
+priv fn within(list: [str], key: str) -> Vec<str> { let v = list.to_vec(); v.push(key.clone()); v }
+
+/// Our entry in `text`, and the list it is in.
+priv fn Spot.find(s: Spot, text: str) -> Option<(Vec<str>, mcp.json.Json)> fails { mcp.connect.Fail } {
+    for list in s.lists.paths() {
+        if s.get(text, list)? is .Some(e) { return .Some((list.clone(), e.clone())) }
+    }
+    .None
+}
+
+priv fn Spot.get(s: Spot, text: str, list: [str]) -> Option<mcp.json.Json> fails { mcp.connect.Fail } {
+    if s.lists is .Codex { mcp.connect.toml.get(text)? } else { mcp.connect.jsonc.get(text, within(list, brand.ID))? }
+}
+
+/// Is there an entry under our name in `text`, whatever it does?
+pub fn Spot.has(s: Spot, text: str) -> bool fails { mcp.connect.Fail } { s.find(text)? is .Some(_) }
+
+/// What `text` says about us.
+pub fn Spot.seen(s: Spot, text: str) -> Seen fails { mcp.connect.Fail } {
+    if s.find(text)? is .Some((_, e)) { Seen.of(e) } else { .Nothing }
+}
+
+/// `text` with an entry that starts `exe`. None if it has one.
+pub fn Spot.with(s: Spot, text: str, app: App, exe: str) -> Option<str> fails { mcp.connect.Fail } {
+    let new = s.entry(app, exe)
+    let .Some((list, old)) = s.find(text)? else {
+        return .Some(if s.lists is .Codex { mcp.connect.toml.add(text, new)? } else { mcp.connect.jsonc.put(text, within(s.list(text)?, brand.ID), new)? })
+    }
+    if Seen.of(old) is .Other { fail .Taken }
+    let at = within(list, brand.ID)
+    let .Some(changes) = mend(old, new) else {
+        return .Some(if s.lists is .Codex { mcp.connect.toml.add(mcp.connect.toml.cut(text)?, new)? } else { mcp.connect.jsonc.put(text, at, new)? })
+    }
+    if changes.is_empty() { return .None }
+    let out = text.clone()
+    for c in changes {
+        out = if s.lists is .Codex { mcp.connect.toml.set(out, c.key, c.value)? } else { mcp.connect.jsonc.put(out, within(at, c.key), c.value)? }
+    }
+    .Some(out)
+}
+
+/// `text` without our entry. None if there is none.
+pub fn Spot.without(s: Spot, text: str) -> Option<str> fails { mcp.connect.Fail } {
+    let out: Option<str> = .None
+    for list in s.lists.paths() {
+        let now = out ?? text.clone()
+        if s.get(now, list)? is .Some(e) && !(Seen.of(e) is .Other) {
+            out = .Some(if s.lists is .Codex { mcp.connect.toml.cut(now)? } else { mcp.connect.jsonc.cut(now, within(list, brand.ID))? })
+        }
+    }
+    out
+}
+
+/// The list a new entry goes in: the first that is there, else the last.
+priv fn Spot.list(s: Spot, text: str) -> Vec<str> fails { mcp.connect.Fail } {
+    let lists = s.lists.paths()
+    for list in lists {
+        // Somebody may have a server called "servers". This is how OpenCode tells.
+        if mcp.connect.jsonc.get(text, list)? is .Some(v) && v is .Obj(_) && !is_server(v) { return list.clone() }
+    }
+    lists[lists.len() - 1].clone()
+}
+
+priv fn is_server(v: mcp.json.Json) -> bool { v.get("type") is .Some(t) && t.as_str() is .Some(s) && (s == "local" || s == "remote") }
+
+/// Our entry the way `app` wants it.
+priv fn Spot.entry(s: Spot, app: App, exe: str) -> mcp.json.Json {
+    match app.id {
+        "opencode" => .Obj([("type", .Str("local")), ("command", .Arr([.Str(exe.clone()), .Str(FLAG)]))])
+        "cursor" => stdio(exe)
+        "vscode" if s.lists is .Usual => stdio(exe).with("tools", .Arr([.Str("*")]))
+        "vscode" => stdio(exe)
+        _ => usual_entry(exe)
+    }
+}
+
+priv fn stdio(exe: str) -> mcp.json.Json { .Obj([("type", .Str("stdio")), ("command", .Str(exe.clone())), ("args", .Arr([.Str(FLAG)]))]) }
+
+/// Our entry as most apps want it.
+pub fn usual_entry(exe: str) -> mcp.json.Json { .Obj([("command", .Str(exe.clone())), ("args", .Arr([.Str(FLAG)]))]) }
+
+/// The link that opens VS Code's own page for adding our server.
+pub fn install_link(exe: str) -> str {
+    let config = mcp.json.Json.Obj([("name", .Str(brand.ID)), ("type", .Str("stdio")), ("command", .Str(exe.clone())), ("args", .Arr([.Str(FLAG)]))]).text()
+    let url = "vscode:mcp/install?"
+    for i in 0..config.len() {
+        let b = config.byte(i)
+        if std.text.is_ascii_alnum(b) || (b < 0x80 && "-_.!~*'()".contains(std.text.from_scalar(b.to_u32()))) {
+            url.push_byte(b)
+        } else {
+            url.push("%")
+            for d in [b >> 4, b & 15] { url.push_byte(if d < 10 { '0' + d } else { 'A' + d - 10 }) }
+        }
+    }
+    url
+}
+
+/// The arguments that make Claude Code add us, and forget us again.
+pub fn claude_add(exe: str) -> Vec<str> { ["mcp", "add", "--scope", "user", "--transport", "stdio", brand.ID, "--", exe.clone(), FLAG] }
+pub fn claude_remove() -> Vec<str> { ["mcp", "remove", brand.ID, "--scope", "user"] }
+
+// ------------------------------------------------------------------ what an entry does
+
+/// What the entry under our name does.
+@derive(Eq, Show)
+pub enum Seen {
+    Nothing
+    /// Starts this program.
+    Program(str)
+    /// Connects by address, on this port.
+    Port(u16)
+    /// Something that has nothing to do with this app: it is somebody else's, and not to be touched.
+    Other
+}
+
+priv const ADDRESS: [str; 3] = ["url", "httpUrl", "serverUrl"]
+
+pub fn Seen.of(entry: mcp.json.Json) -> Seen {
+    // The program and its arguments; OpenCode has them in one list.
+    let words: Vec<str> = []
+    let command = entry.get("command")
+    if command is .Some(.Str(s)) {
+        words.push(s.clone())
+        add_strings(mut words, entry.get("args"))
+    } else {
+        add_strings(mut words, command)
+    }
+    if words.len() > 0 {
+        // Some start it by way of another program (`cmd /c …`), and some give the file another name.
+        for w in words { if is_ours(w) { return .Program(w.clone()) } }
+        return if words.contains(FLAG) { .Program(words[0].clone()) } else { .Other }
+    }
+    for k in ADDRESS {
+        if entry.get(k) is .Some(.Str(url)) { return if local_port(url) is .Some(port) { .Port(port) } else { .Other } }
+    }
+    .Nothing
+}
+
+/// The strings among the items of a list.
+priv fn add_strings(mut out: Vec<str>, list: Option<view mcp.json.Json>) {
+    if list is .Some(.Arr(items)) {
+        for x in items { if x is .Str(s) { out.push(s.clone()) } }
+    }
+}
+
+priv fn strings(list: Option<view mcp.json.Json>) -> Vec<str> {
+    let out: Vec<str> = []
+    add_strings(mut out, list)
+    out
+}
+
+/// Looks like the path of this program's file: that, "bloodbox (2).exe", or only "bloodbox".
+priv fn is_ours(word: str) -> bool {
+    let from = std.text.rskip_bytes(word, word.len()) { b => b != '\\' && b != '/' }
+    let name = std.text.ascii_lower_str(word[from..].clone())
+    name == brand.ID || (name.starts_with(brand.ID) && name.contains(".exe"))
+}
+
+/// The port of an address on this PC.
+priv fn local_port(url: str) -> Option<u16> {
+    let rest = util.after(mcp.trim(url), "http://")?
+    let host = rest[0..std.text.skip_bytes(rest, 0) { b => b != '/' && b != '?' && b != '#' }].clone()
+    let colon = std.text.rskip_bytes(host, host.len()) { b => b != ':' }
+    let (name, port) = if colon > 0 { (host[0..colon - 1].clone(), host[colon..].clone()) } else { (host.clone(), "80") }
+    if name != "127.0.0.1" && name != "localhost" && name != "[::1]" { return .None }
+    let n: Option<u16> = try std.num.parse_u16(port)
+    n
+}
+
+/// What to change in our entry so that it starts the right program. Only that: what the user has added to it, a
+/// longer time limit say, stays. None if it is of another kind and has to be replaced.
+priv fn mend(old: mcp.json.Json, new: mcp.json.Json) -> Option<Vec<Change>> {
+    if old.get("type") is .Some(kind) && !(kind is .Str(k) && (k == "stdio" || k == "local")) { return .None }
+    for k in ADDRESS { if old.get(k) is .Some(_) { return .None } }
+    let changes: Vec<Change> = []
+    match (old.get("command")?, new.get("command")?) {
+        (.Str(a), .Str(b)) => {
+            let args = strings(old.get("args"))
+            // Started by way of another program.
+            for w in args { if is_ours(w) { return .None } }
+            if a != b { changes.push(Change { key: "command", value: .Str(b.clone()) }) }
+            if !args.contains(FLAG) { changes.push(Change { key: "args", value: .Arr([.Str(FLAG)]) }) }
+        }
+        (.Arr(a), .Arr(b)) => {
+            if a.len() == 0 { return .None }
+            let has_flag = false
+            for i in 1..a.len() {
+                if a[i] is .Str(w) {
+                    if is_ours(w) { return .None }
+                    if w == FLAG { has_flag = true }
+                }
+            }
+            let want = b.clone()
+            if has_flag {
+                want.truncate(1)
+                for i in 1..a.len() { want.push(a[i].clone()) }
+            }
+            if a != want { changes.push(Change { key: "command", value: .Arr(want) }) }
+        }
+        _ => return .None
+    }
+    .Some(changes)
+}

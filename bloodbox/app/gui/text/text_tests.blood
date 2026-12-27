@@ -1,0 +1,258 @@
+/// Tests of glyph drawing, the atlas, the layout cache, painting and cursors.
+///
+/// The bit by bit comparison with the original isn't here, because its results depend on the version of
+/// Windows' fonts. Here is what holds for all of them.
+namespace gui
+
+test "a line past the right edge doesn't write outside the grid (rusttype_156_index_panic)" {
+    let r = Raster {}
+    r.reset(6, 16)
+    r.line(pos2(5.54, 14.299999), pos2(3.7399998, 13.799999))
+    r.line(pos2(3.7399998, 13.799999), pos2(3.7399998, 0.0))
+    r.line(pos2(3.7399998, 0.0), pos2(0.0, 0.10000038))
+    assert r.sums.len() == 6 * 16 + 4
+}
+
+test "the rasterizer measures how much of a pixel is covered" {
+    let r = Raster {}
+    r.reset(3, 2)
+    // A box from (0.5, 0.25) to (2, 2).
+    r.line(pos2(0.5, 0.25), pos2(0.5, 2.0))
+    r.line(pos2(2.0, 2.0), pos2(2.0, 0.25))
+    let got: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..6u64 {
+        sum += r.sums[i]
+        got.push(std.f32.abs(sum))
+    }
+    assert got == [0.375, 0.75, 0.0, 0.5, 1.0, 0.0]
+}
+
+test "light text is a little bolder than its outline" {
+    assert alpha_of(0.0) == 0 && alpha_of(1.0) == 255 && alpha_of(7.0) == 255 && alpha_of(-1.0) == 0
+    assert alpha_of(0.5) == 191 && alpha_of(0.25) == 112
+}
+
+test "letters sit on quarters of a pixel (SubpixelBin)" {
+    assert quarter_pixel(0.0) == (0, 0) && quarter_pixel(3.124) == (3, 0) && quarter_pixel(3.125) == (3, 1)
+    assert quarter_pixel(3.4) == (3, 2) && quarter_pixel(3.7) == (3, 3) && quarter_pixel(3.9) == (4, 0)
+    assert quarter_pixel(-0.1) == (0, 0) && quarter_pixel(-0.2) == (-1, 3) && quarter_pixel(-1.5) == (-2, 2)
+    assert quarter_pixel(-0.7) == (-1, 1) && quarter_pixel(-0.9) == (-1, 0)
+}
+
+test "the atlas starts with a white texel and the circles" {
+    let a = Atlas.new(1024)
+    assert a.alpha[0] == 255 && a.alpha[1] == 0
+    assert a.discs.len() == 9 && a.discs[0].r == 0.5 && a.discs[8].r == 8.0 && a.discs[8].w == 19.0
+    for d in a.discs {
+        // Opaque in the middle, empty in the corner.
+        let middle = d.uv.center()
+        assert a.alpha[middle.y.to_u64() * a.w + middle.x.to_u64()] == 255
+        assert a.alpha[d.uv.min.y.to_u64() * a.w + d.uv.min.x.to_u64()] == 0
+    }
+}
+
+test "the atlas grows, tells what changed, and starts over when it is full" {
+    let a = Atlas.new(1024)
+    let out: Vec<TextureUpdate> = []
+    a.take(mut out)
+    assert out.len() == 1 && out[0].w == 1024 && out[0].rw == 1024 && out[0].rh == out[0].h
+    assert out[0].rgba[0..8] == [255, 255, 255, 255, 0, 0, 0, 0]
+    a.take(mut out)
+    assert out.len() == 1
+
+    // A small glyph fits next to the circles: only its own texels are sent.
+    let (x, y) = a.allocate(5, 7)
+    a.take(mut out)
+    assert out.len() == 2 && out[1].x == x.to_u32() && out[1].y == y.to_u32() && out[1].rw == 5 && out[1].rh == 7 && out[1].rgba.len() == 140
+
+    let (_, low) = a.allocate(1000, 60)
+    assert low + 60 < a.h
+    a.take(mut out)
+    assert out[2].h == a.h.to_u32() && out[2].rh == out[2].h && a.alpha.len() == a.w * a.h
+
+    assert a.fill_ratio() < 0.8
+    for _ in 0..40 { let _ = a.allocate(1000, 60) }
+    assert a.fill_ratio() == 1.0
+}
+
+test "characters that need care" {
+    assert is_whitespace(' ') && is_whitespace(0x3000) && is_whitespace(0xA0) && !is_whitespace('a') && !is_whitespace(0x200B)
+    assert is_invisible(0x200B) && is_invisible(0x0D) && !is_invisible(0x0A) && !is_invisible(0x2065)
+    assert is_cjk(0x65E5) && is_cjk(0x3042) && !is_cjk('A')
+    assert !is_cjk_break_allowed(0x3002) && !is_cjk_break_allowed(')') && is_cjk_break_allowed(0x65E5)
+    assert is_ascii_punctuation('_') && is_ascii_punctuation('/') && !is_ascii_punctuation('0')
+}
+
+test "a missing character is the box, from Noto Emoji at 81 %" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        // 2600 units wide in an em of 2048.
+        for c in [0x25FBu32, 0x65E5, 0x0E01] { assert f.info(.Regular, c) == Info { face: 1, glyph: 1, pair: 45, advance: 2600.0 } }
+        let g = f.simple("日", font(14.0), WHITE)
+        assert g.rect.width() == round_ui(2600.0 * (14.0 * 0.81 / 2048.0)) && g.rect.height() == std.f32.round(f.row_height(font(14.0)))
+    } }
+}
+
+test "every built-in glyph comes out as tools/symbols.py put it in" {
+    for font in 0..SPARE_FONTS.len() {
+        let (sum, count) = SPARE_SUMS[font]
+        let s = Spare { font }
+        let h: u32 = 0
+        for glyph in 1..count + 1 {
+            h = (h ^ s.advance(glyph).to_u32()).wrapping_mul(16777619)
+            for p in s.points_of(glyph) { h = (h ^ p).wrapping_mul(16777619) }
+        }
+        assert h == sum
+    }
+}
+
+test "characters that Windows lacks come from the font egui would take" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        // Noto Emoji, emoji-icon-font, and for monospace text Hack and Ubuntu Light. The numbers are those of the whole fonts.
+        let grin = f.info(.Regular, 0x1F600)
+        assert grin.face == 1 && grin.advance == 2600.0 && f.info(.Semibold, 0x1F600) == grin
+        assert f.info(.Regular, 0x2605).face == 2
+        assert f.info(.Mono, 0x561).face == 3 && f.info(.Mono, 0x1F00).face == 0
+        assert f.info(.Regular, 'A').face > 3
+        // A wide one, drawn: it has ink.
+        let (ink, _) = f.ink(grin, 0.01, 0x1F600, 0.0)
+        assert ink.u1 > ink.u0 && ink.v1 > ink.v0
+    } }
+}
+
+test "tabs, thin spaces and invisible characters" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let space = f.info(.Regular, ' ')
+        assert f.info(.Regular, 9) == Info { advance: 4.0 * space.advance, ..space }
+        assert f.info(.Regular, 0x2009).glyph == space.glyph && f.info(.Regular, 0x2009).advance <= space.advance * 0.5
+        assert f.info(.Mono, 0x200B).glyph == 0 && f.info(.Mono, 0x200B).advance == 0.0
+        assert f.simple("a\u{200B}b", mono(12.0), WHITE).rect == f.simple("ab", mono(12.0), WHITE).rect
+    } }
+}
+
+test "300 labels that were there last frame cost no allocation" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let texts = ["Label number $i" for i in 0..300u64]
+        let wrapped = job("two rows\nof text", font(13.0), WHITE)
+        for t in texts { let _ = f.simple(t, font(13.0), WHITE) }
+        let _ = f.layout(wrapped)
+        let m = Mesh {}
+        for t in texts { f.paint(mut m, EVERYTHING, f.simple(t, font(13.0), WHITE), pos2(10.0, 10.0), .None, 1.0) }
+        let updates: Vec<TextureUpdate> = []
+        f.take_updates(mut updates)
+        let before = std.perf.heap_allocs()
+        for _ in 0..3 {
+            f.begin_frame(1.0)
+            m.clear()
+            for t in texts { f.paint(mut m, EVERYTHING, f.simple(t, font(13.0), WHITE), pos2(10.0, 10.0), .None, 1.0) }
+            let _ = f.layout(wrapped)
+            f.take_updates(mut updates)
+        }
+        assert std.perf.heap_allocs() == before
+        assert updates.len() == 1
+    } }
+}
+
+test "the cache keeps what was shown last frame and forgets the rest" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let a = f.simple("first", font(13.0), WHITE)
+        let b = f.simple("second", font(13.0), WHITE)
+        assert a.ix != b.ix && f.simple("first", font(13.0), WHITE) == a
+        // Colour, size and family matter, how the job was made doesn't.
+        assert f.simple("first", font(13.0), BLACK).ix != a.ix && f.simple("first", font_sb(13.0), WHITE).ix != a.ix
+        assert f.layout(job("first", font(13.0), WHITE)) == a && f.layout_label(job("first", font(13.0), WHITE)).ix != a.ix
+        f.begin_frame(1.0)
+        assert f.store.by_hash.len() == 5
+        let _ = f.simple("first", font(13.0), WHITE)
+        f.begin_frame(1.0)
+        assert f.store.by_hash.len() == 1 && f.simple("first", font(13.0), WHITE) == a
+        // Another scale starts afresh.
+        f.begin_frame(1.5)
+        assert f.store.by_hash.len() == 0
+        let updates: Vec<TextureUpdate> = []
+        f.take_updates(mut updates)
+        assert updates.len() == 1 && updates[0].rh == updates[0].h
+    } }
+}
+
+test "painting snaps to pixels, recolours, fades and leaves out what can't be seen" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let g = f.simple("a b\nc", font(14.0), rgb(10, 20, 30))
+        let m = Mesh {}
+        f.paint(mut m, EVERYTHING, g, pos2(10.3, 7.7), .None, 1.0)
+        // Two triangles a letter, none for the space.
+        assert m.vertices.len() == 12 && m.indices.len() == 18 && m.indices[6..12] == [4, 5, 6, 6, 5, 7]
+        for v in m.vertices { assert v.pos.x == std.f32.round(v.pos.x) && v.pos.y == std.f32.round(v.pos.y) && v.color == rgb(10, 20, 30) }
+        m.clear()
+        f.paint(mut m, EVERYTHING, g, pos2(10.3, 7.7), .Some(WHITE), 0.5)
+        assert m.vertices[0].color == Color { r: 128, g: 128, b: 128, a: 128 }
+        m.clear()
+        f.paint(mut m, ltrb(0.0, 0.0, 100.0, 20.0), g, pos2(10.0, 0.0), .None, 1.0)
+        assert m.vertices.len() == 8
+        m.clear()
+        f.paint(mut m, EVERYTHING, g, pos2(10.0, 0.0), .None, 0.0)
+        assert m.vertices.len() == 0
+        f.paint_selected(mut m, EVERYTHING, g, pos2(10.0, 0.0), 0, 1, WHITE, BLACK)
+        assert m.vertices.len() == 16 && m.vertices[0].color == WHITE && m.vertices[0].uv == SOLID && m.vertices[4].color == BLACK && m.vertices[8].color == rgb(10, 20, 30)
+    } }
+}
+
+test "cursors: between letters, over rows, outside the text" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let g = f.simple("ab\ncd", font(14.0), WHITE)
+        let h = g.rect.height() / 2.0
+        assert f.chars(g) == 5
+        assert f.row_of(g, 0) == 0 && f.row_of(g, 2) == 0 && f.row_of(g, 3) == 1 && f.row_of(g, 5) == 1
+        assert f.cursor_rect(g, 0) == ltrb(0.0, 0.0, 0.0, h) && f.cursor_rect(g, 3) == ltrb(0.0, h, 0.0, 2.0 * h)
+        assert f.cursor_rect(g, 1).min.x > 0.0 && f.cursor_rect(g, 2).min.x > f.cursor_rect(g, 1).min.x
+        for i in 0..6u64 {
+            let c = f.cursor_rect(g, i)
+            assert f.cursor_at(g, vec2(c.min.x, c.center().y)) == i
+        }
+        assert f.cursor_at(g, vec2(99.0, -99.0)) == 0 && f.cursor_at(g, vec2(0.0, 99.0)) == 5
+        assert f.cursor_at(g, vec2(99.0, 1.0)) == 2 && f.cursor_at(g, vec2(-99.0, 2.0 * h - 1.0)) == 3
+        let empty = f.simple("", font(14.0), WHITE)
+        assert f.cursor_rect(empty, 0).height() == h && f.cursor_at(empty, vec2(5.0, 5.0)) == 0
+    } }
+}
+
+/// Where table `tag` of a font file is, and how long.
+priv fn table_of(font: [u8], tag: u32) -> Option<(u64, u64)> {
+    for i in 0..std.bytes.load_u16_be(font, 4).to_u64() {
+        let e = 12 + 16 * i
+        if std.bytes.load_u32_be(font, e) == tag { return .Some((std.bytes.load_u32_be(font, e + 8).to_u64(), std.bytes.load_u32_be(font, e + 12).to_u64())) }
+    }
+    .None
+}
+
+test "of a font file only the tables that are read are kept, unchanged" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let folder = "${os.env("WINDIR") ?? "C:\\Windows"}\\Fonts\\"
+        let seen: u64 = 0
+        for name in ["segoeui.ttf", "seguisb.ttf", "consola.ttf"] {
+            let .Some(whole) = os.read_file("$folder$name") else { continue }
+            let .Some(.File(kept)) = load_font("$folder$name") else { assert false; continue }
+            assert kept.len() < whole.len() && kept[0..4] == whole[0..4]
+            // cmap, glyf, head, hhea, hmtx, kern, loca, maxp, OS/2, and one nobody reads: GPOS
+            for tag in [0x636D_6170u32, 0x676C_7966, 0x6865_6164, 0x6868_6561, 0x686D_7478, 0x6B65_726E, 0x6C6F_6361, 0x6D61_7870, 0x4F53_2F32] {
+                match (table_of(whole, tag), table_of(kept, tag)) {
+                    (.Some(a), .Some(b)) => { assert whole[a.0..a.0 + a.1] == kept[b.0..b.0 + b.1] }
+                    (.None, .None) => {}
+                    _ => { assert false }
+                }
+            }
+            assert table_of(kept, 0x4750_4F53) is .None
+            seen += 1
+        }
+        assert seen > 0 && load_font("${folder}none.ttf") is .None
+        // Not a font.
+        assert load_font("${os.env("WINDIR") ?? "C:\\Windows"}\\System32\\drivers\\etc\\hosts") is .None
+    } }
+}

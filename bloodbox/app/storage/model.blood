@@ -1,0 +1,470 @@
+/// Storage data model shared by the collectors (`storage`) and the UI (`storui`). Port of
+/// `src/storage/model.rs`. Plain data only; the UI reads copies (see `StorHub.sync`).
+namespace storage
+
+/// Sub-tabs of the Storage tab.
+@derive(Copy, Eq, Show, Hash)
+pub enum Page { Overview, Disks, Space, Cleanup }
+
+pub const PAGES: [Page; 4] = [.Overview, .Disks, .Space, .Cleanup]
+
+pub fn Page.label(p: Page) -> str { match p { .Overview => "Overview", .Disks => "Disks", .Space => "Space", .Cleanup => "Cleanup" } }
+
+/// Position in `PAGES`.
+pub fn Page.index(p: Page) -> u64 { match p { .Overview => 0, .Disks => 1, .Space => 2, .Cleanup => 3 } }
+
+/// History length for storage sparklines (one sample per second).
+pub const STOR_HIST: u64 = 90
+
+/// Adds the newest sample, dropping the oldest once there are `STOR_HIST`.
+pub fn push_hist(mut h: Vec<f32>, v: f32) {
+    while h.len() >= STOR_HIST { let _ = try h.remove(0) }
+    h.push(v)
+}
+
+/// The letter of a drive as text: "C". Nothing for a byte that isn't a letter at all.
+pub fn letter_text(letter: u8) -> str {
+    let s: str = ""
+    if letter < 128 { s.push_byte(letter) }
+    s
+}
+
+// ------------------------------------------------------------------ volumes
+
+@derive(Copy, Eq, Show)
+pub enum DriveKind { Fixed, Removable, Network, Optical, RamDisk, Unknown }
+
+pub fn DriveKind.label(k: DriveKind) -> str {
+    match k {
+        .Fixed => "Local disk"
+        .Removable => "Removable"
+        .Network => "Network drive"
+        .Optical => "Optical drive"
+        .RamDisk => "RAM disk"
+        .Unknown => "Drive"
+    }
+}
+
+/// A mounted volume (what Explorer calls a drive).
+@derive(Eq, Show)
+pub struct Volume {
+    /// Drive letter in ASCII, e.g. 'C'. None for volumes mounted only in a folder or not at all.
+    pub letter: Option<u8> = .None
+    /// Root path used for APIs: "C:\\" (or the folder mount point).
+    pub root: str = ""
+    /// "\\\\?\\Volume{guid}\\".
+    pub guid_path: str = ""
+    pub label: str = ""
+    /// "NTFS", "ReFS", "exFAT", "FAT32"…
+    pub fs: str = ""
+    pub kind: DriveKind = .Fixed
+    /// Bytes.
+    pub total: u64 = 0
+    /// Free bytes available to this user.
+    pub free: u64 = 0
+    pub cluster: u32 = 0
+    pub serial: u32 = 0
+    pub read_only: bool = false
+    pub compressed: bool = false
+    /// Holds the running Windows installation.
+    pub is_system: bool = false
+    pub has_pagefile: bool = false
+    /// Physical disk numbers this volume lives on (usually one).
+    pub disks: Vec<u32> = []
+    /// Live throughput (bytes/s) and busy time (0..=100) from performance counters.
+    pub read_ps: f64 = 0.0
+    pub write_ps: f64 = 0.0
+    pub active: f32 = 0.0
+}
+
+pub fn Volume.used(v: Volume) -> u64 { v.total.saturating_sub(v.free) }
+
+pub fn Volume.fill(v: Volume) -> f32 { if v.total == 0 { 0.0 } else { (v.used().to_f64() / v.total.to_f64()).to_f32() } }
+
+/// "C:" or the label/root for letterless volumes.
+pub fn Volume.short_name(v: Volume) -> str {
+    if v.letter is .Some(l) { return "${letter_text(l)}:" }
+    if v.label.is_empty() { v.root.clone() } else { v.label.clone() }
+}
+
+/// "Windows (C:)" style display name.
+pub fn Volume.display_name(v: Volume) -> str {
+    let label = if !v.label.is_empty() { v.label.clone() } else if v.is_system { "Windows" } else { v.kind.label() }
+    if v.letter is .Some(l) { "$label (${letter_text(l)}:)" } else { label }
+}
+
+// ------------------------------------------------------------------ physical disks
+
+@derive(Copy, Eq, Show)
+pub enum Media { Ssd, Hdd, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum Bus { Nvme, Sata, Usb, Sas, Scsi, Raid, SdCard, Virtual, Unknown }
+
+pub fn Bus.label(b: Bus) -> str {
+    match b {
+        .Nvme => "NVMe"
+        .Sata => "SATA"
+        .Usb => "USB"
+        .Sas => "SAS"
+        .Scsi => "SCSI"
+        .Raid => "RAID"
+        .SdCard => "SD card"
+        .Virtual => "Virtual"
+        .Unknown => "Unknown bus"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartStyle { Gpt, Mbr, Raw, Unknown }
+
+@derive(Eq, Show)
+pub enum PartKind {
+    /// EFI system partition.
+    Efi
+    /// Microsoft reserved.
+    Msr
+    /// Basic data (normal volume).
+    Data
+    Recovery
+    /// Free space between/after partitions.
+    Unallocated
+    Other(str)
+}
+
+@derive(Eq, Show)
+pub struct Partition {
+    pub number: u32 = 0
+    pub offset: u64 = 0
+    pub length: u64 = 0
+    pub kind: PartKind = .Data
+    /// Drive letter of the volume on it, if any.
+    pub letter: Option<u8> = .None
+    pub label: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum HealthStatus { Healthy, Warning, Failing, Unknown }
+
+@derive(Eq, Show)
+pub struct Health {
+    pub status: HealthStatus = .Unknown
+    /// NVMe "percentage used" (wear), 0..=255.
+    pub wear_percent: Option<u8> = .None
+    pub available_spare: Option<u8> = .None
+    pub power_on_hours: Option<u64> = .None
+    pub power_cycles: Option<u64> = .None
+    pub unsafe_shutdowns: Option<u64> = .None
+    pub media_errors: Option<u64> = .None
+    /// Lifetime bytes.
+    pub data_read: Option<u64> = .None
+    pub data_written: Option<u64> = .None
+    /// Some details need administrator rights.
+    pub needs_admin: bool = false
+    /// It hasn't been read yet: that is going on, or the disk is asleep.
+    pub unread: bool = false
+    pub note: Option<str> = .None
+}
+
+pub struct Disk {
+    /// PhysicalDriveN.
+    pub number: u32 = 0
+    /// "Samsung SSD 980 1TB".
+    pub model: str = ""
+    pub serial: str = ""
+    pub firmware: str = ""
+    pub bus: Bus = .Unknown
+    pub media: Media = .Unknown
+    pub size: u64 = 0
+    pub removable: bool = false
+    pub trim: Option<bool> = .None
+    pub style: PartStyle = .Unknown
+    /// Ordered by offset; gaps of meaningful size appear as PartKind.Unallocated.
+    pub partitions: Vec<Partition> = []
+    pub temperature_c: Option<f32> = .None
+    pub temperature_warn_c: Option<f32> = .None
+    pub health: Health = Health {}
+    /// Live, from performance counters.
+    pub active: f32 = 0.0
+    pub read_ps: f64 = 0.0
+    pub write_ps: f64 = 0.0
+    pub queue: f32 = 0.0
+    /// Average time per transfer.
+    pub latency_ms: f32 = 0.0
+    pub active_hist: Vec<f32> = []
+    pub read_hist: Vec<f32> = []
+    pub write_hist: Vec<f32> = []
+}
+
+/// "NVMe SSD", "SATA HDD"…
+pub fn Disk.kind_label(d: Disk) -> str {
+    "${d.bus.label()} ${match d.media { .Ssd => "SSD", .Hdd => "HDD", .Unknown => "drive" }}"
+}
+
+/// Volumes, disks and live activity.
+pub struct Drives {
+    pub volumes: Vec<Volume> = []
+    pub disks: Vec<Disk> = []
+    /// Whole-machine disk throughput (bytes/s) history.
+    pub read_hist: Vec<f32> = []
+    pub write_hist: Vec<f32> = []
+    pub updated: Option<os.Instant> = .None
+    pub disks_updated: Option<os.Instant> = .None
+    /// When the live rates were last measured (not set by a first sample, which has nothing to compare with).
+    pub rates_updated: Option<os.Instant> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn Drives.total(d: Drives) -> u64 {
+    let n: u64 = 0
+    for v in d.volumes { if v.kind is .Fixed { n += v.total } }
+    n
+}
+
+pub fn Drives.free(d: Drives) -> u64 {
+    let n: u64 = 0
+    for v in d.volumes { if v.kind is .Fixed { n += v.free } }
+    n
+}
+
+pub fn Drives.disk(d: Drives, number: u32) -> Option<view Disk> {
+    for i in 0..d.disks.len() { if d.disks[i].number == number { return d.disks.get_view(i) } }
+    .None
+}
+
+// ------------------------------------------------------------------ space analyzer
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Dir
+    File
+    /// Many small files of one folder, aggregated into one node.
+    SmallFiles
+}
+
+/// Not a node. Node ids are `u32` positions in `SpaceTree.nodes`.
+pub const NO_NODE: u32 = 0xFFFF_FFFF
+
+pub struct Node {
+    pub name: str
+    pub kind: NodeKind
+    /// Total logical size of everything beneath (bytes).
+    pub size: u64 = 0
+    /// Files beneath (for SmallFiles: how many were aggregated).
+    pub files: u32 = 0
+    pub dirs: u32 = 0
+    pub parent: u32 = NO_NODE
+    /// Sorted by size, largest first.
+    pub children: Vec<u32> = []
+    /// Newest modification time beneath, unix seconds.
+    pub modified: u64 = 0
+    /// Access was denied for this folder (its size is unknown / partial).
+    pub denied: bool = false
+    /// Removed by the user (moved to the Recycle Bin): kept so indices stay valid.
+    pub removed: bool = false
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Category {
+    Video, Image, Audio, Document, Archive, DiskImage, App, Code
+    /// Machine-learning models (gguf, safetensors…).
+    Model
+    Game, System, Other
+}
+
+pub const CATEGORIES: [Category; 12] = [.Video, .Image, .Audio, .Document, .Archive, .DiskImage, .App, .Code, .Model, .Game, .System, .Other]
+
+/// Position in `CATEGORIES`.
+pub fn Category.index(c: Category) -> u64 {
+    match c {
+        .Video => 0, .Image => 1, .Audio => 2, .Document => 3, .Archive => 4, .DiskImage => 5
+        .App => 6, .Code => 7, .Model => 8, .Game => 9, .System => 10, .Other => 11
+    }
+}
+
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Video => "Videos"
+        .Image => "Pictures"
+        .Audio => "Music & audio"
+        .Document => "Documents"
+        .Archive => "Archives"
+        .DiskImage => "Disk images"
+        .App => "Apps"
+        .Code => "Code & dev"
+        .Model => "AI models"
+        .Game => "Games"
+        .System => "System"
+        .Other => "Other"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CategoryTotal { pub category: Category, pub bytes: u64, pub files: u64 }
+
+pub struct SpaceTree {
+    /// The scanned folder, e.g. "C:\\".
+    pub root_path: str
+    /// The root is always node 0.
+    pub nodes: Vec<Node>
+    /// Largest first.
+    pub categories: Vec<CategoryTotal> = []
+    /// Largest individual files, largest first.
+    pub largest: Vec<u32> = []
+    pub denied_dirs: u32 = 0
+    pub skipped_links: u32 = 0
+    /// Seconds the scan took.
+    pub elapsed: f64 = 0.0
+    /// Unix seconds.
+    pub scanned_at: u64 = 0
+}
+
+pub const ROOT: u32 = 0
+
+pub fn SpaceTree.node(t: SpaceTree, id: u32) -> Option<view Node> { t.nodes.get_view(id.to_u64()) }
+
+/// Full path of a node ("C:\\Users\\me\\Videos").
+pub fn SpaceTree.path(t: SpaceTree, id: u32) -> str {
+    let p = t.root_path.clone()
+    while p.ends_with("\\") { p = p[0..p.len() - 1].clone() }
+    for a in t.ancestry(id) {
+        if a == ROOT { continue }
+        p.push("\\")
+        p.push(t.nodes[a.to_u64()].name)
+    }
+    if p.len() == 2 && p.ends_with(":") { p.push("\\") }
+    p
+}
+
+/// Root..=id chain, for breadcrumbs.
+pub fn SpaceTree.ancestry(t: SpaceTree, id: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let cur = id
+    while cur != NO_NODE && cur.to_u64() < t.nodes.len() {
+        v.push(cur)
+        cur = t.nodes[cur.to_u64()].parent
+    }
+    v.reverse()
+    v
+}
+
+pub struct SpaceProgress {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub bytes: u64 = 0
+    /// Folder being read right now (for the progress line).
+    pub current: str = ""
+    /// Used bytes on the volume, to estimate % done (0 when unknown).
+    pub expected_bytes: u64 = 0
+    /// Sizes of the root's top-level entries found so far (name, bytes), largest first; a live preview.
+    pub top: Vec<(str, u64)> = []
+}
+
+/// The analyzer's state without its tree, which can hold millions of nodes: `StorHub.with_tree` lends
+/// that out instead of copying it.
+pub struct SpaceState {
+    pub scanning: bool = false
+    /// Folder being / last scanned.
+    pub target: Option<str> = .None
+    pub started: Option<os.Instant> = .None
+    pub progress: SpaceProgress = SpaceProgress {}
+    /// There is a tree to look at, and which one: it changes when a scan or a removal replaces the tree.
+    pub tree: Option<u64> = .None
+    /// The scan the tree came from: node ids only mean something within one scan.
+    pub scan: u64 = 0
+    pub error: Option<str> = .None
+}
+
+// ------------------------------------------------------------------ cleanup
+
+@derive(Copy, Eq, Show)
+pub enum Safety {
+    /// Nothing of value is lost (temp files, caches that rebuild).
+    Safe
+    /// The user should look first (Downloads, large files, models).
+    Review
+    /// System areas; handled by Windows tools.
+    System
+}
+
+@derive(Copy, Eq, Show)
+pub enum CleanAction {
+    /// Empty the Recycle Bin (permanent).
+    EmptyRecycleBin
+    /// Permanently delete files older than a day in the item's folders, skipping files in use.
+    DeleteOld
+    /// Move the item's folders' contents to the Recycle Bin.
+    Recycle
+    /// Only open the folder for the user to review.
+    Open
+    /// Launch Windows Disk Cleanup (cleanmgr).
+    DiskCleanup
+}
+
+@derive(Eq, Show)
+pub struct CleanItem {
+    /// Stable id, e.g. "recycle-bin", "temp", "cargo-registry".
+    pub id: str
+    pub title: str = ""
+    /// One-line explanation of what this is and what cleaning does.
+    pub detail: str = ""
+    pub paths: Vec<str> = []
+    /// None while still measuring.
+    pub size: Option<u64> = .None
+    pub files: u64 = 0
+    pub action: CleanAction
+    pub safety: Safety
+    pub needs_admin: bool = false
+    /// An action is running on this item.
+    pub busy: bool = false
+    /// Outcome of the last action, e.g. "Freed 1.2 GB (14 files in use were skipped)".
+    pub result: Option<str> = .None
+    /// The last action succeeded (colours `result`).
+    pub result_ok: bool = false
+}
+
+/// Windows Storage Sense (Settings › System › Storage › Storage Sense).
+@derive(Eq, Show)
+pub struct StorageSense {
+    /// Settings could be read.
+    pub available: bool = false
+    /// Set by policy (organization); read-only.
+    pub managed: bool = false
+    pub enabled: bool = false
+    /// Days between runs: 1, 7, 30; 0 = when disk space is low.
+    pub cadence_days: u32 = 0
+    pub delete_temp_files: bool = false
+    /// Delete Recycle Bin files older than N days; 0 = never.
+    pub recycle_bin_days: u32 = 0
+    /// Delete Downloads files not opened for N days; 0 = never.
+    pub downloads_days: u32 = 0
+    /// Make unused OneDrive files online-only after N days; 0 = never.
+    pub cloud_days: u32 = 0
+    pub error: Option<str> = .None
+}
+
+pub struct CleanupState {
+    pub items: Vec<CleanItem> = []
+    pub scanning: bool = false
+    pub sense: StorageSense = StorageSense {}
+    /// sense has been read at least once (before that the UI shows a loading state).
+    pub sense_loaded: bool = false
+    /// Bytes freed by this app this session.
+    pub freed: u64 = 0
+    pub updated: Option<os.Instant> = .None
+}
+
+pub fn CleanupState.reclaimable(c: CleanupState) -> u64 {
+    let n: u64 = 0
+    for i in c.items { if i.safety is .Safe { n = n.saturating_add(i.size ?? 0) } }
+    n
+}
+
+/// Everything the Storage tab shows, as the UI keeps it between frames.
+pub struct StorView {
+    pub drives: Drives = Drives {}
+    pub space: SpaceState = SpaceState {}
+    pub cleanup: CleanupState = CleanupState {}
+    /// Which version of each part this is (see `StorHub.sync`).
+    pub gens: [u64; 3] = [0; 3]
+}

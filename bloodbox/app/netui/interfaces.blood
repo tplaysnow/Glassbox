@@ -1,0 +1,361 @@
+/// Network, Interfaces: every adapter (real, virtual, VPN) with its addresses and live traffic, and the Wi‑Fi networks
+/// around this PC. Port of src/netui/interfaces.rs.
+namespace netui.interfaces
+
+@derive(Copy, Eq)
+priv enum WifiSort { Name, Channel, Signal }
+
+/// An adapter's traffic in bytes a second.
+priv struct Traffic { index: u32, rx: Vec<f32> = [], tx: Vec<f32> = [] }
+
+pub struct State {
+    /// Every adapter, or only real hardware.
+    priv show_all: bool = false
+    priv hist: Vec<Traffic> = []
+    /// `Overview.updated` of the last sample in `hist`.
+    priv seen: Option<os.Instant> = .None
+    priv expanded: Option<u32> = .None
+    priv pending_expand: Option<str> = .None
+    priv scroll_card: bool = false
+    priv scroll_wifi: bool = false
+    priv auto_scanned: bool = false
+    priv scan_started: Option<os.Instant> = .None
+    priv wifi_sel: Option<[u8; 6]> = .None
+    priv wifi_hover: Option<[u8; 6]> = .None
+    priv sort: WifiSort = .Signal
+    priv desc: bool = true
+    // What the cards say, made again only when something changed: one for each adapter, in the same order.
+    priv fresh: netui.overview.Fresh = netui.overview.Fresh {}
+    priv cards: Vec<Card> = []
+    // Room for a frame's lists, kept so that a frame takes no memory.
+    /// The adapters on screen, as positions in `Overview.adapters`.
+    priv list: Vec<u64> = []
+    /// How far each of them is open, and how high its card is.
+    priv open: Vec<f32> = []
+    priv heights: Vec<f32> = []
+    /// The line about hidden adapters, and how many it is for.
+    priv hint: str = ""
+    priv hint_for: u64 = 0
+    priv air: Air = Air {}
+}
+
+/// Test hooks: GLASSBOX_NETIF_ALL=1 shows every adapter, GLASSBOX_NETIF_EXPAND=<name|index> opens one,
+/// GLASSBOX_NETIF_WIFI=1 scrolls to the Wi‑Fi networks.
+pub fn State.new() -> State needs { os.Host } {
+    State { show_all: os.env("GLASSBOX_NETIF_ALL") is .Some(_), pending_expand: os.env("GLASSBOX_NETIF_EXPAND"), scroll_wifi: os.env("GLASSBOX_NETIF_WIFI") is .Some(_) }
+}
+
+priv const GAP: f32 = 12.0
+priv const PAD: f32 = 18.0
+/// Height of a closed card.
+priv const BASE_H: f32 = 178.0
+priv const KV_H: f32 = 24.0
+priv const HINT_H: f32 = 34.0
+
+/// The index of the adapter that carries the default route.
+priv fn primary_of(ov: net.Overview) -> Option<u32> { if ov.primary_adapter() is .Some(a) { .Some(a.index) } else { .None } }
+
+priv fn same(index: Option<u32>, i: u32) -> bool { index is .Some(x) && x == i }
+
+/// Adapters shown at first: real hardware, and whatever carries the default route.
+priv fn physical(a: net.Adapter, primary: Option<u32>) -> bool { same(primary, a.index) || (a.hardware && a.kind is .Ethernet | .WiFi | .Cellular) }
+
+/// Not below zero, and 0 for what isn't a number.
+priv fn sane(v: f64) -> f64 { if std.f64.is_finite(v) { std.f64.max(v, 0.0) } else { 0.0 } }
+
+/// Adds a sample for each adapter when a new reading arrived, and forgets adapters that are gone.
+priv fn track(mut st: State, ov: net.Overview) {
+    let .Some(at) = ov.updated else { return }
+    if st.seen is .Some(s) && s == at { return }
+    st.seen = .Some(at)
+    st.hist.retain { h => ov.adapters.any { a => a.index == h.index } }
+    let primary = primary_of(ov)
+    for a in ov.adapters {
+        let i = traffic_at(st.hist, a.index)
+        if i == st.hist.len() { st.hist.push(Traffic { index: a.index }) }
+        if st.hist[i].rx.is_empty() && same(primary, a.index) && ov.rx_hist.len() > 1 {
+            // The hub keeps the history of the primary one also while this page is hidden: start from it.
+            for k in 0..ov.rx_hist.len() - 1 { st.hist[i].rx.push(ov.rx_hist[k]) }
+            for k in 0..ov.tx_hist.len().saturating_sub(1) { st.hist[i].tx.push(ov.tx_hist[k]) }
+        }
+        net.push_hist(mut st.hist[i].rx, sane(a.rx_ps).to_f32())
+        net.push_hist(mut st.hist[i].tx, sane(a.tx_ps).to_f32())
+    }
+}
+
+/// Where the traffic of an adapter is in `hist`; its length if it isn't there.
+priv fn traffic_at(hist: [Traffic], index: u32) -> u64 {
+    for i in 0..hist.len() { if hist[i].index == index { return i } }
+    hist.len()
+}
+
+/// Opens an adapter's card and scrolls to it.
+priv fn focus(mut st: State, ov: net.Overview, index: u32) {
+    let primary = primary_of(ov)
+    for a in ov.adapters {
+        if a.index != index { continue }
+        st.expanded = .Some(index)
+        st.scroll_card = true
+        if !physical(a, primary) { st.show_all = true }
+        return
+    }
+}
+
+/// Makes the texts again if something changed since the last frame.
+priv fn refresh(mut st: State, v: net.NetView) needs { std.sys.Clock } {
+    let complete = st.cards.len() == v.overview.adapters.len() && st.air.names.len() == v.wifi.networks.len()
+    if !st.fresh.stale(v) && complete { return }
+    st.cards.clear()
+    for a in v.overview.adapters { st.cards.push(card_words(a)) }
+    read_air(mut st.air, v.wifi)
+}
+
+/// Seconds since `t`, rounded as Rust's `as_secs_f32` does.
+priv fn seconds_since(t: os.Instant) -> f32 needs { std.sys.Clock } {
+    let ns = os.now().ns.saturating_sub(t.ns)
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9
+}
+
+/// How far a scan's bar is after a while. A scan takes a few seconds and doesn't say how far it is: ease toward the end.
+priv fn eased(t: f32) -> f32 needs { os.Crt } { 1.0 - os.Crt.expf(-t / 1.4) }
+
+// ------------------------------------------------------------------ toolbar
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let ov = v.overview
+    if ov.updated is .None || ov.adapters.is_empty() { return }
+    let seg = gui.rect_at(gui.pos2(rect.left(), rect.top() + 3.0), 168.0, rect.height() - 6.0)
+    let i: u64 = if st.show_all { 1 } else { 0 }
+    if glass.segmented(mut ui, gui.id("net-if-filter"), seg, ["Physical", "All"], mut i) { st.show_all = i == 1 }
+    let primary = primary_of(ov)
+    let hidden: u64 = 0
+    for a in ov.adapters { if !physical(a, primary) { hidden += 1 } }
+    let right = rect.right()
+    if ov.wifi is .Some(_) {
+        let scanning = v.wifi.scanning
+        let button = gui.rect_at(gui.pos2(right - 112.0, rect.top() + 2.0), 112.0, rect.height() - 4.0)
+        if glass.pill_button(mut ui, gui.id("net-if-scan"), button, if scanning { "Scanning…" } else { "Scan Wi‑Fi" }, .Accent, false).clicked && !scanning {
+            desk.Net.wifi_scan()
+            st.scan_started = .Some(os.now())
+        }
+        right = button.left() - 12.0
+        if scanning {
+            let started = if st.scan_started is .Some(s) { s } else { os.now() }
+            st.scan_started = .Some(started)
+            let t = eased(seconds_since(started))
+            if right - 72.0 > seg.right() + 100.0 {
+                let bar = gui.rect_at(gui.pos2(right - 72.0, rect.center().y - 3.0), 72.0, 6.0)
+                netui.widgets.progress(mut ui, bar, t * 0.95, glass.TEAL)
+                right = bar.left() - 12.0
+            }
+            ui.request_repaint_after(0.04)
+        } else { st.scan_started = .None }
+    }
+    let label = if st.show_all { "${ov.adapters.len()} adapters" } else if hidden > 0 { "$hidden hidden" } else { "" }
+    let room = right - seg.right() - 14.0
+    if label.is_empty() || !(room > 60.0) { return }
+    let g = glass.elided(mut ui, label, room, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(seg.right() + 14.0, rect.center().y - g.size().y / 2.0), g)
+}
+
+// ------------------------------------------------------------------ body
+
+/// What happened on the page in a frame.
+priv struct Asked { toggle: Option<u32> = .None, copied: Option<netui.overview.Copied> = .None, show_all: bool = false }
+
+/// The grid of cards: how many side by side, how wide, and whether their details have two columns.
+@derive(Copy)
+priv struct Grid { cols: u64, card_w: f32, two_col: bool, height: f32, wifi_h: f32, hidden: u64 }
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let ov = v.overview
+    if ov.updated is .None {
+        netui.widgets.panel(mut ui, rect)
+        netui.widgets.empty_state(mut ui, rect, "Reading network…", "")
+        return
+    }
+    refresh(mut st, v)
+    track(mut st, ov)
+    arrive(mut ui, mut st, ov)
+    if ov.adapters.is_empty() {
+        netui.widgets.panel(mut ui, rect)
+        netui.widgets.empty_state(mut ui, rect, "No network adapters", "Windows reports no network interfaces on this PC.")
+        return
+    }
+    // Look around once, so that the networks are there without asking.
+    if ov.wifi is .Some(_) && !st.auto_scanned {
+        st.auto_scanned = true
+        if v.wifi.at is .None && !v.wifi.scanning { desk.Net.wifi_scan() }
+    }
+
+    let primary = primary_of(ov)
+    st.list.clear()
+    for i in 0..ov.adapters.len() { if st.show_all || physical(ov.adapters[i], primary) { st.list.push(i) } }
+    st.list.sort_by_key { i => (if same(primary, ov.adapters[i].index) { 0u64 } else { 2 }) + (if ov.adapters[i].up { 0u64 } else { 1 }) }
+    if st.expanded is .Some(e) && !(ov.adapters.any { a => a.index == e }) { st.expanded = .None }
+    if st.scroll_wifi && ui.raw_scroll.y != 0.0 { st.scroll_wifi = false }
+    keys(mut ui, mut st, ov)
+
+    let g = measure(mut ui, rect.width(), mut st, v, primary)
+    let asked = Asked {}
+    ui.begin_scope(rect)
+    ui.begin_scroll(ui.id().with("net-if-scroll"))
+    content(mut ui, mut st, v, primary, g, mut asked)
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+    if asked.toggle is .Some(i) { st.expanded = if same(st.expanded, i) { .None } else { .Some(i) } }
+    if asked.show_all { st.show_all = true }
+    netui.overview.copy(mut ui, mut cx, asked.copied)
+}
+
+/// What the Overview page or a test hook wants to see here.
+priv fn arrive(mut ui: gui.Ui, mut st: State, ov: net.Overview) {
+    let adapter = gui.id(netui.overview.FOCUS_ADAPTER)
+    if ui.kept(adapter) is .Some(i) {
+        ui.forget(adapter)
+        focus(mut st, ov, i.to_u32())
+    }
+    let wifi = gui.id(netui.overview.FOCUS_WIFI)
+    if ui.kept(wifi) is .Some(_) {
+        ui.forget(wifi)
+        st.scroll_wifi = true
+    }
+    if std.mem.take(mut st.pending_expand) is .Some(name) {
+        let want = name.trim()
+        let found: Option<u32> = .None
+        for a in ov.adapters { if found is .None && (a.name.eq_ignore_ascii_case(want) || "${a.index}" == want) { found = .Some(a.index) } }
+        if found is .Some(i) { focus(mut st, ov, i) }
+    }
+}
+
+/// ↑ and ↓ walk through the cards and open each, Esc closes.
+priv fn keys(mut ui: gui.Ui, mut st: State, ov: net.Overview) {
+    if ui.wants_keyboard() { return }
+    let (up, down) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown))
+    if ui.key_pressed(.Escape) {
+        st.expanded = .None
+        st.wifi_sel = .None
+    }
+    if (!up && !down) || st.list.is_empty() { return }
+    let last = st.list.len() - 1
+    let now: Option<u64> = .None
+    for k in 0..st.list.len() { if now is .None && same(st.expanded, ov.adapters[st.list[k]].index) { now = .Some(k) } }
+    let next = match now {
+        .None => if up { last } else { 0 }
+        .Some(k) => if up { k.saturating_sub(1) } else { std.num.min(k + 1, last) }
+    }
+    st.expanded = .Some(ov.adapters[st.list[next]].index)
+    st.scroll_card = true
+}
+
+/// One column when narrow, two at the default size, three when wide. Also moves the cards that open or close.
+priv fn measure(mut ui: gui.Ui, w: f32, mut st: State, v: net.NetView, primary: Option<u32>) -> Grid needs { os.Host, desk.Pc } {
+    let ov = v.overview
+    let cols: u64 = if w >= 1500.0 { 3 } else if w >= 860.0 { 2 } else { 1 }
+    let card_w = std.f32.floor((w - GAP * (cols - 1).to_f32()) / cols.to_f32())
+    let two_col = card_w - 2.0 * PAD >= 440.0
+    st.open.clear()
+    st.heights.clear()
+    let height: f32 = 0.0
+    let row: f32 = 0.0
+    for k in 0..st.list.len() {
+        let i = st.list[k]
+        let a = ov.adapters[i]
+        let t = ui.animate_value(gui.id("net-if-open").with_n(a.index.to_u64()), if same(st.expanded, a.index) { 1.0 } else { 0.0 }, 0.22)
+        let h = BASE_H
+        if t > 0.001 {
+            if st.cards[i].details is .None { st.cards[i].details = .Some(details(a)) }
+            if st.cards[i].details is .Some(d) { h += details_h(d, two_col) * t }
+        }
+        st.open.push(t)
+        st.heights.push(h)
+        row = std.f32.max(row, h)
+        if (k + 1) % cols == 0 || k + 1 == st.list.len() {
+            height += row + GAP
+            row = 0.0
+        }
+    }
+    if st.list.is_empty() { height = 150.0 + GAP }
+    let wifi = v.wifi
+    let shown = (ov.wifi is .Some(_) && (wifi.scanning || wifi.at is .Some(_))) || !wifi.networks.is_empty() || wifi.error is .Some(_)
+    let wifi_h: f32 = if shown { wifi_height(mut ui, w, wifi, st.air) } else { 0.0 }
+    Grid { cols, card_w, two_col, height, wifi_h, hidden: ov.adapters.len() - st.list.len() }
+}
+
+priv fn content(mut ui: gui.Ui, mut st: State, v: net.NetView, primary: Option<u32>, g: Grid, mut asked: Asked) needs { os.Host, desk.All } {
+    let ov = v.overview
+    let hint = !st.show_all && g.hidden > 0
+    let show_wifi = g.wifi_h > 0.0
+    let total = g.height + (if hint { HINT_H } else { 0.0 }) + (if show_wifi { g.wifi_h + GAP } else { 0.0 })
+    let (at, _) = ui.allocate(ui.available_width(), total, .Hover)
+    let y = at.top()
+    if st.list.is_empty() {
+        let r = gui.rect_at(gui.pos2(at.left(), y), at.width(), 150.0)
+        netui.widgets.panel(mut ui, r)
+        netui.widgets.empty_state(mut ui, r.translate(0.0, -16.0), "No physical adapters", "Only virtual and VPN adapters are present.")
+        let button = gui.rect_around(gui.pos2(r.center().x, r.bottom() - 34.0), 150.0, 30.0)
+        if glass.pill_button(mut ui, gui.id("net-if-showall"), button, "Show all adapters", .Accent, false).clicked { asked.show_all = true }
+    }
+    let row_h: f32 = 0.0
+    for k in 0..st.list.len() {
+        let col = k % g.cols
+        let i = st.list[k]
+        let a = ov.adapters[i]
+        let r = gui.rect_at(gui.pos2(at.left() + col.to_f32() * (g.card_w + GAP), y), g.card_w, st.heights[k])
+        row_h = std.f32.max(row_h, st.heights[k])
+        let open = same(st.expanded, a.index)
+        if st.scroll_card && open {
+            ui.scroll_to_rect(r, .Some(.Center))
+            st.scroll_card = false
+        }
+        if ui.clip.intersects(r) {
+            let h = traffic_at(st.hist, a.index)
+            if h == st.hist.len() { st.hist.push(Traffic { index: a.index }) }
+            let look = Look { primary: same(primary, a.index), open, t: st.open[k], two_col: g.two_col, wlan: ov.wifi is .Some(_) }
+            let (clicked, scan) = adapter_card(mut ui, r, a, st.cards[i], look, st.hist[h].rx, st.hist[h].tx, mut asked.copied)
+            if clicked { asked.toggle = .Some(a.index) }
+            if scan {
+                desk.Net.wifi_scan()
+                st.scroll_wifi = true
+            }
+        }
+        if col + 1 == g.cols || k + 1 == st.list.len() {
+            y += row_h + GAP
+            row_h = 0.0
+        }
+    }
+    if st.list.is_empty() { y += 150.0 + GAP }
+    if hint {
+        if hint_row(mut ui, gui.rect_at(gui.pos2(at.left(), y - 4.0), at.width(), HINT_H - 4.0), mut st, g.hidden) { asked.show_all = true }
+        y += HINT_H
+    }
+    if show_wifi {
+        let r = gui.rect_at(gui.pos2(at.left(), y), at.width(), g.wifi_h)
+        wifi_section(mut ui, r, mut st, v.wifi, mut asked.copied)
+        if st.scroll_wifi {
+            // Follow the section while a scan makes it higher, until there are results.
+            ui.scroll_to_rect(r, .Some(.Min))
+            if !v.wifi.scanning { st.scroll_wifi = false }
+        }
+    } else if st.scroll_wifi && ov.wifi is .None { st.scroll_wifi = false }
+}
+
+/// How many adapters are hidden, and a link that shows them. True when it is clicked.
+priv fn hint_row(mut ui: gui.Ui, r: gui.Rect, mut st: State, hidden: u64) -> bool {
+    if st.hint_for != hidden {
+        st.hint_for = hidden
+        st.hint = "$hidden virtual, VPN and inactive adapters hidden"
+    }
+    let g = ui.line_of(st.hint, gui.font(12.5), glass.text3())
+    let w = g.size().x
+    let x = r.center().x - (w + 10.0 + 60.0) / 2.0
+    ui.galley(gui.pos2(x, r.center().y - g.size().y / 2.0), g)
+    let link = gui.rect_at(gui.pos2(x + w + 10.0, r.center().y - 10.0), 60.0, 20.0)
+    let resp = ui.interact(link, gui.id("net-if-hint"), .Click)
+    let t = ui.text(gui.pos2(link.left(), link.center().y), .LeftCenter, "Show all", gui.font_sb(12.5), netui.widgets.LINK)
+    if resp.hovered {
+        ui.segment(gui.pos2(t.left(), t.bottom()), gui.pos2(t.right(), t.bottom()), gui.stroke(1.0, netui.widgets.LINK))
+        ui.set_cursor(.PointingHand)
+    }
+    resp.clicked
+}

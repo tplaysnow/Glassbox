@@ -1,0 +1,403 @@
+/// Which caches, temporary files and big folders this PC has. Port of the discovery part of
+/// `src/storage/cleanup.rs`.
+namespace storage.cleanup
+
+priv const PROFILE: os.Guid = os.Guid { a: 0x5E6C_858F, b: 0x0E22, c: 0x4760, d: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73] }
+priv const LOCAL_APP_DATA: os.Guid = os.Guid { a: 0xF1B3_2785, b: 0x6FBA, c: 0x4FCF, d: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+priv const LOCAL_APP_DATA_LOW: os.Guid = os.Guid { a: 0xA520_A1A4, b: 0x1780, c: 0x4FF6, d: [0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16] }
+priv const ROAMING_APP_DATA: os.Guid = os.Guid { a: 0x3EB6_85DB, b: 0x65F9, c: 0x4CF6, d: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D] }
+priv const PROGRAM_DATA: os.Guid = os.Guid { a: 0x62AB_5D82, b: 0xFDC1, c: 0x4DC3, d: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97] }
+priv const DOWNLOADS: os.Guid = os.Guid { a: 0x374D_E290, b: 0x123F, c: 0x4565, d: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B] }
+
+/// Where Windows and the user keep things.
+priv struct Places {
+    /// %LOCALAPPDATA%
+    local: Option<str>
+    /// %USERPROFILE%\AppData\LocalLow
+    local_low: Option<str>
+    /// %APPDATA%
+    roaming: Option<str>
+    /// %USERPROFILE%
+    home: Option<str>
+    windir: str
+    program_data: Option<str>
+    downloads: Option<str>
+}
+
+priv fn env_var(name: str) -> Option<str> needs { os.Host } {
+    let v = (os.env(name) ?? "").trim()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Rust's `a.or(b)`.
+priv fn either(move a: Option<str>, move b: Option<str>) -> Option<str> { if a is .Some(_) { a } else { b } }
+
+priv fn places() -> Places needs { os.Host } {
+    let home = either(storage.actions.known_folder(PROFILE), env_var("USERPROFILE"))
+    Places {
+        local: either(storage.actions.known_folder(LOCAL_APP_DATA), env_var("LOCALAPPDATA"))
+        local_low: storage.actions.known_folder(LOCAL_APP_DATA_LOW)
+        roaming: either(storage.actions.known_folder(ROAMING_APP_DATA), env_var("APPDATA"))
+        windir: storage.actions.windows_dir()
+        program_data: either(storage.actions.known_folder(PROGRAM_DATA), env_var("ProgramData"))
+        downloads: either(storage.actions.known_folder(DOWNLOADS), under(home, "Downloads"))
+        home
+    }
+}
+
+/// `path` without any "\" or "/" at its end.
+priv fn trim_slashes(path: str) -> view str {
+    let n = path.len()
+    while n > 0 && (path.byte(n - 1) == '\\' || path.byte(n - 1) == '/') { n -= 1 }
+    path[0..n]
+}
+
+priv fn join(base: str, rel: str) -> str { "${trim_slashes(base)}\\$rel" }
+
+priv fn under(base: Option<str>, rel: str) -> Option<str> { if base is .Some(b) { .Some(join(b, rel)) } else { .None } }
+
+/// None if there is no such file or folder, or it can't be asked about.
+priv fn attributes(path: str) -> Option<u32> needs { os.Host } {
+    let a = os.Kernel.file_attributes(nul(storage.actions.long_path(path)))
+    if a == os.INVALID_FILE_ATTRIBUTES { .None } else { .Some(a) }
+}
+
+priv fn is_dir(path: str) -> bool needs { os.Host } { (attributes(path) ?? 0) & os.FILE_ATTRIBUTE_DIRECTORY != 0 }
+
+/// A folder exists, or something on its way is off limits to us (system areas when not elevated).
+priv fn exists_or_denied(path: str) -> bool needs { os.Host } {
+    let a = os.Kernel.file_attributes(nul(storage.actions.long_path(path)))
+    if a == os.INVALID_FILE_ATTRIBUTES { os.Kernel.last_error() == os.ERROR_ACCESS_DENIED } else { a & os.FILE_ATTRIBUTE_DIRECTORY != 0 }
+}
+
+priv fn same_or_inside(child: str, parent: str) -> bool {
+    let c = std.text.lower(child)
+    let p = std.text.lower(parent)
+    c == p || (c.starts_with(p) && c.byte(p.len()) == '\\')
+}
+
+/// Existing folders only, without duplicates or folders nested inside another one of the list.
+priv fn existing(paths: Vec<Option<str>>) -> Vec<str> needs { os.Host } {
+    let out: Vec<str> = []
+    for x in paths {
+        let .Some(raw) = x else { continue }
+        let p = util.trim_end_matches(raw.replace("/", "\\"), "\\")
+        if p.len() < 3 || !is_dir(p) || out.any({ o => same_or_inside(p, o) }) { continue }
+        out.retain { o => !same_or_inside(o, p) }
+        out.push(p)
+    }
+    out
+}
+
+/// Adds `item` with those of its `paths` that exist, if there are any.
+priv fn add(mut list: Vec<storage.CleanItem>, move item: storage.CleanItem, paths: Vec<Option<str>>) needs { os.Host } {
+    item.paths = existing(paths)
+    if !item.paths.is_empty() && !list.any({ i => i.id == item.id }) { list.push(item) }
+}
+
+/// "Chrome", "Chrome and Edge", "Chrome, Edge and Firefox".
+priv fn and_list(names: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Reparse points with this bit in their tag stand for another place.
+priv const NAME_SURROGATE: u32 = 0x2000_0000
+
+/// Subfolders of `dir` that are real folders (never links).
+priv fn subdirs(dir: str) -> Vec<str> needs { os.Host } {
+    let out: Vec<str> = []
+    list_dir(storage.actions.long_path(dir)) { fd =>
+        let e = entry_of(fd)
+        if e.is_dir() && e.tag & NAME_SURROGATE == 0 { out.push(join(dir, lossy(name_of(fd)))) }
+        true
+    }
+    out
+}
+
+/// Cache folders, and the apps they belong to.
+priv struct Caches { paths: Vec<Option<str>> = [], names: Vec<str> = [] }
+
+/// Adds the folders `rels` of `root` that exist. True if any does.
+priv fn add_caches(mut c: Caches, root: str, rels: [str]) -> bool needs { os.Host } {
+    let any = false
+    for rel in rels {
+        let p = join(root, rel)
+        if is_dir(p) { c.paths.push(.Some(p)); any = true }
+    }
+    any
+}
+
+priv fn add_name(mut c: Caches, name: str) { if !c.names.contains(name) { c.names.push(name.clone()) } }
+
+priv const CHROMIUM: [(str, str); 10] = [
+    ("Chrome", r"Google\Chrome\User Data")
+    ("Chrome", r"Google\Chrome Beta\User Data")
+    ("Chrome", r"Google\Chrome SxS\User Data")
+    ("Edge", r"Microsoft\Edge\User Data")
+    ("Edge", r"Microsoft\Edge Beta\User Data")
+    ("Edge", r"Microsoft\Edge Dev\User Data")
+    ("Brave", r"BraveSoftware\Brave-Browser\User Data")
+    ("Vivaldi", r"Vivaldi\User Data")
+    ("Chromium", r"Chromium\User Data")
+    ("Opera", r"Opera Software\Opera Stable")
+]
+priv const PROFILE_CACHES: [str; 5] = [r"Cache\Cache_Data", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"]
+priv const ROOT_CACHES: [str; 4] = ["GrShaderCache", "ShaderCache", "GraphiteDawnCache", "Cache"]
+
+/// Cache folders of every Chromium-based browser profile, plus Firefox's cache2 folders.
+priv fn browser_caches(e: Places) -> Caches needs { os.Host } {
+    let c = Caches {}
+    for (name, rel) in CHROMIUM {
+        let .Some(root) = under(e.local, rel) else { continue }
+        let any = false
+        for profile in subdirs(root) { if add_caches(mut c, profile, PROFILE_CACHES) { any = true } }
+        if add_caches(mut c, root, ROOT_CACHES) { any = true }
+        if any { add_name(mut c, name) }
+    }
+    if under(e.local, r"Mozilla\Firefox\Profiles") is .Some(root) {
+        for profile in subdirs(root) { if add_caches(mut c, profile, ["cache2"]) { add_name(mut c, "Firefox") } }
+    }
+    c
+}
+
+priv const APPS: [(str, str); 10] = [
+    ("VS Code", "Code")
+    ("VS Code Insiders", "Code - Insiders")
+    ("Cursor", "Cursor")
+    ("Discord", "discord")
+    ("Slack", "Slack")
+    ("Teams", r"Microsoft\Teams")
+    ("Postman", "Postman")
+    ("Obsidian", "obsidian")
+    ("Notion", "Notion")
+    ("GitHub Desktop", "GitHub Desktop")
+]
+priv const APP_CACHES: [str; 8] = [
+    "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "CachedData", "CachedExtensionVSIXs"
+]
+
+/// Web caches of popular Electron apps (VS Code, Discord, Slack…), which rebuild them on demand.
+priv fn app_caches(e: Places) -> Caches needs { os.Host } {
+    let c = Caches {}
+    for (name, rel) in APPS {
+        let .Some(root) = under(e.roaming, rel) else { continue }
+        if add_caches(mut c, root, APP_CACHES) { c.names.push(name.clone()) }
+    }
+    c
+}
+
+/// %TEMP%, only if it really is a temp folder (never a profile, drive root or user folder by misconfiguration).
+priv fn user_temp(e: Places) -> Option<str> needs { os.Host } {
+    let out: Vec<u16> = Vec.filled(32768, 0u16)
+    let n = os.Clean.temp_path(32768, mut out)
+    if n == 0 || n >= 32768 { return .None }
+    // Windows shortens it for users with long names ("ALEXAN~1"), and the guards refuse short names.
+    let given = os.from_wide(out)
+    let t = util.trim_end_matches(storage.actions.long_name(given) ?? given, "\\")
+    if looks_temp(t) && !std.text.eq_ignore_ascii_case(t, join(e.windir, "Temp")) && !storage.actions.unsafe_to_empty(t) { .Some(t) } else { .None }
+}
+
+/// A folder on the way to `path`, or `path` itself, is called "temp" or "tmp".
+priv fn looks_temp(path: str) -> bool {
+    for part in path.split("\\") { if std.text.eq_ignore_ascii_case(part, "temp") || std.text.eq_ignore_ascii_case(part, "tmp") { return true } }
+    false
+}
+
+/// Packages\<WSL distro>\LocalState folders holding a virtual disk.
+priv fn wsl_disks(e: Places) -> Vec<Option<str>> needs { os.Host } {
+    let out: Vec<Option<str>> = [under(e.local, r"Docker\wsl"), under(e.local, "wsl")]
+    if under(e.local, "Packages") is .Some(packages) {
+        for p in subdirs(packages) {
+            let state = join(p, "LocalState")
+            if attributes(join(state, "ext4.vhdx")) is .Some(_) { out.push(.Some(state)) }
+        }
+    }
+    out
+}
+
+/// The list of things that can be cleaned or reviewed on this PC (sizes not measured yet: `size` is None).
+/// Fast: only checks which folders exist.
+pub fn discover() -> Vec<storage.CleanItem> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let e = places()
+    let l: Vec<storage.CleanItem> = [storage.CleanItem {
+        id: "recycle-bin", title: "Recycle Bin"
+        detail: "Files you deleted. Emptying the Recycle Bin removes them for good."
+        paths: ["shell:RecycleBinFolder"], action: .EmptyRecycleBin, safety: .Safe
+    }]
+    add_rebuilt(mut l, e)
+    add_downloaded(mut l, e)
+    add_big(mut l, e)
+    add_system(mut l, e)
+    l
+}
+
+/// Something `run` deletes old files from.
+priv fn old_files(id: str, title: str, detail: str) -> storage.CleanItem {
+    storage.CleanItem { id: id.clone(), title: title.clone(), detail: detail.clone(), action: .DeleteOld, safety: .Safe }
+}
+
+/// Temporary files and caches that Windows and apps rebuild.
+priv fn add_rebuilt(mut l: Vec<storage.CleanItem>, e: Places) needs { os.Host } {
+    let local = e.local.clone()
+    add(mut l, old_files(
+        "temp", "Temporary files"
+        "Leftovers from apps and installers. Only files untouched for a day are removed; anything in use is skipped."
+    ), [user_temp(e)])
+    let windows_temp = old_files(
+        "windows-temp", "Windows temporary files"
+        "Temporary files from Windows and its services. Needs administrator rights; files in use are skipped."
+    )
+    windows_temp.needs_admin = true
+    add(mut l, windows_temp, [.Some(join(e.windir, "Temp"))])
+    let browsers = browser_caches(e)
+    add(mut l, old_files(
+        "browser-cache", "Browser caches"
+        "Cached pages and images from ${and_list(browsers.names)}. Sites load a little slower the first time."
+    ), browsers.paths)
+    add(mut l, old_files(
+        "thumbnails", "Thumbnail cache"
+        "Picture and icon previews File Explorer rebuilds when needed. Files Explorer is using are skipped."
+    ), [under(local, r"Microsoft\Windows\Explorer")])
+    add(mut l, old_files(
+        "shader-cache", "Shader caches"
+        "Precompiled graphics shaders. Games and apps rebuild them, so a first launch may stutter briefly."
+    ), [
+        under(local, "D3DSCache")
+        under(local, r"NVIDIA\DXCache")
+        under(local, r"NVIDIA\GLCache")
+        under(e.local_low, r"NVIDIA\PerDriverVersion\DXCache")
+        under(e.local_low, r"NVIDIA\PerDriverVersion\GLCache")
+        under(local, r"AMD\DxCache")
+        under(local, r"AMD\DxcCache")
+        under(local, r"AMD\GLCache")
+        under(local, r"AMD\VkCache")
+        under(local, r"Intel\ShaderCache")
+    ])
+    let apps = app_caches(e)
+    add(mut l, old_files(
+        "app-caches", "App caches"
+        "Web caches of ${and_list(apps.names)}. The apps rebuild them when needed."
+    ), apps.paths)
+    add(mut l, old_files(
+        "error-reports", "Error reports"
+        "Problem reports Windows has already sent or queued. Reports less than a day old are kept."
+    ), [
+        under(local, r"Microsoft\Windows\WER")
+        under(e.program_data, r"Microsoft\Windows\WER\ReportArchive")
+        under(e.program_data, r"Microsoft\Windows\WER\ReportQueue")
+    ])
+    add(mut l, old_files(
+        "crash-dumps", "Crash dumps"
+        "Memory dumps apps left behind when they crashed; only useful for debugging those crashes."
+    ), [under(local, "CrashDumps")])
+}
+
+/// Developer caches that re-download when needed.
+priv fn add_downloaded(mut l: Vec<storage.CleanItem>, e: Places) needs { os.Host } {
+    let local = e.local.clone()
+    add(mut l, old_files(
+        "npm-cache", "npm cache"
+        "Packages npm downloaded before. npm downloads them again when a project needs them."
+    ), [either(env_var("npm_config_cache"), under(local, "npm-cache"))])
+    add(mut l, old_files(
+        "pip-cache", "pip cache"
+        "Python packages pip downloaded before. pip downloads them again when needed."
+    ), [either(env_var("PIP_CACHE_DIR"), under(local, r"pip\Cache"))])
+    add(mut l, old_files(
+        "yarn-cache", "Yarn cache"
+        "Packages Yarn downloaded before. Yarn downloads them again when needed."
+    ), [either(env_var("YARN_CACHE_FOLDER"), under(local, r"Yarn\Cache")), under(local, r"Yarn\Berry\cache")])
+    add(mut l, old_files(
+        "nuget-cache", "NuGet HTTP cache"
+        "NuGet's download cache. Packages are downloaded again when a restore needs them."
+    ), [either(env_var("NUGET_HTTP_CACHE_PATH"), under(local, r"NuGet\v3-cache")), under(local, r"NuGet\plugins-cache")])
+    add(mut l, old_files(
+        "cargo-registry", "Cargo downloads"
+        "Downloaded .crate archives. Cargo downloads them again when a build needs them."
+    ), [under(e.home, r".cargo\registry\cache")])
+    add(mut l, old_files(
+        "go-build", "Go build cache"
+        "Go's compiled build cache. Go rebuilds what it needs (the next build is slower)."
+    ), [either(env_var("GOCACHE"), under(local, "go-build"))])
+}
+
+/// Something the user is only shown.
+priv fn review(id: str, title: str, detail: str) -> storage.CleanItem {
+    storage.CleanItem { id: id.clone(), title: title.clone(), detail: detail.clone(), action: .Open, safety: .Review }
+}
+
+/// Big folders worth a look (they are only opened).
+priv fn add_big(mut l: Vec<storage.CleanItem>, e: Places) needs { os.Host } {
+    add(mut l, review("downloads", "Downloads", "Files you downloaded. Review them and delete what you no longer need."), [e.downloads.clone()])
+    let hugging_face = either(env_var("HF_HUB_CACHE"), either(under(env_var("HF_HOME"), "hub"), under(e.home, r".cache\huggingface")))
+    let models: [(str, Option<str>); 6] = [
+        ("Ollama", either(env_var("OLLAMA_MODELS"), under(e.home, r".ollama\models")))
+        ("LM Studio", under(e.home, r".lmstudio\models"))
+        ("LM Studio", under(e.home, r".cache\lm-studio\models"))
+        ("Hugging Face", hugging_face)
+        ("GPT4All", under(e.local, r"nomic.ai\GPT4All"))
+        ("Jan", under(e.home, r"jan\models"))
+    ]
+    let c = Caches {}
+    for (app, path) in models {
+        if path is .Some(p) && is_dir(p) { add_name(mut c, app) }
+        c.paths.push(path.clone())
+    }
+    add(mut l, review(
+        "ai-models", "AI models"
+        "Models downloaded by ${and_list(c.names)}. Remove the ones you don't use from inside each app."
+    ), c.paths)
+    add(mut l, review(
+        "virtual-disks", "WSL & Docker disks"
+        "Virtual disks of WSL distros and Docker. They grow but never shrink on their own; compact them from WSL or Docker Desktop."
+    ), wsl_disks(e))
+    add(mut l, review(
+        "gradle-caches", "Gradle caches"
+        "Gradle's dependency and build caches. Large, but Gradle rebuilds them (the next build is slower)."
+    ), [either(under(env_var("GRADLE_USER_HOME"), "caches"), under(e.home, r".gradle\caches"))])
+    add(mut l, review(
+        "android", "Android emulators"
+        "Android emulator images. Delete the ones you don't use in Android Studio's Device Manager."
+    ), [either(env_var("ANDROID_AVD_HOME"), under(e.home, r".android\avd"))])
+    add(mut l, review(
+        "nuget-packages", "NuGet packages"
+        "NuGet's global packages folder. Projects restore what they need on their next build."
+    ), [either(env_var("NUGET_PACKAGES"), under(e.home, r".nuget\packages"))])
+    add(mut l, review(
+        "pnpm-store", "pnpm store"
+        "Packages shared with your projects through hard links. Clean it with “pnpm store prune”."
+    ), [under(e.local, r"pnpm\store"), under(e.home, ".pnpm-store")])
+}
+
+/// Something Windows' own Disk Cleanup handles.
+priv fn disk_cleanup_item(id: str, title: str, detail: str) -> storage.CleanItem {
+    storage.CleanItem { id: id.clone(), title: title.clone(), detail: detail.clone(), action: .DiskCleanup, safety: .System, needs_admin: true }
+}
+
+/// System areas.
+priv fn add_system(mut l: Vec<storage.CleanItem>, e: Places) needs { os.Host } {
+    add(mut l, disk_cleanup_item(
+        "windows-update", "Windows Update files"
+        "Update files Windows no longer needs. Disk Cleanup removes them safely."
+    ), [.Some(join(e.windir, r"SoftwareDistribution\Download"))])
+    let delivery = join(e.windir, r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache")
+    if exists_or_denied(delivery) {
+        let item = disk_cleanup_item(
+            "delivery-optimization", "Delivery Optimization"
+            "Update files cached to share with other PCs. Disk Cleanup removes them safely."
+        )
+        item.paths = [delivery]
+        l.push(item)
+    }
+    add(mut l, disk_cleanup_item(
+        "windows-old", "Previous Windows installation"
+        "Kept after an upgrade so you can go back. Removing it with Disk Cleanup means you can't roll back."
+    ), [.Some("${storage.letter_text(storage.actions.system_drive() ?? 'C')}:\\Windows.old")])
+}

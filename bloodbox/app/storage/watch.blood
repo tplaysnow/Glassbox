@@ -1,0 +1,175 @@
+/// The hub's worker: lists volumes and disks and measures their activity while somebody looks. Port of
+/// `worker` in `src/storage/mod.rs`, which looks every 200 ms whether something is due; this one waits until
+/// it is, or until something is asked of it.
+namespace storage
+
+// Seconds between two looks.
+priv const VOLUMES_EVERY: f64 = 2.0
+priv const DISKS_EVERY: f64 = 60.0
+/// While the Disks page is on.
+priv const DISKS_OFTEN: f64 = 15.0
+priv const RATES_EVERY: f64 = 1.0
+
+/// What is asked of the worker right now.
+@derive(Copy)
+priv struct Plan {
+    /// Somebody wants something.
+    active: bool = false
+    /// The tab is on screen. Nobody sees it while only an AI app wants its data: no frames for that.
+    shown: bool = false
+    volumes_now: bool = false
+    disks_now: bool = false
+    disks_every: f64 = DISKS_EVERY
+    /// Overview or Disks: the pages with live activity.
+    rates: bool = false
+}
+
+priv fn plan_of(mut s: State, now: os.Instant) -> Plan {
+    let p = Plan { shown: s.shown is .Some(_) }
+    p.active = p.shown || s.wanted.any(now)
+    if !p.active { return p }
+    p.volumes_now = std.mem.take(mut s.vols_now)
+    p.disks_now = std.mem.take(mut s.disks_now)
+    // On screen, or asked for by an AI app.
+    let on = [s.shown == .Some(q) || s.wanted.wants(q.index(), now) for q in PAGES]
+    if on[Page.Disks.index()] { p.disks_every = DISKS_OFTEN }
+    p.rates = on[Page.Overview.index()] || on[Page.Disks.index()]
+    p
+}
+
+/// When something last done `at` is due again. None: never done yet, so now.
+priv fn due(at: Option<os.Instant>, every: f64, now: os.Instant) -> os.Instant { if at is .Some(t) { t.plus(every) } else { now } }
+
+priv fn watch(h: StorHub) needs { os.Host } {
+    let vols = storage.volumes.Lister.new(h.volumes)
+    let perf = storage.perf.Perf.new()
+    let last_vols: Option<os.Instant> = .None
+    let last_disks: Option<os.Instant> = .None
+    let last_rates: Option<os.Instant> = .None
+    let _ = os.quiet_errors()
+    while true {
+        let now = os.now()
+        let plan = with(h) { mut s => plan_of(mut s, now) }
+        if !plan.active { h.wake.wait_forever(); continue }
+        if plan.volumes_now || due(last_vols, VOLUMES_EVERY, now) <= now {
+            last_vols = .Some(now)
+            let res = vols.refresh()
+            let at = os.now()
+            if with(h, { mut s => take_volumes(mut s, vols.list, res, at) }) && plan.shown { h.waker.wake() }
+        }
+        now = os.now()
+        if plan.disks_now || h.health.pending() || due(last_disks, plan.disks_every, now) <= now {
+            last_disks = .Some(now)
+            let fresh = h.health.list(h.volumes, vols.list)
+            let at = os.now()
+            with(h) { mut s => take_disks(mut s, mut fresh, at) }
+            if plan.shown { h.waker.wake() }
+        }
+        now = os.now()
+        if plan.rates && due(last_rates, RATES_EVERY, now) <= now {
+            last_rates = .Some(now)
+            perf.sample()
+            let at = os.now()
+            with(h) { mut s => take_rates(mut s, perf.latest, at) }
+            if plan.shown { h.waker.wake() }
+        }
+        now = os.now()
+        let next = std.num.min(due(last_vols, VOLUMES_EVERY, now).ns, due(last_disks, plan.disks_every, now).ns)
+        if plan.rates { next = std.num.min(next, due(last_rates, RATES_EVERY, now).ns) }
+        if next > now.ns { let _ = h.wake.wait(os.Instant { ns: next }.since(now)) }
+    }
+}
+
+/// Takes over what `Lister.refresh` found. True if there is something new to see.
+priv fn take_volumes(mut s: State, list: [Volume], res: Result<storage.volumes.Change, str>, at: os.Instant) -> bool {
+    let first = s.drives.updated is .None
+    s.drives.updated = .Some(at)
+    match res {
+        .Err(e) => {
+            if s.drives.error == .Some(e.clone()) { return false }
+            s.drives.error = .Some(e.clone())
+            drives_changed(mut s, true)
+            return true
+        }
+        .Ok(.Same) => {}
+        .Ok(.Space) => {
+            for v in list {
+                if s.drives.volumes.find_index({ x => x.guid_path == v.guid_path }) is .Some(i) {
+                    s.drives.volumes[i].total = v.total
+                    s.drives.volumes[i].free = v.free
+                }
+            }
+            drives_changed(mut s, false)
+            return true
+        }
+        .Ok(.All) => {
+            let new = list.to_vec()
+            // Keep the live counters until the next sample.
+            for v in mut new {
+                for old in s.drives.volumes {
+                    if old.guid_path == v.guid_path {
+                        v.read_ps = old.read_ps
+                        v.write_ps = old.write_ps
+                        v.active = old.active
+                    }
+                }
+            }
+            s.drives.volumes = move new
+            s.drives.error = .None
+            drives_changed(mut s, true)
+            return true
+        }
+    }
+    if first { drives_changed(mut s, true) }
+    first
+}
+
+/// Takes over a fresh list of disks; they keep their live numbers and histories.
+priv fn take_disks(mut s: State, mut fresh: Vec<Disk>, at: os.Instant) {
+    for d in mut fresh {
+        if s.drives.disks.find_index({ x => x.number == d.number }) is .Some(i) {
+            let old = s.drives.disks[i]
+            d.active = old.active
+            d.read_ps = old.read_ps
+            d.write_ps = old.write_ps
+            d.queue = old.queue
+            d.latency_ms = old.latency_ms
+            d.active_hist = std.mem.take(mut s.drives.disks[i].active_hist)
+            d.read_hist = std.mem.take(mut s.drives.disks[i].read_hist)
+            d.write_hist = std.mem.take(mut s.drives.disks[i].write_hist)
+        }
+    }
+    s.drives.disks = std.mem.take(mut fresh)
+    s.drives.disks_updated = .Some(at)
+    drives_changed(mut s, true)
+}
+
+/// Takes over a sample of the disks' activity.
+priv fn take_rates(mut s: State, p: storage.perf.PerfSample, at: os.Instant) {
+    let (read, write): (f64, f64) = (0.0, 0.0)
+    for x in p.disks {
+        read += x.read_ps
+        write += x.write_ps
+        if s.drives.disks.find_index({ d => d.number == x.number }) is .Some(i) {
+            s.drives.disks[i].active = x.active
+            s.drives.disks[i].read_ps = x.read_ps
+            s.drives.disks[i].write_ps = x.write_ps
+            s.drives.disks[i].queue = x.queue
+            s.drives.disks[i].latency_ms = x.latency_ms
+            push_hist(mut s.drives.disks[i].active_hist, x.active)
+            push_hist(mut s.drives.disks[i].read_hist, x.read_ps.to_f32())
+            push_hist(mut s.drives.disks[i].write_hist, x.write_ps.to_f32())
+        }
+    }
+    for x in p.volumes {
+        if s.drives.volumes.find_index({ v => v.letter == .Some(x.letter) }) is .Some(i) {
+            s.drives.volumes[i].read_ps = x.read_ps
+            s.drives.volumes[i].write_ps = x.write_ps
+            s.drives.volumes[i].active = x.active
+        }
+    }
+    push_hist(mut s.drives.read_hist, read.to_f32())
+    push_hist(mut s.drives.write_hist, write.to_f32())
+    if p.rates { s.drives.rates_updated = .Some(at) }
+    drives_changed(mut s, false)
+}

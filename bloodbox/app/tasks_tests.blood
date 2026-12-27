@@ -1,0 +1,92 @@
+namespace tasks
+
+/// (pid, parent, name, start time), all fictional.
+pub fn sample(list: [(u32, u32, str, u64)]) -> collector.Snapshot {
+    let s = collector.Snapshot {
+        cpu_total: 12.0, per_core: [12.0, 12.0, 12.0, 12.0], logical: 4, physical: .Some(2), cpu_brand: "Test CPU"
+        mem_used: 6 << 30, mem_total: 16 << 30, uptime: 100
+    }
+    for (pid, ppid, name, start) in list {
+        s.procs.push(collector.ProcInfo {
+            pid
+            ppid: if ppid != 0 { .Some(ppid) } else { .None }
+            name: name.clone(), exe: .Some("C:\\Apps\\$name"), cmd: name.clone(), user: .Some("alex")
+            cpu: (pid % 7).to_f32(), cores: 0.1, mem: pid.to_u64() << 20
+            start_time: start, create: start.to_i64() * 10_000_000, cpu_time_ms: 5
+        })
+    }
+    s
+}
+
+fn at(s: collector.Snapshot, pid: u32) -> u64 { s.find(pid) ?? std.u64.MAX }
+
+fn parent_of(s: collector.Snapshot, pid: u32) -> Option<u32> { if parent(s, s.procs[at(s, pid)]) is .Some(p) { .Some(p.pid) } else { .None } }
+
+test "families" {
+    // 30's "child" 31 is older than it: 30 only reused its real parent's PID. 40 names itself as parent.
+    let s = sample([(10, 0, "a.exe", 1), (11, 10, "b.exe", 2), (12, 11, "c.exe", 3), (13, 10, "d.exe", 2), (30, 10, "e.exe", 9), (31, 30, "f.exe", 5), (40, 40, "g.exe", 1)])
+    assert parent_of(s, 12) == .Some(11)
+    assert parent_of(s, 31) is .None && parent_of(s, 40) is .None && parent_of(s, 10) is .None
+    assert [s.procs[i].pid for i in children(s, s.procs[at(s, 10)])] == [11u32, 13, 30]
+    let d: Vec<u32> = [s.procs[i].pid for i in descendants(s, 10)]
+    assert d.len() == 4 && !d.contains(31) && !d.contains(10)
+    // Children end before their parents.
+    assert d.index_of(12)? < d.index_of(11)?
+    assert descendants(s, 40).is_empty() && descendants(s, 999).is_empty()
+}
+
+test "critical processes are refused" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let s = sample([(4, 0, "System", 1), (500, 4, "smss.exe", 2), (600, 0, "LSASS.exe", 2), (700, 0, "app.exe", 3), (701, 700, "winlogon.exe", 4), (800, 0, "ok.exe", 5)])
+        for pid in [4u32, 500, 600] {
+            let .Err(e) = end(s, pid, s.procs[at(s, pid)].create, false) else { assert false; return }
+            assert e.contains("critical to Windows")
+        }
+        // A tree that holds one is refused as a whole; the process alone wouldn't be.
+        let app = s.procs[at(s, 700)]
+        assert refusal(s, app, true) == .Some("app.exe started winlogon.exe, which is critical to Windows. ${brand.NAME} won't end that tree.")
+        assert refusal(s, app, false) is .None
+        assert refusal(s, s.procs[at(s, 500)], false) == .Some("smss.exe is critical to Windows. ${brand.NAME} won't end it.")
+        // Not the process that was seen, or not there at all: nothing is touched.
+        assert end(s, 800, 1, false) == .Err("That process has already exited.")
+        assert end(s, 12345, 1, true) == .Err("That process has already exited.")
+    } }
+}
+
+/// A process of our own that starts another: `cmd` running `ping`, which only waits, and then waiting itself.
+fn spawn_tree() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("cmd")
+    cmd.args = ["/d", "/k", "ping -n 60 127.0.0.1"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+test "a tree of our own ends as a whole, and only what the snapshot saw" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_tree()?
+        let pid = child.pid()
+        let s = collector.Snapshot {}
+        // Until its ping runs.
+        for _ in 0..50 {
+            s = collector.look()
+            if descendants(s, pid).any({ k => s.procs[k].name == "PING.EXE" }) { break }
+            os.sleep_ms(50)
+        }
+        let i = at(s, pid)
+        let below = descendants(s, pid)
+        assert s.procs[i].name == "cmd.exe" && s.procs[i].ppid == .Some(os.Kernel.current_process_id())
+        // `cmd` may have a console host beside the ping.
+        assert below.len() >= 1 && below.len() <= 2
+        assert below.any { k => s.procs[k].name == "PING.EXE" }
+        // Someone else's start time: refused before anything happens.
+        assert end(s, pid, s.procs[i].create + 1, true) == .Err("That process has already exited.")
+        assert collector.program_of(pid) is .Some(_)
+        let said = end(s, pid, s.procs[i].create, true)
+        assert said == .Ok(if below.len() == 1 { "Ended cmd.exe and 1 child process" } else { "Ended cmd.exe and 2 child processes" })
+        let done = try child.wait_within(5_000_000_000)
+        let ended = done is .Ok(.Some(_))
+        // A second time there is nothing left to end.
+        let again = end(s, pid, s.procs[i].create, false)
+        std.sys.IoChild.abort(move child)
+        assert ended && again is .Err(_)
+    } }
+}

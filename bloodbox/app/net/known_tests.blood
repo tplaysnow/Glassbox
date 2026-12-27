@@ -1,0 +1,57 @@
+namespace net.known
+
+test "known devices: written and read back, whatever is in the file" {
+    let m: Vec<Entry> = [
+        Entry { key: "aa:bb:cc:dd:ee:ff", first_seen: 10, last_seen: 20, name: .Some("Tab\there\\x\nnl"), label: .Some("Label") }
+        Entry { key: "ip:192.168.1.5", first_seen: 5, last_seen: 6 }
+    ]
+    let text = render(m, .None)
+    assert parse("${text}garbage line\n\tno key\t1\t2\nkey\tx\ty\n\u{0}\u{1}\n") == m
+    assert parse(text.replace("\n", "\r\n")) == m
+    assert parse("k\t5\t3\n") == [Entry { key: "k", first_seen: 5, last_seen: 5 }]
+}
+
+test "known devices: an older snapshot never replaces a newer one" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Only with the data folder moved: the tests of this program set it.
+        if os.env("BLOODBOX_DATA") is .None { return }
+        let s = Store { book: os.Global.new(Book {}), written: os.Global.new<u64>(0) }
+        s.with { mut b => b.set_name("aa:bb:cc:dd:ee:01", .Some(" Older\t"), 7) }
+        let older = s.snapshot()
+        s.with { mut b => b.set_name("aa:bb:cc:dd:ee:01", .Some("Newer"), 8) }
+        let newer = s.snapshot()
+        newer.write()
+        older.write()
+        let back = parse(brand.read_data(FILE) ?? "")
+        assert back.len() == 1 && back[0].name == .Some("Newer") && back[0].first_seen == 7
+        let again = Store.load()
+        assert again.with({ mut b => b.name("aa:bb:cc:dd:ee:01") }) == .Some("Newer")
+        let _ = try std.sys.Fs.remove("${brand.data_dir()}\\$FILE")
+    } }
+}
+
+test "known devices: sightings" {
+    let b = Book {}
+    assert b.is_empty() && b.seen("aa", 5, .Some("  "))
+    assert !b.seen("aa", 3, .Some(" Printer ")) && b.label("aa") == .Some("Printer")
+    assert b.all[0].last_seen == 5 && b.first_seen("aa") == .Some(5)
+    let _ = b.seen("aa", 9, .None)
+    assert b.label("aa") == .Some("Printer") && b.all[0].last_seen == 9
+    b.set_name("bb", .None, 1)
+    assert b.all.len() == 1 && b.name("aa") is .None
+    b.set_name("aa", .Some("a\tb"), 1)
+    assert b.name("aa") == .Some("a b")
+    b.set_name("aa", .Some("  "), 1)
+    assert b.name("aa") is .None
+}
+
+test "known devices: the longest unseen without a name are forgotten" {
+    let b = Book {}
+    for i in 0..2010u64 { let _ = b.seen("k${std.text.fmt_hex_u64(i, 4)}", if i < 20 { 5 } else { 100 + i }, .None) }
+    b.set_name("k0000", .Some("Kept"), 1)
+    let back = parse(b.text())
+    assert back.len() == 2000 && back[0].key == "k0000"
+    let old: u64 = 0
+    for e in back { if e.last_seen == 5 { old += 1 } }
+    assert old == 10
+}

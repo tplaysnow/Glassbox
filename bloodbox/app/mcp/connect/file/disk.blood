@@ -1,0 +1,227 @@
+/// Files the way Rust's standard library handles them: long paths, links, and the second way of deleting and
+/// replacing that Windows needs now and then. Failures are Windows' error codes.
+namespace mcp.connect.file
+
+/// Longer paths need the `\\?\` form.
+priv const LEGACY_MAX_PATH: u64 = 248
+priv const ERROR_SHARING_VIOLATION: u32 = 32
+priv const ERROR_INVALID_NAME: u32 = 123
+priv const ERROR_DIR_NOT_EMPTY: u32 = 145
+priv const SHARE_ALL: u32 = 7
+
+/// What there is to know about a file or folder without opening it.
+@derive(Copy)
+pub struct Meta {
+    pub attributes: u32 = 0
+    /// Windows' ticks.
+    pub created: i64 = 0
+    pub written: i64 = 0
+    pub len: u64 = 0
+    /// It stands for another file or folder.
+    pub link: bool = false
+}
+
+pub fn Meta.is_dir(m: Meta) -> bool { m.attributes & os.FILE_ATTRIBUTE_DIRECTORY != 0 && !m.link }
+
+pub fn is_file(path: str) -> bool needs { os.Host } { meta(path, true) is .Ok(m) && !m.is_dir() && !m.link }
+pub fn is_dir(path: str) -> bool needs { os.Host } { meta(path, true) is .Ok(m) && m.is_dir() }
+
+/// Seconds since `ticks`; negative if that is still to come.
+pub fn age(ticks: i64) -> f64 needs { os.Host } {
+    let now = os.FileTime {}
+    os.Kernel.system_time(mut now)
+    (now.ticks() - ticks).to_f64() / 1.0e7
+}
+
+pub fn not_found(code: u32) -> bool { code == 2 || code == 3 || code == 15 || code == 53 || code == 67 }
+priv fn exists_already(code: u32) -> bool { code == 80 || code == 183 }
+
+priv fn full(units: [u16]) -> str needs { os.Host } {
+    let none: [u16; 1] = [0]
+    let n = os.Kernel.full_path(units, 0, mut none, .None).to_u64()
+    if n == 0 { return "" }
+    let out: Vec<u16> = Vec.filled(n, 0u16)
+    let got = os.Kernel.full_path(units, n.to_u32(), mut out, .None).to_u64()
+    if got >= n { return "" }
+    os.from_wide(out)
+}
+
+/// `path` for Windows. None if there is a zero in it: Windows would only see what is before that.
+pub fn long(path: str) -> Option<Vec<u16>> needs { os.Host } {
+    if path.contains("\u{0}") { return .None }
+    let units = os.wide(path)
+    if path.is_empty() || path.starts_with(r"\\?\") || path.starts_with(r"\??\") { return .Some(units) }
+    if units.len() < LEGACY_MAX_PATH && settled(path) { return .Some(units) }
+    .Some(os.wide(verbatim(full(units))))
+}
+
+/// The same on every drive and in every folder: `C:`, `C:\…` or `\\…`.
+priv fn settled(path: str) -> bool {
+    (mcp.connect.text.peek(path, 1) == ':' && !is_slash(path, 0) && (path.len() == 2 || is_slash(path, 2))) || (is_slash(path, 0) && is_slash(path, 1))
+}
+
+priv fn is_slash(path: str, i: u64) -> bool { mcp.connect.text.peek(path, i) == '\\' || mcp.connect.text.peek(path, i) == '/' }
+
+priv fn verbatim(path: str) -> str {
+    if path.starts_with(r"\\.\") { return "\\\\?\\${path[4..]}" }
+    if path.starts_with(r"\\?\") || path.starts_with(r"\??\") { return path.clone() }
+    if path.starts_with(r"\\") { return "\\\\?\\UNC\\${path[2..]}" }
+    if mcp.connect.text.peek(path, 1) == ':' && mcp.connect.text.peek(path, 2) == '\\' { "\\\\?\\$path" } else { path.clone() }
+}
+
+/// Opens a file; the handle is the caller's.
+pub fn open(path: str, access: u32, share: u32, how: u32, flags: u32) -> Result<u64, u32> needs { os.Host } {
+    let .Some(p) = long(path) else { return .Err(ERROR_INVALID_NAME) }
+    let h = os.Kernel.create_file(p, access, share, .None, how, flags, 0)
+    if h == os.INVALID_HANDLE { .Err(os.Kernel.last_error()) } else { .Ok(h) }
+}
+
+/// About what is at `path`, or if `follow`, about what that leads to.
+pub fn meta(path: str, follow: bool) -> Result<Meta, u32> needs { os.Host } {
+    let .Some(p) = long(path) else { return .Err(ERROR_INVALID_NAME) }
+    let f = os.FileAttributes {}
+    if os.Files.attributes_ex(p, 0, mut f) != 0 && f.attributes & os.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return .Ok(Meta { attributes: f.attributes, created: f.created.ticks(), written: f.written.ticks(), len: size(f.size_high, f.size_low) })
+    }
+    // A link of some kind, not there, or Windows won't tell this way.
+    let flags = os.FILE_FLAG_BACKUP_SEMANTICS | (if follow { 0u32 } else { os.FILE_FLAG_OPEN_REPARSE_POINT })
+    let h = os.Kernel.create_file(p, 0, SHARE_ALL, .None, os.OPEN_EXISTING, flags, 0)
+    if h == os.INVALID_HANDLE {
+        let code = os.Kernel.last_error()
+        if code != ERROR_SHARING_VIOLATION && code != os.ERROR_ACCESS_DENIED { return .Err(code) }
+        // The folder it is in may still say.
+        let .Some(m) = listed(p) else { return .Err(code) }
+        return if follow && m.link { .Err(code) } else { .Ok(m) }
+    }
+    defer { let _ = os.Kernel.close(h) }
+    let i = os.FileInfo {}
+    if os.Kernel.file_info(h, mut i) == 0 { return .Err(os.Kernel.last_error()) }
+    let link = !follow && i.attributes & os.FILE_ATTRIBUTE_REPARSE_POINT != 0 && listed(p) is .Some(m) && m.link
+    .Ok(Meta { attributes: i.attributes, created: i.created.ticks(), written: i.written.ticks(), len: size(i.size_high, i.size_low), link })
+}
+
+priv fn size(high: u32, low: u32) -> u64 { (high.to_u64() << 32) | low.to_u64() }
+
+/// As the folder lists it.
+priv fn listed(path: [u16]) -> Option<Meta> needs { os.Host } {
+    let d = os.FindData {}
+    let h = os.Kernel.find_first(path, 1, mut d, 0, .None, 0)
+    if h == os.INVALID_HANDLE { return .None }
+    let _ = os.Kernel.find_close(h)
+    .Some(found(d))
+}
+
+/// Not every reparse point is a link; those that are have this bit in their tag.
+priv fn found(d: os.FindData) -> Meta {
+    let link = d.attributes & os.FILE_ATTRIBUTE_REPARSE_POINT != 0 && d.reparse_tag & 0x2000_0000 != 0
+    Meta { attributes: d.attributes, created: d.created.ticks(), written: d.written.ticks(), len: size(d.size_high, d.size_low), link }
+}
+
+/// The folders in `dir`, links to folders not included.
+pub fn folders(dir: str) -> Vec<str> needs { os.Host } {
+    let out: Vec<str> = []
+    let .Some(p) = long(std.path.join_in(.Windows, dir, "*")) else { return out }
+    let d = os.FindData {}
+    let h = os.Kernel.find_first(p, 1, mut d, 0, .None, 0)
+    if h == os.INVALID_HANDLE { return out }
+    while true {
+        let name = os.from_wide(d.name)
+        if name != "." && name != ".." && found(d).is_dir() { out.push(std.path.join_in(.Windows, dir, name)) }
+        if os.Kernel.find_next(h, mut d) == 0 { break }
+    }
+    let _ = os.Kernel.find_close(h)
+    out
+}
+
+/// Where the links in `path` lead in the end.
+pub fn real_path(path: str) -> Option<str> needs { os.Host } {
+    let .Ok(h) = open(path, 0, SHARE_ALL, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS) else { return .None }
+    defer { let _ = os.Kernel.close(h) }
+    let none: [u16; 1] = [0]
+    let n = os.Kernel.final_path(h, mut none, 0, 0).to_u64()
+    if n == 0 { return .None }
+    let out: Vec<u16> = Vec.filled(n + 1, 0u16)
+    let got = os.Kernel.final_path(h, mut out, n.to_u32() + 1, 0).to_u64()
+    if got == 0 || got > n { .None } else { .Some(os.from_wide(out)) }
+}
+
+/// What is left in an open file, up to `limit` bytes.
+priv fn read_up_to(h: u64, limit: u64) -> Result<Vec<u8>, u32> needs { os.Host } {
+    let info = os.FileInfo {}
+    let _ = os.Kernel.file_info(h, mut info)
+    // One more byte than it has, to see the end without another round.
+    let out: Vec<u8> = Vec.zeroed_u8(std.num.min(size(info.size_high, info.size_low) + 1, limit))
+    let n: u64 = 0
+    while n < limit {
+        if n == out.len() { out.resize_u8(std.num.min(n * 2 + 4096, limit), 0) }
+        let done: u32 = 0
+        let room = out.len() - n
+        if os.Secrets.read(os.ptr(h), mut out.slice_mut(n, n + room), room.to_u32(), mut done, .None) == 0 { return .Err(os.Kernel.last_error()) }
+        if done == 0 { break }
+        n += done.to_u64()
+    }
+    out.truncate(n)
+    .Ok(out)
+}
+
+/// Writes all of `data` and waits until it is on the disk. 0, or why not.
+priv fn write_all(h: u64, data: [u8]) -> u32 needs { os.Host } {
+    let at: u64 = 0
+    while at < data.len {
+        let done: u32 = 0
+        if os.Secrets.write(os.ptr(h), data[at..], std.num.min(data.len - at, 0x4000_0000).to_u32(), mut done, .None) == 0 { return os.Kernel.last_error() }
+        at += done.to_u64()
+    }
+    if os.Connect.flush(h) == 0 { os.Kernel.last_error() } else { 0 }
+}
+
+/// Deletes a file, also a read-only one. 0, or why not.
+pub fn remove(path: str) -> u32 needs { os.Host } {
+    let .Some(p) = long(path) else { return ERROR_INVALID_NAME }
+    if os.Connect.delete(p) != 0 { return 0 }
+    let code = os.Kernel.last_error()
+    if code == os.ERROR_ACCESS_DENIED && open(path, os.DELETE, SHARE_ALL, os.OPEN_EXISTING, os.FILE_FLAG_OPEN_REPARSE_POINT) is .Ok(h) {
+        // FileDispositionInfoEx: delete it, at once, never mind read-only.
+        let ok = with_info(h, 21, 4) { at => os.store_u32(at, 0x13) }
+        let _ = os.Kernel.close(h)
+        if ok { return 0 }
+    }
+    code
+}
+
+/// Gives the file at `from` the name `to`, in the place of the one that has it. 0, or why not.
+priv fn replace(from: str, to: str) -> u32 needs { os.Host } {
+    let (.Some(a), .Some(b)) = (long(from), long(to)) else { return ERROR_INVALID_NAME }
+    if os.Kernel.move_file(a, b, 1) != 0 { return 0 }
+    let code = os.Kernel.last_error()
+    if code != os.ERROR_ACCESS_DENIED { return code }
+    let .Ok(h) = open(from, os.DELETE, SHARE_ALL, os.OPEN_EXISTING, os.FILE_FLAG_OPEN_REPARSE_POINT | os.FILE_FLAG_BACKUP_SEMANTICS) else { return code }
+    let bytes = b.len() * 2
+    // FileRenameInfoEx: replace what is there, even while someone has it open.
+    let ok = with_info(h, 22, 20 + bytes) { at =>
+        os.store_u32(at, 3)
+        os.store_u32(at + 16, (bytes - 2).to_u32())
+        let _ = os.Kernel.copy_in_wide(os.ptr(at + 20), b, std.ffi.CSize.from_u64(bytes))
+    }
+    let why = os.Kernel.last_error()
+    let _ = os.Kernel.close(h)
+    if ok { 0 } else if why == ERROR_DIR_NOT_EMPTY { why } else { code }
+}
+
+/// Tells Windows something about an open file: `fill` writes it at the address it gets.
+priv fn with_info(h: u64, class: u32, bytes: u64, fill: u64 -> ()) -> bool needs { os.Host } {
+    let at = os.alloc(bytes)
+    fill(at)
+    let ok = os.Clean.set_info(h, class, os.ptr(at), bytes.to_u32()) != 0
+    let code = os.Kernel.last_error()
+    os.free(at)
+    os.Kernel.set_last_error(code)
+    ok
+}
+
+/// `path` from the root of its drive on. None if it says nothing.
+pub fn absolute(path: str) -> Option<str> needs { os.Host } {
+    if path.starts_with(r"\\?\") { return .Some(path.clone()) }
+    let all = if path == "" || path.contains("\u{0}") { "" } else { full(os.wide(path)) }
+    if all == "" { .None } else { .Some(all) }
+}

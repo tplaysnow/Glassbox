@@ -1,0 +1,413 @@
+/// The hub: what the user allows, requests and their answers, the activity list. Port of src/mcp/tests.rs.
+namespace mcp
+
+const WAIT_HERE: f64 = 0.4
+
+/// What has to be there; without it the test ends right here.
+pub fn must<T: ?Discard>(move o: Option<T>) -> T {
+    match move o {
+        .Some(x) => move x
+        .None => {
+            let nothing: Vec<u64> = []
+            if nothing[0] == 0 { must(.None) } else { must(.None) }
+        }
+    }
+}
+
+/// A hub that serves and saves nothing. Its workers sleep: nobody looks at what they measure.
+pub fn test_hub() -> McpHub needs { os.Host } {
+    let w = os.Waker.none()
+    let back = Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor: storage.StorHub.new(w), gpu: gpu.GpuHub.new(w) }
+    McpHub { ask_wait: WAIT_HERE, ..McpHub.quietly(w, back, true) }
+}
+
+priv fn try_tool(name: str, risk: mcp.tool.Risk) -> mcp.tool.Tool {
+    mcp.tool.Tool {
+        name: name.clone(), title: "Try it", about: "", risk, args: [mcp.tool.text("what", "What."), mcp.tool.reason()]
+        doing: { a => "Tried ${a.text_or("what", "it")}" }, run: mcp.tools.nothing()
+    }
+}
+
+priv fn args_of(t: mcp.tool.Tool, text: str) -> mcp.tool.Args {
+    let j = mcp.json.parse(text).ok() ?? mcp.json.Json.Null
+    let got = t.check(.Some(j))
+    assert got.is_ok()
+    must(got.ok())
+}
+
+priv fn app(name: str, program: str, off: os.Flag) -> Caller needs { os.Host } {
+    Caller { name: name.clone(), program: if program == "" { .None } else { .Some(program.clone()) }, wire: Wire { off, streaming: os.Flag.new() } }
+}
+
+/// Calls a made-up tool; one that changes something asks first.
+priv fn call_from(h: McpHub, move from: Caller, name: str, risk: mcp.tool.Risk, text: str) -> str needs { os.Host } {
+    let t = try_tool(name, risk)
+    let args = args_of(t, text)
+    let reply = h.call_as(move from, move t, args) { cx =>
+        if risk != .Change { return mcp.tool.ok(.Obj([("seen", .Bool(true))])) }
+        let what = args.text_or("what", "it")
+        let act: Act = .Pretend { done: "Changed $what", secs: if what == "slow" { WAIT_HERE * 2.0 } else { 0.0 }, trouble: if what == "trouble" { .Some("It broke.") } else { .None } }
+        cx.hub.ask(cx, Ask { title: "Change $what", detail: "all\nof it", always: true }, move act)
+    }
+    said_by(reply)
+}
+
+priv fn said_by(r: Result<mcp.tool.Output, str>) -> str { match r { .Ok(o) => o.data.text(), .Err(e) => e.clone() } }
+
+priv fn call(h: McpHub, name: str, risk: mcp.tool.Risk, text: str) -> str needs { os.Host } { call_from(h, app("App", "app.exe", os.Flag.new()), name, risk, text) }
+
+/// A context to collect with.
+priv fn context(h: McpHub, name: str) -> Ctx needs { os.Host } {
+    Ctx { hub: h, back: h.back, from: app(name, "", os.Flag.new()), tool: try_tool("look", .Look), what: "", entry: 0, reason: .None }
+}
+
+/// The request on screen, once there is one.
+pub fn asked_for(h: McpHub) -> Request needs { os.Host } {
+    for _ in 0..400u64 {
+        let v = h.view()
+        if v.requests.len() > 0 { return v.requests[0].clone() }
+        os.sleep_ms(5)
+    }
+    assert "nothing was asked" == ""
+    Request { id: 0, client: "", program: .None, title: "", detail: "", items: [], reason: .None, cost: .Free, always: false, at: os.now() }
+}
+
+/// A user who answers the next request.
+priv fn user(h: McpHub, a: Answer) -> std.sys.Thread<Request> needs { os.Host } {
+    must((std.sys.Thread.spawn((h, a), os.named("user")) { move j =>
+        let (h, a) = j
+        let r = asked_for(h)
+        h.answer(r.id, a)
+        r
+    }).ok())
+}
+
+priv fn last(h: McpHub) -> Entry needs { os.Host } { h.view().log[0].clone() }
+priv fn failed_with(o: Outcome) -> str { if o is .Failed(why) { why.clone() } else { "" } }
+
+test "looking is free and changing is asked" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        assert call(h, "look", .Look, "{}") == "{\"seen\":true}"
+        assert last(h).text == "Tried it" && last(h).outcome == .Done
+
+        let u = user(h, .Allow)
+        assert call(h, "change", .Change, "{\"what\":\"a\",\"reason\":\"Because\\u202e it's\\n needed\"}") == "{\"done\":\"Changed a\"}"
+        let r = u.join()
+        // What the user read was one line each, without tricks.
+        assert r.title == "Change a" && r.detail == "all of it" && r.reason == .Some("Because it's needed")
+        assert r.client == "App" && r.program == .Some("app.exe")
+        assert last(h).outcome == .Done
+        let v = h.view()
+        assert v.requests.is_empty() && v.running == 0 && v.grants.is_empty()
+
+        // Allowed, but it didn't work: the AI and the list both say why.
+        let u = user(h, .Allow)
+        assert call(h, "change", .Change, "{\"what\":\"trouble\"}") == "It broke."
+        let _ = u.join()
+        assert last(h).outcome == .Failed("It broke.")
+    } }
+}
+
+test "look only blocks everything else" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        h.set_access(.Look)
+        assert call(h, "look", .Look, "{}") == "{\"seen\":true}"
+        let two: [(str, mcp.tool.Risk); 2] = [("app", .App), ("change", .Change)]
+        for (name, risk) in two {
+            let e = call(h, name, risk, "{}")
+            assert e.contains("Look only") && e.contains(name)
+            assert last(h).outcome == .Blocked
+        }
+        assert h.view().requests.is_empty() && h.view().running == 0
+    } }
+}
+
+test "no means no" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let u = user(h, .Deny)
+        assert call(h, "no", .Change, "{\"what\":\"b\"}") == declined()
+        let _ = u.join()
+        assert last(h).outcome == .Declined
+        // The same again isn't even asked...
+        let start = os.now()
+        assert call(h, "no", .Change, "{\"what\":\"b\",\"reason\":\"Please!\"}") == declined()
+        assert start.elapsed() < WAIT_HERE && h.view().requests.is_empty()
+        assert last(h).outcome is .Failed(_) || last(h).outcome is .Declined
+        // ...but something else is.
+        let u = user(h, .Allow)
+        assert call(h, "no", .Change, "{\"what\":\"c\"}") == "{\"done\":\"Changed c\"}"
+        let _ = u.join()
+    } }
+}
+
+test "always is for one app and one kind of thing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let u = user(h, .Always)
+        assert call(h, "end_process", .Change, "{\"what\":\"1\"}") == "{\"done\":\"Changed 1\"}"
+        let _ = u.join()
+        let g = h.view().grants.clone()
+        assert g.len() == 1 && g[0].client == "App" && g[0].what == "End a process"
+        // From now on it just happens, and the user is told.
+        let _ = h.take_notices()
+        assert call(h, "end_process", .Change, "{\"what\":\"2\"}") == "{\"done\":\"Changed 2\"}"
+        assert h.take_notices() == [("App: Changed 2", false)]
+        // Another app, or another tool, still has to ask.
+        let two: [(str, str); 2] = [("Other", "end_process"), ("App", "rename")]
+        for (who, name) in two {
+            let u = user(h, .Deny)
+            assert call_from(h, app(who, "app.exe", os.Flag.new()), name, .Change, "{\"what\":\"3\"}") == declined()
+            let _ = u.join()
+        }
+        // Taken back, it is asked again.
+        h.revoke(g[0])
+        let u = user(h, .Allow)
+        assert call(h, "end_process", .Change, "{\"what\":\"4\"}") == "{\"done\":\"Changed 4\"}"
+        let _ = u.join()
+        // "Look only" ends what was allowed for good.
+        let u = user(h, .Always)
+        assert call(h, "end_process", .Change, "{\"what\":\"5\"}") == "{\"done\":\"Changed 5\"}"
+        let _ = u.join()
+        assert h.view().grants.len() == 1
+        h.set_access(.Look)
+        h.set_access(.Ask)
+        assert h.view().grants.is_empty()
+    } }
+}
+
+test "full access does not ask unless run as administrator" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        h.set_access(.Full)
+        assert call(h, "full", .Change, "{\"what\":\"x\"}") == "{\"done\":\"Changed x\"}"
+        assert last(h).outcome == .Done
+        h.with() { mut s => s.view.admin = true }
+        let u = user(h, .Deny)
+        assert call(h, "full", .Change, "{\"what\":\"y\"}") == declined()
+        let _ = u.join()
+    } }
+}
+
+/// The request number of "still waiting" or "still running".
+priv fn number_in(reply: str, status: str) -> u64 {
+    let j = mcp.json.parse(reply).ok() ?? mcp.json.Json.Null
+    assert j.str_at("status") == .Some(status.clone())
+    let n = if j.get("request") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    n.to_u64()
+}
+
+test "a late answer can be collected once" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let id = number_in(call(h, "late", .Change, "{\"what\":\"late\"}"), "waiting_for_user")
+        assert last(h).outcome == .Running
+        let cx = context(h, "App")
+        assert said_by(cx.collect(id)).contains("waiting_for_user")
+        h.answer(id, .Allow)
+        assert said_by(cx.collect(id)) == "{\"done\":\"Changed late\"}"
+        assert said_by(cx.collect(id)) == UNKNOWN_REQUEST
+        assert said_by(cx.collect(999)) == UNKNOWN_REQUEST
+        // A second click on a request that is gone does nothing.
+        h.answer(id, .Allow)
+        assert h.view().requests.is_empty() && h.with() { mut s => s.asks.is_empty() }
+    } }
+}
+
+test "another app cannot collect it" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let id = number_in(call(h, "mine", .Change, "{\"what\":\"mine\"}"), "waiting_for_user")
+        assert said_by(context(h, "Other").collect(id)) == UNKNOWN_REQUEST
+        assert h.view().requests.len() == 1
+    } }
+}
+
+test "hanging up withdraws the request" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = McpHub { ask_wait: 10.0, ..test_hub() }
+        let off = os.Flag.new()
+        let t = must((std.sys.Thread.spawn((h, off), os.named("quits")) { move j =>
+            let _ = asked_for(j.0)
+            j.1.set(true)
+        }).ok())
+        let start = os.now()
+        assert call_from(h, app("App", "app.exe", off), "bye", .Change, "{\"what\":\"bye\"}") == "The app hung up."
+        assert start.elapsed() < 5.0
+        t.join()
+        assert h.view().requests.is_empty()
+        assert failed_with(last(h).outcome) == "The app stopped asking."
+        // The answer that comes too late finds nothing to do.
+        assert h.with() { mut s => decide(mut s, s.asks[0].id, .Allow, os.now()) } is .None
+    } }
+}
+
+test "the user is not swamped" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let all: Vec<std.sys.Thread<()>> = []
+        for i in 0..MAX_WAITING {
+            all.push(must((std.sys.Thread.spawn((h, i), os.named("asks")) { move j =>
+                let _ = call(j.0, "many", .Change, "{\"what\":\"${j.1}\"}")
+            }).ok()))
+        }
+        for t in move all { t.join() }
+        assert h.view().requests.len() == MAX_WAITING
+        let start = os.now()
+        assert call(h, "many", .Change, "{\"what\":\"one more\"}").contains("already waiting")
+        assert call(h, "many", .Change, "{\"what\":\"0\"}").contains("already looking at this very request")
+        assert start.elapsed() < WAIT_HERE
+        // Switching to "Look only" answers them all.
+        h.set_access(.Look)
+        assert h.view().requests.is_empty()
+        assert h.view().log.all({ e => e.outcome != .Running })
+    } }
+}
+
+test "a look again is the same line and haste is slowed" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        for _ in 0..3u64 { assert call(h, "look", .Look, "{}") == "{\"seen\":true}" }
+        assert call(h, "look", .Look, "{\"what\":\"more\"}") == "{\"seen\":true}"
+        let v = h.view()
+        assert v.log.len() == 2 && v.log[0].text == "Tried more" && v.log[0].times == 1 && v.log[1].text == "Tried it" && v.log[1].times == 3
+        assert v.clients.len() == 1 && v.clients[0].calls == 4
+        let refused: u64 = 0
+        for _ in 0..200u64 { if call(h, "look", .Look, "{}").contains("too many calls") { refused += 1 } }
+        assert refused > 100
+        h.clear_log()
+        assert h.view().log.is_empty()
+    } }
+}
+
+test "choices survive a restart" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let p = Prefs { on: false, access: .Full, key: random_hex(24), port: 4600 }
+        assert Prefs.parse(p.text()) == .Some(p.clone())
+        assert Prefs.parse(p.text().replace("\n", "\r\n")) == .Some(p.clone())
+        // Odd values fall back to the careful ones; without a usable key there are no choices.
+        let .Some(odd) = Prefs.parse("access=everything\nport=80\nkey=${p.key}\nnoise") else { assert false; return }
+        assert odd.on && odd.access == .Ask && odd.port == PORT
+        for bad in ["", "key=", "key=short", "on=1\nkey=has spaces has spaces has spaces has spaces"] { assert Prefs.parse(bad) is .None }
+        assert random_hex(24).len() == 48 && random_hex(24) != random_hex(24)
+    } }
+}
+
+test "shown text is plain" {
+    assert plain("  a\tb\r\n c\u{7}\u{202e}d\u{200b}\u{feff} ", 40) == "a b cd"
+    assert plain("abcdefgh", 5) == "abcd…"
+    assert plain("abcde", 5) == "abcde"
+    assert plain("äöü xyz", 5) == "äöü…"
+}
+
+test "always is not for whoever takes the name" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let u = user(h, .Always)
+        assert call(h, "end_process", .Change, "{\"what\":\"1\"}") == "{\"done\":\"Changed 1\"}"
+        assert u.join().always
+        // Another program that calls itself the same still has to ask.
+        let u = user(h, .Deny)
+        assert call_from(h, app("App", "other.exe", os.Flag.new()), "end_process", .Change, "{}") == declined()
+        let _ = u.join()
+        // As administrator nothing counts that was allowed ahead, and the card doesn't offer it.
+        h.with() { mut s => s.view.admin = true }
+        for i in ["2", "3"] {
+            let u = user(h, .Always)
+            assert call(h, "end_process", .Change, "{\"what\":\"$i\"}") == "{\"done\":\"Changed $i\"}"
+            assert !u.join().always
+        }
+        assert h.view().grants.len() == 1
+    } }
+}
+
+/// What takes longer than an app waits for a call goes on, and can be asked about: also when nobody had to say yes.
+test "long work is handed over" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        h.set_access(.Full)
+        let start = os.now()
+        let id = number_in(call(h, "slow", .Change, "{\"what\":\"slow\"}"), "running")
+        assert start.elapsed() < WAIT_HERE * 2.0 && last(h).outcome == .Running
+        assert h.take_notices().all({ n => !n.0.contains("Changed") })
+        let cx = context(h, "App")
+        let end = said_by(cx.collect(id))
+        if end.contains("running") { end = said_by(cx.collect(id)) }
+        assert end == "{\"done\":\"Changed slow\"}"
+        assert last(h).outcome == .Done
+        assert h.take_notices().contains(("App: Changed slow", false))
+    } }
+}
+
+/// Requests nobody answers go away, and what nobody collects is forgotten.
+test "time runs out" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let id = number_in(call(h, "old", .Change, "{\"what\":\"old\"}"), "waiting_for_user")
+        let now = os.now()
+        assert !h.with() { mut s => expire(mut s, now.plus(ASK_LIFE - 5.0)) }
+        assert h.with() { mut s => expire(mut s, now.plus(ASK_LIFE + 1.0)) }
+        assert h.view().requests.is_empty() && failed_with(last(h).outcome) == "Nobody answered in time."
+        assert said_by(context(h, "App").collect(id)).contains("didn't answer in time")
+        // A refusal is remembered for a while only.
+        let u = user(h, .Deny)
+        assert call(h, "old", .Change, "{\"what\":\"b\"}") == declined()
+        let _ = u.join()
+        assert h.with() { mut s => s.declined.len() } == 1
+        let _ = h.with() { mut s => expire(mut s, os.now().plus(NO_MEANS_NO + 1.0)) }
+        assert h.with() { mut s => s.declined.is_empty() && s.asks.is_empty() }
+    } }
+}
+
+/// The window's copy is only made when something changed.
+test "the window keeps up" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = test_hub()
+        let mine = McpView {}
+        h.sync(mut mine)
+        assert !mine.on && mine.gen == h.view().gen
+        mine.running = 77 // stays as long as nothing changes
+        h.sync(mut mine)
+        assert mine.running == 77
+        let _ = call(h, "look", .Look, "{}")
+        h.sync(mut mine)
+        assert mine.running == 0 && mine.log.len() == 1
+        // What an app wants of the window is queued, and a picture finds its way back.
+        let cx = context(h, "App")
+        cx.ui(.Speed(500))
+        let t = must((std.sys.Thread.spawn(h, os.named("window")) { move h =>
+            for _ in 0..400u64 {
+                for c in h.take_ui() { if c is .Shot(n) { h.deliver(n, .Ok([1, 2, 3])); return } }
+                os.sleep_ms(5)
+            }
+        }).ok())
+        assert cx.picture(3.0) == .Some(.Ok([1, 2, 3]))
+        t.join()
+        assert cx.picture(0.05) is .None
+        h.deliver(12345, .Err("too late"))
+        assert h.with() { mut s => s.shots.is_empty() }
+    } }
+}
+
+priv fn made(back: Backend, words: str) -> McpView needs { os.Host } { McpHub.demo_at(os.Waker.none(), back, words, os.now(), 1_800_000_000).view() }
+
+/// Every situation of the made-up page (GLASSBOX_MCP_DEMO).
+test "the demo has every situation" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let back = test_hub().back
+        let v = made(back, "1")
+        assert v.on && v.status == .On { port: PORT } && v.requests.len() == 1 && v.requests[0].title == "End node.exe" && v.running == 1 && v.log.len() == 10 && v.clients.len() == 2
+        assert v.log[0].at == 1_799_999_998 && v.log[0].id == 1001 && v.log[1].times == 4 && v.log[6].client == "Codex"
+        assert made(back, "many").requests.len() == 3
+        assert made(back, "files").requests[0].items.len() == 3 && made(back, "permanent").requests[0].cost is .Permanent(_)
+        assert made(back, "quiet").requests.is_empty() && made(back, "quiet").log.len() == 9 && made(back, "quiet").running == 0
+        assert made(back, "empty").clients.is_empty() && made(back, "empty").log.is_empty()
+        assert !made(back, "off").on && made(back, "off").status == .Off
+        assert made(back, "starting").status == .Starting && made(back, "elsewhere").status == .Elsewhere && made(back, "failed").status is .Failed(_)
+        assert made(back, "look").access == .Look && made(back, "full").access == .Full
+        assert made(back, "admin").admin && made(back, "admin").access == .Full
+        assert made(back, " Files , ADMIN ").admin && made(back, " Files , ADMIN ").requests[0].title == "Move 3 items to the Recycle Bin"
+    } }
+}

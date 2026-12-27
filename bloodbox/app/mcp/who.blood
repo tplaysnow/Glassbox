@@ -1,0 +1,46 @@
+/// Which program is on the other end of a connection, as Windows knows it. What an AI app calls itself is only a
+/// claim; this isn't. Port of src/mcp/who.rs.
+namespace mcp.who
+
+/// Programs that only start others: the one that started them is the interesting one.
+const SHELLS: str = "|cmd.exe|powershell.exe|pwsh.exe|conhost.exe|openconsole.exe|bash.exe|sh.exe|windowsterminal.exe|"
+
+/// This program itself (the bridge runs from the same exe).
+pub fn is_ours(path: str) -> bool needs { os.Host } {
+    mcp.same_fold(os.exe_path(), path) || std.text.ascii_lower_str(mcp.file_name(path)).starts_with(brand.ID)
+}
+
+/// The file name of the program that opened the connection from `peer` to our `local` end. For the bridge, the app
+/// that started it.
+pub fn program(peer: std.sys.SocketAddr, local: std.sys.SocketAddr) -> Option<str> needs { os.Host } {
+    let .Ok(list) = net.conns.snapshot() else { return .None }
+    let pid: Option<u32> = .None
+    for c in list { if c.local == peer && c.remote == .Some(local) { pid = .Some(c.pid); break } }
+    let .Some(pid) = pid else { return .None }
+    let .Some(path) = collector.program_of(pid) else { return .None }
+    if !is_ours(path) || pid == os.Kernel.current_process_id() { return .Some(mcp.file_name(path)) }
+    starter(pid)
+}
+
+/// Who started `pid`, looking past command prompts.
+priv fn starter(pid: u32) -> Option<str> needs { os.Host } {
+    let at = pid
+    for _ in 0..5u32 {
+        let .Some(parent) = collector.parent_pid(at) else { return .None }
+        at = parent
+        let .Some(path) = collector.program_of(at) else { return .None }
+        let name = mcp.file_name(path)
+        if !SHELLS.contains("|${std.text.ascii_lower_str(name)}|") { return .Some(move name) }
+    }
+    .None
+}
+
+/// The process that listens on 127.0.0.1:`port`.
+pub fn listener(port: u16) -> Option<u32> needs { os.Host } {
+    let .Ok(list) = net.conns.snapshot() else { return .None }
+    for c in list {
+        if c.state != .Some(.Listen) { continue }
+        if c.local is .V4 { ip, port: p } && p == port && (ip.octets()[0] == 127 || ip.bits() == 0) { return .Some(c.pid) }
+    }
+    .None
+}

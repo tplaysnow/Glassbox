@@ -1,0 +1,81 @@
+/// What the areas of tools share, and what every tool has to be. Port of the tests in src/mcp/tools/mod.rs.
+namespace mcp.tools
+
+priv fn path(p: str) -> str { match local_path(p) { .Ok(s) => s, .Err(e) => "! $e" } }
+priv fn letter(p: str) -> u8 { match drive_letter(p) { .Ok(b) => b, .Err(_) => 0 } }
+
+test "paths stay on local drives" {
+    assert path("c:\\Users\\me\\") == "C:\\Users\\me"
+    assert path("D:/Games//Steam/") == "D:\\Games\\Steam"
+    assert path("e:") == "E:\\"
+    assert path("\"C:\\Program Files\\x\"") == "C:\\Program Files\\x"
+    for bad in ["", "x", "Videos", "\\Users", "\\\\server\\share", "\\\\?\\C:\\x", "\\\\.\\PhysicalDrive0", "//evil/x", "C:x", "C:\\a\\..\\Windows", "C:\\a\\.\\b", "C:\\a?b", "C:\\a*", "C:\\a\"b", "C:\\a:stream", "C:\\a\nb", "shell:startup", "ms-settings:", "http://x"] {
+        assert local_path(bad).is_err()
+    }
+}
+
+test "drive letters" {
+    assert letter("c") == 'C' && letter("D:") == 'D' && letter(" e:\\ ") == 'E'
+    for bad in ["", "CD", "1:", "C:\\x"] { assert drive_letter(bad).is_err() }
+}
+
+/// Only small letters of a to z and `_`.
+priv fn plain_name(s: str) -> bool {
+    for i in 0..s.len() { if !(s.byte(i) == '_' || (s.byte(i) >= 'a' && s.byte(i) <= 'z')) { return false } }
+    true
+}
+
+test "tools fit the apps that use them" {
+    let list = all()
+    let names: Vec<str> = []
+    let bytes: u64 = 0
+    for t in list {
+        assert !names.contains(t.name)
+        names.push(t.name.clone())
+        assert t.name.len() <= 40 && plain_name(t.name)
+        assert t.title.len() >= 3 && t.title.len() <= 40
+        assert t.about.len() >= 40 && t.about.len() <= 900
+        let d = t.describe().text()
+        bytes += d.len()
+        assert d.len() < 4000 && !d.contains("anyOf") && !d.contains("$$ref")
+        for a in t.args {
+            assert plain_name(a.name) && a.about.len() > 8
+            if a.kind is .OneOf(words) { assert !words.is_empty() && !words.any({ w => w != std.text.ascii_lower_str(w) }) }
+        }
+        // What changes the PC says why, so the user can decide; what only looks never claims to destroy.
+        assert (t.risk == .Change) == t.args.any({ a => a.name == "reason" })
+        assert !t.destroys || t.risk == .Change
+    }
+    assert bytes < 40_000
+    assert list.len() >= 20 && list.len() <= 30
+}
+
+// ------------------------------------------------------------------ for the tests of the areas
+
+/// What the app "App" gets back for calling the tool `name` with these arguments: the answer as text, or "! " and why not.
+pub fn call(h: mcp.McpHub, name: str, args: str) -> str needs { os.Host } {
+    let t = mcp.must(find(name))
+    let checked = match move t.check(.Some(mcp.must(mcp.json.parse(args).ok()))) { .Ok(a) => move a, .Err(e) => return "? $e" }
+    let from = mcp.Caller { name: "App", program: .Some("app.exe"), wire: mcp.Wire { off: os.Flag.new(), streaming: os.Flag.new() } }
+    match h.call(move from, move t, checked) { .Ok(o) => o.data.text(), .Err(e) => "! $e" }
+}
+
+/// `call`, as something to look into. Null when it went wrong.
+pub fn answer(h: mcp.McpHub, name: str, args: str) -> mcp.json.Json needs { os.Host } { mcp.json.parse(call(h, name, args)).ok() ?? mcp.json.Json.Null }
+
+/// What the activity list says about a call.
+pub fn line(name: str, args: str) -> str {
+    let t = mcp.must(find(name))
+    let say = t.doing
+    let given = mcp.must(mcp.json.parse(args).ok())
+    let checked = mcp.must(t.check(.Some(given)).ok())
+    say(checked).clone()
+}
+
+/// The one request on screen, answered with no. The call itself has stopped waiting for it.
+pub fn asked_and_denied(h: mcp.McpHub) -> mcp.Request needs { os.Host } {
+    let v = h.view()
+    assert v.requests.len() == 1
+    h.answer(v.requests[0].id, .Deny)
+    v.requests[0].clone()
+}

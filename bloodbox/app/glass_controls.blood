@@ -1,0 +1,299 @@
+/// Buttons, sliders, graphs and little drawings of glass. Port of the second half of src/glass.rs.
+namespace glass
+
+/// Segment `i` of a control whose segments are as wide as `shares` say, in proportion.
+pub fn segment(r: gui.Rect, shares: [f32], i: u64) -> gui.Rect {
+    let sum: f32 = 0.0
+    for s in shares { sum += s }
+    let unit = r.width() / std.f32.max(sum, 1.0e-6)
+    let out = gui.rect_at(r.min, shares[0] * unit, r.height())
+    for k in 1..i + 1 { out = gui.rect_at(gui.pos2(out.min.x + out.width(), r.min.y), shares[k] * unit, r.height()) }
+    out
+}
+
+priv const EQUAL: [f32; 16] = [1.0; 16]
+
+/// One of up to 16 choices: a clear glass track with a liquid "lens" that slides on a spring, stretches with its
+/// speed and swells when pressed. True if the choice changed. The label "||" is a pause sign.
+pub fn segmented(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, labels: [str], mut selected: u64) -> bool { segmented_by(mut ui, id, r, labels, EQUAL[0..labels.len()], mut selected) }
+
+/// The same with segments in proportion to `shares`, for labels of very different length.
+pub fn segmented_by(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, labels: [str], shares: [f32], mut selected: u64) -> bool {
+    material(mut ui, r, r.height() / 2.0, Mat { fill: (12, 4), band: 6.0, band_strength: 0.85, rim: 0.8, shadow: .Some((14, 3, 34)) })
+    if shares.len() == 0 { return false }
+    let pressed = ui.pointer.primary_down() && ui.contains_pointer(r)
+    let (x, v) = spring(mut ui, id.with("thumb"), selected.to_f32())
+    let swell = swell_of(mut ui, id.with("swell"), pressed)
+    // Between two segments the lens has a place and a width between theirs, and it overshoots the ends a little.
+    let i = std.num.min(std.f32.max(std.f32.floor(x), 0.0).to_u64(), shares.len().saturating_sub(2))
+    let (a, b) = (segment(r, shares, i), segment(r, shares, std.num.min(i + 1, shares.len() - 1)))
+    let t = x - i.to_f32()
+    let w = std.f32.max(a.width() + (b.width() - a.width()) * t, 8.0)
+    let cx = a.center().x + (b.center().x - a.center().x) * t
+    let stretch = std.f32.min(std.f32.abs(v) * w * 0.014, w * 0.35)
+    let thumb = gui.rect_around(gui.pos2(cx, r.center().y), w - 4.0 + stretch + swell * 4.0, r.height() - 4.0 + swell * 3.0 - stretch * 0.08)
+    if !(swell > 0.01) { thumb = thumb.intersect(r.shrink(2.0)) }
+    let radius = thumb.height() / 2.0
+    let moving = std.f32.min(std.f32.abs(v) / 8.0, 1.0)
+    if moving > 0.02 { glow(mut ui, thumb.expand(2.0), radius + 2.0, white((40.0 * moving).to_u8()), 14.0) }
+    material(mut ui, thumb, radius, Mat {
+        fill: ((62.0 + 30.0 * swell).to_u8(), (26.0 + 14.0 * swell).to_u8()), band: 6.0, band_strength: 1.45 + 0.5 * moving
+        rim: 1.3 + 0.3 * swell, shadow: .Some((12, 3, 60)), spot: 34
+    })
+
+    let changed = false
+    for k in 0..std.num.min(labels.len(), shares.len()) {
+        let s = segment(r, shares, k)
+        let resp = ui.interact(s, id.with_n(k), .Click)
+        if resp.clicked && selected != k { selected = k; changed = true }
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        let color = if selected == k { TEXT } else if resp.hovered { white(225) } else { text2() }
+        let c = s.center()
+        if labels[k] == "||" {
+            ui.rect(gui.rect_around(c.add(-3.0, 0.0), 3.0, 11.0), 1.0, color)
+            ui.rect(gui.rect_around(c.add(3.0, 0.0), 3.0, 11.0), 1.0, color)
+        } else { let _ = ui.text(c, .Center, labels[k], gui.font_sb(12.5), color) }
+    }
+    changed
+}
+
+/// iOS 26's slider: a glowing fill, and a thumb that is a solid white pill at rest but turns into a swollen, clear
+/// glass lens while you drag it. True if `value` changed.
+pub fn slider(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, mut value: f32, min: f32, max: f32, accent: gui.Color) -> bool {
+    let resp = ui.interact(r.expand2(8.0, 6.0), id, .ClickDrag)
+    let track = gui.rect_around(r.center(), r.width(), 6.0)
+    let changed = false
+    let active = resp.down || resp.dragged
+    if active && resp.pos is .Some(p) {
+        let new = min + std.f32.clamp((p.x - track.min.x) / track.width(), 0.0, 1.0) * (max - min)
+        if std.f32.abs(new - value) > 1.0e-4 { value = new; changed = true }
+    }
+    if resp.hovered || active { ui.set_cursor(.PointingHand) }
+    let x = track.min.x + track.width() * std.f32.clamp((value - min) / (max - min), 0.0, 1.0)
+    gradient_rrect(mut ui, track, 3.0, gui.black(70), gui.black(36))
+    rim(mut ui, track, 3.0, 0.45)
+    let fill = track.with_max_x(x)
+    if fill.width() > 1.0 {
+        glow(mut ui, fill, 3.0, rgba(accent, 130), 12.0)
+        gradient_rrect(mut ui, fill, 3.0, lerp_color(accent, gui.WHITE, 0.35), rgba(accent, 235))
+    }
+    let lens = swell_of(mut ui, id.with("lens"), active)
+    let thumb = gui.rect_around(gui.pos2(x, track.center().y), 26.0 + 16.0 * lens, 18.0 + 8.0 * lens)
+    material(mut ui, thumb, thumb.height() / 2.0, Mat {
+        fill: ((235.0 - 190.0 * lens).to_u8(), (215.0 - 185.0 * lens).to_u8()), band: 5.0, band_strength: 0.6 + 1.0 * lens
+        rim: 0.9 + 0.6 * lens, shadow: .Some((12, 3, (70.0 - 30.0 * lens).to_u8())), spot: (20.0 * lens).to_u8()
+    })
+    changed
+}
+
+/// The sign for AI: a star with four points and a small one beside it. `s` is the big star's radius.
+pub fn sparkle(mut ui: gui.Ui, c: gui.Pos2, s: f32, color: gui.Color) {
+    star(mut ui, c.add(-s * 0.14, s * 0.1), s, color)
+    star(mut ui, c.add(s * 0.78, -s * 0.72), s * 0.42, color)
+}
+
+priv const TIPS: [gui.Vec2; 5] = [gui.vec2(0.0, -1.0), gui.vec2(1.0, 0.0), gui.vec2(0.0, 1.0), gui.vec2(-1.0, 0.0), gui.vec2(0.0, -1.0)]
+
+priv fn star(mut ui: gui.Ui, c: gui.Pos2, r: f32, color: gui.Color) {
+    ui.begin_mesh()
+    ui.vertex(c, color)
+    for i in 0..4u64 {
+        // From tip to tip on a curve that bends in towards the centre.
+        let (a, b) = (c.plus(TIPS[i].times(r)), c.plus(TIPS[i + 1].times(r)))
+        let bend = c.plus(a.sub(c).plus(b.sub(c)).times(0.13))
+        for k in 0..10 {
+            let v = k.to_f32() / 10.0
+            let u = 1.0 - v
+            ui.vertex(gui.pos2(a.x * u * u + bend.x * 2.0 * u * v + b.x * v * v, a.y * u * u + bend.y * 2.0 * u * v + b.y * v * v), color)
+        }
+    }
+    for k in 0..40u32 { ui.triangle(0, 1 + k, 1 + (k + 1) % 40) }
+    ui.end_mesh()
+}
+
+/// The sign for "adjustments": three tracks with knobs.
+pub fn sliders_glyph(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    for row in [(-4.5f32, 2.5f32), (0.0, -2.5), (4.5, 1.0)] {
+        ui.segment(c.add(-6.5, row.0), c.add(6.5, row.0), gui.stroke(1.4, color))
+        ui.disc(c.add(row.1, row.0), 2.3, color)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Glass, Danger, Accent }
+
+/// A glass button. It swells a little while pressed, like touching liquid glass.
+pub fn pill_button(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, label: str, tone: Tone, emphasized: bool) -> gui.Response {
+    let resp = ui.interact(r, id, .Click)
+    let swell = swell_of(mut ui, id.with("swell"), resp.down)
+    let shape = r.expand(swell * 2.0)
+    let hot: f32 = if resp.down { 1.0 } else if resp.hovered { 0.6 } else { 0.0 }
+    let tint: Option<(gui.Color, f32)> = match tone {
+        .Glass => .None
+        .Danger => .Some((RED, if emphasized { 0.62 } else { 0.24 }))
+        .Accent => .Some((BLUE, if emphasized { 0.62 } else { 0.26 }))
+    }
+    if tint is .Some(t) && (emphasized || resp.hovered) { glow(mut ui, shape.expand(1.0), shape.height() / 2.0, rgba(t.0, (90.0 * t.1 + 30.0 * hot).to_u8()), 18.0) }
+    capsule(mut ui, shape, hot, tint)
+    let color = if emphasized { TEXT } else { match tone { .Glass => TEXT, .Danger => gui.rgb(255, 176, 168), .Accent => gui.rgb(176, 214, 255) } }
+    let _ = ui.text(shape.center(), .Center, label, gui.font_sb(13.0), color)
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    resp
+}
+
+@derive(Copy, Eq, Show)
+pub enum WinAction { Close, Minimize, Zoom }
+
+/// The window's buttons, close, minimize and zoom, as little glass beads.
+pub fn traffic_lights(mut ui: gui.Ui, left_center: gui.Pos2) -> Option<WinAction> {
+    let r: f32 = 6.5
+    let step: f32 = 21.0
+    let group = gui.ltrb(left_center.x - 8.0, left_center.y - 13.0, left_center.x + 2.0 * step + 2.0 * r + 8.0, left_center.y + 13.0)
+    let hot = ui.contains_pointer(group)
+    let lit = ui.focused || hot
+    let colors = [gui.rgb(255, 95, 87), gui.rgb(254, 188, 46), gui.rgb(40, 200, 64)]
+    let action: Option<WinAction> = .None
+    for i in 0..3u64 {
+        let c = gui.pos2(left_center.x + r + i.to_f32() * step, left_center.y)
+        let resp = ui.interact(gui.rect_around(c, step, 26.0), gui.id("traffic").with_n(i), .Click)
+        let base = if lit { colors[i] } else { gui.rgb(92, 92, 100) }
+        if resp.down { base = lerp_color(base, gui.BLACK, 0.25) }
+        if lit { glow(mut ui, gui.rect_around(c, r * 2.0, r * 2.0), r, rgba(base, 70), 8.0) }
+        ui.disc(c, r, base)
+        ui.ring(c, r - 0.3, gui.stroke(0.6, gui.black(60)))
+        ui.disc(c.add(0.0, -(r * 0.4)), r * 0.45, white(60))
+        ui.disc(c.add(0.0, r * 0.45), r * 0.35, white(14))
+        if hot {
+            let ink = gui.stroke(1.35, gui.black(165))
+            let s: f32 = 3.0
+            if i == 0 { cross(mut ui, c, s, ink) } else { ui.segment(c.add(-s - 0.5, 0.0), c.add(s + 0.5, 0.0), ink) }
+            if i == 2 { ui.segment(c.add(0.0, -s - 0.5), c.add(0.0, s + 0.5), ink) }
+        }
+        if resp.clicked { action = .Some(if i == 0 { .Close } else if i == 1 { .Minimize } else { .Zoom }) }
+    }
+    action
+}
+
+/// An x.
+pub fn cross(mut ui: gui.Ui, c: gui.Pos2, s: f32, ink: gui.Stroke) {
+    ui.segment(c.add(-s, -s), c.add(s, s), ink)
+    ui.segment(c.add(-s, s), c.add(s, -s), ink)
+}
+
+// ------------------------------------------------------------------ graphs
+
+/// A line of light: a glow around it, a fill below it and a bright head at its end. `cap` is how many values fit.
+pub fn sparkline(mut ui: gui.Ui, r: gui.Rect, values: [f32], max: f32, cap: u64, color: gui.Color) {
+    if values.len() < 2 || !r.is_positive() { return }
+    let top = std.f32.max(max, 1.0e-6)
+    let dx = r.width() / (std.num.max(cap, 2) - 1).to_f32()
+    let n = values.len()
+    let points = ui.take_points()
+    for i in 0..n { points.push(gui.pos2(r.max.x - (n - 1 - i).to_f32() * dx, r.max.y - std.f32.clamp(values[i] / top, 0.0, 1.0) * r.height())) }
+    let k = ui.glow
+    ui.begin_mesh()
+    for p in points {
+        let lift = (r.max.y - p.y) / r.height()
+        ui.vertex(p, boost(rgba(color, (60.0 + 90.0 * lift).to_u8()), 0.55 + 0.45 * k))
+        ui.vertex(gui.pos2(p.x, r.max.y), gui.CLEAR)
+    }
+    for i in 0..n.to_u32() - 1 {
+        ui.triangle(2 * i, 2 * i + 1, 2 * i + 2)
+        ui.triangle(2 * i + 1, 2 * i + 3, 2 * i + 2)
+    }
+    ui.end_mesh()
+    // Wide soft lines under the crisp one.
+    if k > 0.01 {
+        ui.line(points, gui.stroke(10.0, boost(rgba(color, 22), k)))
+        ui.line(points, gui.stroke(5.0, boost(rgba(color, 52), k)))
+    }
+    ui.line(points, gui.stroke(1.8, lerp_color(color, gui.WHITE, 0.35)))
+    let head = points[n - 1]
+    ui.give_points(move points)
+    glow(mut ui, gui.rect_around(head, 12.0, 12.0), 6.0, rgba(color, 150), 14.0)
+    ui.disc(head, 2.8, lerp_color(color, gui.WHITE, 0.55))
+}
+
+/// A bar for each core that glows in its heat colour. Glows beside each other melt into one light.
+pub fn core_bars(mut ui: gui.Ui, r: gui.Rect, cores: [f32]) {
+    let n = std.num.max(cores.len(), 1).to_f32()
+    let gap: f32 = if n > 32.0 { 1.0 } else { 2.0 }
+    let w = std.f32.max((r.width() - gap * (n - 1.0)) / n, 1.0)
+    let radius = std.f32.min(w / 2.0, 2.0)
+    for i in 0..cores.len() { ui.rect(gui.rect_at(gui.pos2(r.min.x + i.to_f32() * (w + gap), r.min.y), w, r.height()), radius, white(14)) }
+    for glowing in [true, false] {
+        for i in 0..cores.len() {
+            let load = cores[i]
+            let x = r.min.x + i.to_f32() * (w + gap)
+            let bar = gui.ltrb(x, r.max.y - std.f32.clamp(load / 100.0, 0.0, 1.0) * r.height(), x + w, r.max.y)
+            if !(bar.height() > 0.6) { continue }
+            let c = heat(load)
+            if glowing { glow(mut ui, bar.expand2(2.0, 1.5), radius + 2.0, rgba(c, (70.0 + 110.0 * (load / 100.0)).to_u8()), 10.0) } else { gradient_rrect(mut ui, bar, radius, lerp_color(c, gui.WHITE, 0.4), rgba(c, 225)) }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ text and signs
+
+/// `text` on one line, cut off with "…" where `max_w` ends.
+pub fn elided(mut ui: gui.Ui, text: str, max_w: f32, f: gui.Font, color: gui.Color) -> gui.Galley { ui.line_within(text, std.f32.max(max_w, 8.0), f, color) }
+
+/// `text` on up to `max_rows` lines. A word that is wider than a line is split.
+pub fn wrapped(mut ui: gui.Ui, text: str, max_w: f32, f: gui.Font, color: gui.Color, max_rows: u64) -> gui.Galley { ui.rows_within(text, std.f32.max(max_w, 8.0), max_rows, f, color) }
+
+/// A section's label, in small spaced capitals.
+pub fn caps(mut ui: gui.Ui, at: gui.Pos2, text: str, color: gui.Color) -> gui.Rect {
+    let g = ui.spaced(std.text.upper(text), gui.font_sb(10.5), color, 1.1)
+    ui.galley(at, g)
+    gui.rect_at(at, g.rect.width(), g.rect.height())
+}
+
+/// A big number with a smaller unit on the same baseline.
+pub fn big_value(mut ui: gui.Ui, at: gui.Pos2, value: str, unit: str, size: f32) -> gui.Rect {
+    let number = ui.text(at, .LeftTop, value, gui.font_sb(size), TEXT)
+    let u = ui.line_of(unit, gui.font_sb(size * 0.5), text2())
+    let to = gui.pos2(number.max.x + 3.0, number.max.y - u.rect.height() - size * 0.12)
+    ui.galley(to, u)
+    number.union(gui.rect_at(to, u.rect.width(), u.rect.height()))
+}
+
+pub fn chevron(mut ui: gui.Ui, c: gui.Pos2, s: f32, down: bool, color: gui.Color) {
+    let points = if down { [c.add(-s, -s * 0.5), c.add(0.0, s * 0.5), c.add(s, -s * 0.5)] } else { [c.add(-s * 0.5, -s), c.add(s * 0.5, 0.0), c.add(-s * 0.5, s)] }
+    ui.line(points, gui.stroke(1.5, color))
+}
+
+pub fn sort_arrow(mut ui: gui.Ui, c: gui.Pos2, desc: bool, color: gui.Color) {
+    let s: f32 = 3.2
+    let points = if desc { [c.add(-s, -s * 0.55), c.add(s, -s * 0.55), c.add(0.0, s * 0.65)] } else { [c.add(-s, s * 0.55), c.add(s, s * 0.55), c.add(0.0, -s * 0.65)] }
+    ui.polygon(points, color, gui.NO_STROKE)
+}
+
+pub fn magnifier(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    let ink = gui.stroke(1.6, color)
+    ui.ring(c.add(-1.5, -1.5), 5.0, ink)
+    ui.segment(c.add(2.2, 2.2), c.add(6.0, 6.0), ink)
+}
+
+pub fn close_glyph(mut ui: gui.Ui, c: gui.Pos2, hot: bool) {
+    capsule(mut ui, gui.rect_around(c, 20.0, 20.0), if hot { 0.8 } else { 0.0 }, .None)
+    cross(mut ui, c, 3.2, gui.stroke(1.4, if hot { TEXT } else { text2() }))
+}
+
+priv const TILES: [gui.Color; 7] = [BLUE, PURPLE, ORANGE, GREEN, TEAL, PINK, gui.rgb(94, 92, 230)]
+
+/// For an app without an icon: a coloured glass tile with its initial.
+pub fn monogram(mut ui: gui.Ui, r: gui.Rect, name: str) {
+    let h: u32 = 5381
+    for i in 0..name.len() { h = h.wrapping_mul(33) ^ name.byte(i).to_u32() }
+    let c = TILES[(h % 7).to_u64()]
+    let radius = r.width() * 0.28
+    gradient_rrect(mut ui, r, radius, rgba(lerp_color(c, gui.WHITE, 0.15), 220), rgba(lerp_color(c, gui.BLACK, 0.3), 220))
+    rim(mut ui, r, radius, 0.9)
+    let initial = "?"
+    for ch in name.chars() {
+        if !std.text.is_alphanumeric(ch) { continue }
+        initial = std.text.from_scalar(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+        break
+    }
+    let _ = ui.text(r.center(), .Center, initial, gui.font_sb(r.height() * 0.55), gui.WHITE)
+}

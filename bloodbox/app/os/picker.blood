@@ -1,0 +1,35 @@
+/// Windows' folder picker (shell32). `storage.picker` is what uses it.
+namespace os
+
+/// `BROWSEINFOW`. The texts are addresses (`os.pin_wide`).
+@derive(Copy)
+@repr(C)
+pub struct BrowseInfo {
+    pub hwnd: u64 = 0
+    pub root: u64 = 0
+    /// Room for the folder's name: `MAX_PATH` units.
+    pub name: u64 = 0
+    pub title: u64 = 0
+    pub flags: u32 = 0
+    pub each: std.ffi.CFn<fn(u64, u32, i64, i64) -> i32>
+    /// What `each` gets as its last argument.
+    pub param: i64 = 0
+    pub image: i32 = 0
+}
+
+/// Only file system folders, no computers or printers.
+pub const BIF_RETURNONLYFSDIRS: u32 = 1
+/// The dialog that can be resized.
+pub const BIF_NEWDIALOGSTYLE: u32 = 0x40
+pub const BIF_NONEWFOLDERBUTTON: u32 = 0x200
+/// The dialog is there: it can be told what to select.
+pub const BFFM_INITIALIZED: u32 = 1
+pub const BFFM_SETSELECTIONW: u32 = 0x400 + 103
+pub const BFFM_SETEXPANDED: u32 = 0x400 + 106
+
+pub shareable extern service Browse {
+    /// Shows the dialog and waits for the user. An id list to give back with `Shell.co_free`, or 0 for "Cancel".
+    fn for_folder(b: BrowseInfo) -> u64 = "SHBrowseForFolderW"
+    fn path_of(ids: u64, @ptr mut path: [u16], units: u32, options: u32) -> i32 = "SHGetPathFromIDListEx"
+    @c_symbol("bloodbox_on_browse") fn on_browse() -> std.ffi.CFn<fn(u64, u32, i64, i64) -> i32>
+}

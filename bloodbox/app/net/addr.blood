@@ -1,0 +1,53 @@
+/// Questions about addresses that `std` leaves to its users. The IPv4 basics are in `net.model`.
+namespace net.addr
+
+pub fn is_multicast(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 28 == 0xE }
+pub fn is_broadcast(ip: std.sys.Ipv4Addr) -> bool { ip.bits() == 0xFFFF_FFFF }
+
+/// The first 16 bits of an IPv6 address, which say what kind it is.
+pub fn head(ip: std.sys.Ipv6Addr) -> u32 {
+    let o = ip.octets()
+    (o[0].to_u32() << 8) | o[1].to_u32()
+}
+/// fe80::/10
+pub fn is_link_local6(ip: std.sys.Ipv6Addr) -> bool { head(ip) & 0xFFC0 == 0xFE80 }
+/// fc00::/7, the private range (ULA)
+pub fn is_local6(ip: std.sys.Ipv6Addr) -> bool { head(ip) & 0xFE00 == 0xFC00 }
+/// ff00::/8
+pub fn is_multicast6(ip: std.sys.Ipv6Addr) -> bool { head(ip) >> 8 == 0xFF }
+
+pub fn is_unspecified(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(v) => net.is_unspecified(v), .V6(v) => v == std.sys.Ipv6Addr.UNSPECIFIED }
+}
+pub fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(v) => net.is_loopback(v), .V6(v) => v == std.sys.Ipv6Addr.LOCALHOST }
+}
+
+/// "::ffff:a.b.c.d" -> a.b.c.d (dual-stack sockets report IPv4 peers this way).
+pub fn unmap(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v) = ip else { return ip }
+    let o = v.octets()
+    if std.bytes.load_u64_be(o, 0) == 0 && std.bytes.load_u32_be(o, 8) == 0xFFFF { .V4(os.ipv4_in(o, 12)) } else { ip }
+}
+
+/// The bits of an IPv4 address that name its network.
+pub fn mask(prefix: u32) -> u32 { if prefix == 0 { 0 } else { std.u32.MAX << (32 - std.num.min(prefix, 32)) } }
+
+/// Do the first `len` bits of `ip` and `net` agree?
+pub fn in_prefix(ip: std.sys.IpAddr, network: std.sys.IpAddr, len: u8) -> bool {
+    match (ip, network) {
+        (.V4(a), .V4(n)) => (a.bits() ^ n.bits()) & mask(len.to_u32()) == 0
+        (.V6(a), .V6(n)) => {
+            let (x, y) = (a.octets(), n.octets())
+            let left = std.num.min(len.to_u64(), 128)
+            for i in 0..16u64 {
+                if left == 0 { return true }
+                let bits = std.num.min(left, 8)
+                if (x[i] ^ y[i]).to_u64() >> (8 - bits) != 0 { return false }
+                left -= bits
+            }
+            true
+        }
+        _ => false
+    }
+}

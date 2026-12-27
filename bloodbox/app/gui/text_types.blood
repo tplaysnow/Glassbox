@@ -1,0 +1,77 @@
+/// What to lay out as text, and the handle to a finished layout.
+namespace gui
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Family { Regular, Semibold, Mono }
+
+@derive(Copy, Eq, Show)
+pub struct Font { pub size: f32, pub family: Family = .Regular }
+
+pub fn font(size: f32) -> Font { Font { size } }
+pub fn font_sb(size: f32) -> Font { Font { size, family: .Semibold } }
+pub fn mono(size: f32) -> Font { Font { size, family: .Mono } }
+
+/// A stretch of text in one font and colour.
+@derive(Copy, Eq, Show)
+pub struct Section {
+    /// Bytes of the job's text.
+    pub from: u64
+    pub to: u64
+    pub font: Font
+    pub color: Color
+    /// Extra space after each letter, in points.
+    pub letter_spacing: f32 = 0.0
+    pub leading_space: f32 = 0.0
+}
+
+/// Text to lay out (egui's `LayoutJob`).
+@derive(Eq, Show)
+pub struct Job {
+    pub text: str = ""
+    pub sections: Vec<Section> = []
+    /// Wrap or cut off at this width.
+    pub max_width: f32 = std.f32.INFINITY
+    pub max_rows: u64 = 0xFFFF_FFFF_FFFF
+    /// Break inside words too.
+    pub break_anywhere: bool = false
+    /// Shown where text was cut off.
+    pub ellipsis: Option<u32> = .Some(0x2026)
+    /// A `\n` starts a new row; otherwise it shows as the replacement character.
+    pub break_on_newline: bool = true
+    pub halign: Align = .Min
+}
+
+/// `text` in one style on as many rows as it has.
+pub fn job(text: str, f: Font, color: Color) -> Job {
+    Job { text: text.clone(), sections: [Section { from: 0, to: text.len(), font: f, color }] }
+}
+
+/// Adds `text` in another style.
+pub fn Job.append(mut j: Job, text: str, f: Font, color: Color) {
+    let from = j.text.len()
+    j.text.push(text)
+    j.sections.push(Section { from, to: j.text.len(), font: f, color })
+}
+
+/// One row, cut off with "…" at `width` (`TextWrapping::truncate_at_width`).
+pub fn Job.truncated(move j: Job, width: f32) -> Job {
+    j.max_width = width
+    j.max_rows = 1
+    j.break_anywhere = true
+    j
+}
+
+/// Text that has been laid out: a handle that stays good until the end of the frame.
+@derive(Copy, Eq, Show)
+pub struct Galley {
+    /// Where the text is, relative to where it is painted. With `halign` other than `.Min` it starts left
+    /// of that point.
+    pub rect: Rect
+    /// Some of the text didn't fit and was cut off.
+    pub elided: bool = false
+    pub rows: u64 = 0
+    /// Position in the layout cache.
+    pub ix: u64 = 0
+}
+
+pub fn Galley.size(g: Galley) -> Vec2 { g.rect.size() }

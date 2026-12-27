@@ -1,0 +1,131 @@
+/// The tools: everything the user can do in the window, for their AI. Each one reads the hubs the window reads and goes
+/// through the same guards as its buttons. Port of src/mcp/tools/mod.rs.
+///
+/// Conventions: names are verb_noun; keys say their unit (`memory_mb`, `percent`); what Windows or a device doesn't
+/// report is left out; lists are short by default and say how much more there is; an error tells the AI what to do next.
+///
+/// Every area (`mcp/tools/*.blood`) has its own `tools()`, `Do` (which tool), `run`, `Act` (what it does to the PC, as plain
+/// data) and `perform`. `run` never changes anything: it hands an `Act` to `cx.ask(..)`, and the hub calls `perform` once
+/// the user has allowed it, on a thread of its own and maybe after the call has returned.
+namespace mcp.tools
+
+@derive(Copy)
+pub enum Do {
+    System(mcp.tools.system.Do)
+    Gpu(mcp.tools.gpu.Do)
+    Network(mcp.tools.network.Do)
+    Storage(mcp.tools.storage.Do)
+    App(mcp.tools.app.Do)
+    /// For tests of what never runs.
+    Nothing
+}
+
+pub enum Act {
+    System(mcp.tools.system.Act)
+    Network(mcp.tools.network.Act)
+    Storage(mcp.tools.storage.Act)
+    App(mcp.tools.app.Act)
+}
+
+pub fn nothing() -> Do { .Nothing }
+
+/// In a fixed order: AI apps cache the list, and a stable one keeps their prompts cached too.
+pub fn all() -> Vec<mcp.tool.Tool> {
+    let out = mcp.tools.system.tools()
+    for t in move mcp.tools.gpu.tools() { out.push(move t) }
+    for t in move mcp.tools.network.tools() { out.push(move t) }
+    for t in move mcp.tools.storage.tools() { out.push(move t) }
+    for t in move mcp.tools.app.tools() { out.push(move t) }
+    out
+}
+
+pub fn find(name: str) -> Option<mcp.tool.Tool> {
+    for t in move all() { if t.name == name { return .Some(move t) } }
+    .None
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match what {
+        .System(d) => mcp.tools.system.run(d, cx, a)
+        .Gpu(d) => mcp.tools.gpu.run(d, cx, a)
+        .Network(d) => mcp.tools.network.run(d, cx, a)
+        .Storage(d) => mcp.tools.storage.run(d, cx, a)
+        .App(d) => mcp.tools.app.run(d, cx, a)
+        .Nothing => .Err("Nothing to do.")
+    }
+}
+
+/// Does what the user allowed. Only the hub calls this.
+pub fn perform(move act: Act, hub: mcp.McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match move act {
+        .System(x) => mcp.tools.system.perform(move x, hub)
+        .Network(x) => mcp.tools.network.perform(move x, hub)
+        .Storage(x) => mcp.tools.storage.perform(move x, hub)
+        .App(x) => mcp.tools.app.perform(move x, hub)
+    }
+}
+
+// ------------------------------------------------------------------ shared by the tools
+
+pub fn mb(bytes: u64) -> mcp.json.Json { mcp.json.round(bytes.to_f64() / 1048576.0, 1) }
+pub fn gb(bytes: u64) -> mcp.json.Json { mcp.json.round(bytes.to_f64() / 1073741824.0, 2) }
+
+/// Bytes per second as MB/s.
+pub fn mb_per_s(bps: f64) -> mcp.json.Json { mcp.json.round(bps / 1048576.0, 2) }
+
+/// Worth mentioning: it doesn't round to 0 MB/s.
+pub fn moves(bps: f64) -> bool { bps >= 0.005 * 1048576.0 }
+
+pub fn pct(v: f32) -> mcp.json.Json { mcp.json.round(v.to_f64(), 1) }
+
+/// "2 more. Raise limit, or narrow it down." for a list that was cut.
+pub fn more(total: u64, shown: u64) -> Option<str> { if total > shown { .Some("${total - shown} more. Raise limit, or narrow it down.") } else { .None } }
+
+/// The latest process sample and its age in seconds; right after the program opened, waits for the first one.
+pub fn sample(cx: mcp.Ctx) -> Result<(collector.Snapshot, f64), str> needs { os.Host } {
+    let got = cx.wait(5.0) { cx.back.ctl.latest() }
+    match move got {
+        .Some(s) => .Ok(move s)
+        .None => .Err("${brand.NAME} has just opened and is still reading the processes. Try again in a moment.")
+    }
+}
+
+/// Says how old readings are when the user has paused the refresh (otherwise they are a second or two old).
+pub fn note_age(move j: mcp.json.Json, age: f64) -> mcp.json.Json {
+    if age < 6.0 { return j }
+    j.with_str("paused", "The user has paused ${brand.NAME}'s refresh; these readings are old. change_${brand.ID} can resume it.").with("age_seconds", .Int(age.to_i64()))
+}
+
+/// A path on one of this PC's drives, tidied up. Network paths are refused before anything touches them: just looking
+/// at one signs in to whatever server it names.
+pub fn local_path(given: str) -> Result<str, str> {
+    let p = std.text.trim_matches(mcp.trim(given), "\"").replace("/", "\\")
+    if p.len() < 2 || !std.text.is_ascii_alpha(p.byte(0)) || p.byte(1) != ':' {
+        return .Err("\"${mcp.plain(p, 120)}\" isn't a full path on a drive. Use one like C:\\Users\\name\\Videos.")
+    }
+    let rest = p[2..].clone()
+    let wrong = !rest.is_empty() && rest.byte(0) != '\\'
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        // The last two are the control characters after U+007F.
+        if b < 32 || b == 127 || b == '"' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' || b == ':' || (b == 0xC2 && i + 1 < rest.len() && rest.byte(i + 1) < 0xA0) { wrong = true }
+    }
+    if wrong { return .Err("\"${mcp.plain(p, 120)}\" isn't a valid path.") }
+    let out = "${std.text.ascii_upper_str(p[..1].clone())}:"
+    for part in rest.split("\\") {
+        if part == "." || part == ".." { return .Err("Give the full path, without . or .. in it.") }
+        if !part.is_empty() { out = "$out\\$part" }
+    }
+    if out.len() == 2 { out = "$out\\" }
+    .Ok(out)
+}
+
+/// "C", "c:", "C:\" -> 'C'.
+pub fn drive_letter(s: str) -> Result<u8, str> {
+    let t = mcp.trim(s)
+    if !t.is_empty() && std.text.is_ascii_alpha(t.byte(0)) {
+        let rest = t[1..].clone()
+        if rest == "" || rest == ":" || rest == ":\\" || rest == ":/" { return .Ok(std.text.ascii_upper(t.byte(0))) }
+    }
+    .Err("\"${mcp.plain(s, 40)}\" isn't a drive letter. Use one like C.")
+}

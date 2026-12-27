@@ -1,0 +1,56 @@
+namespace gui.platform
+
+/// What the input method said after message `id`, in words.
+priv fn heard(b: Inbox, hwnd: u64, id: u32, l: i64) -> str needs { os.Host } {
+    let _ = on_message(b, hwnd, id, 0, l)
+    let records: Vec<Record> = []
+    let _ = b.take(mut records)
+    let units: Vec<u16> = []
+    let out = ""
+    for r in records {
+        match r.kind {
+            .ImeOn => out.push("on ")
+            .ImeOff => out.push("off ")
+            .ImePart => for i in 0..r.units.to_u64() { units.push(r.text[i]) }
+            .ImePreedit => { out.push("preedit:${std.utf16.utf16_to_utf8_lossy(units)} "); units.clear() }
+            .ImeCommit => { out.push("commit:${std.utf16.utf16_to_utf8_lossy(units)} "); units.clear() }
+            _ => {}
+        }
+    }
+    out
+}
+
+test "an input method's messages (winit's WM_IME_STARTCOMPOSITION, _COMPOSITION, _ENDCOMPOSITION)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Any window has a context for input methods, also without an input method.
+        let hwnd = os.User.create_window(0, os.wide("STATIC"), os.wide(""), 0, 0, 0, 10, 10, 0, 0, 0, 0)
+        assert hwnd != 0
+        let b = Inbox.new()
+        let (start, composition, end) = (0x10Du32, 0x10Fu32, 0x10Eu32)
+        // Nothing is being typed.
+        assert heard(b, hwnd, start, 0).is_empty() && heard(b, hwnd, composition, 8).is_empty() && heard(b, hwnd, end, 0).is_empty()
+
+        b.put(IME_ALLOWED, 1)
+        assert heard(b, hwnd, start, 0) == "on "
+        assert heard(b, hwnd, composition, GCS_COMPSTR.to_i64()) == "preedit: " && b.get(IME_STATE) == 2
+        // ImmSetCompositionString, then ImmNotifyIME with NI_COMPOSITIONSTR and CPS_COMPLETE: the text is finished.
+        let imm = os.Kernel.load_library(os.wide("imm32.dll"), 0, 0x800)
+        let context = os.User.ime_context(hwnd)
+        let text = os.pin_wide("日本語")
+        assert os.Call.c6(os.addr(os.Kernel.proc_address(imm, c"ImmSetCompositionStringW")), context, 9, text, 6, 0, 0).to_i32() != 0
+        assert os.Call.c4(os.addr(os.Kernel.proc_address(imm, c"ImmNotifyIME")), context, 0x15, 1, 0).to_i32() != 0
+        os.free(text)
+        // Finished, and the user goes on.
+        assert heard(b, hwnd, composition, (GCS_RESULTSTR | GCS_COMPSTR).to_i64()) == "off commit:日本語 off on preedit: "
+        assert heard(b, hwnd, composition, GCS_RESULTSTR.to_i64()) == "off commit:日本語 off " && b.get(IME_STATE) == 1
+        assert heard(b, hwnd, end, 0) == "off " && b.get(IME_STATE) == 0
+        // After the end it says nothing more, except where the text was still open.
+        assert heard(b, hwnd, composition, GCS_RESULTSTR.to_i64()).is_empty()
+        b.put(IME_STATE, 2)
+        assert heard(b, hwnd, end, 0) == "off commit:日本語 off off "
+
+        let _ = os.User.ime_release(hwnd, context)
+        let _ = os.User.destroy_window(hwnd)
+        b.close()
+    } }
+}

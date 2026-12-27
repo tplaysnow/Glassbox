@@ -1,0 +1,3 @@
+# Text files have LF line ends everywhere, also when checked out on Windows.
+* text=auto eol=lf
+*.webp binary

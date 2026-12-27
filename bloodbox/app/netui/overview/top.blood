@@ -1,0 +1,251 @@
+/// The upper part of the Overview page: the hero with the network's name and addresses, and the live cards.
+/// Port of the middle of src/netui/overview.rs.
+namespace netui.overview
+
+/// The glass ball at the heart of the hero: tinted, lit from inside, with the link's glyph.
+priv fn orb(mut ui: gui.Ui, c: gui.Pos2, d: f32, color: gui.Color, kind: net.LinkKind, lit: bool) {
+    let r = gui.rect_around(c, d, d)
+    if lit { glass.glow(mut ui, r.shrink(d * 0.08), d / 2.0, glass.rgba(color, 74), 38.0) }
+    glass.material(mut ui, r, d / 2.0, glass.Mat {
+        fill: (30, 8), tint: .Some((color, if lit { 0.26 } else { 0.07 })), edge_tint: .Some((color, if lit { 0.5 } else { 0.15 }))
+        band: d * 0.14, band_strength: 1.5, rim: 1.35, shadow: .Some((26, 10, 64)), spot: 26
+        spill: .Some((c.add(0.0, d * 0.22), glass.rgba(color, if lit { 110 } else { 24 }), d * 0.75))
+    })
+    // A highlight high on the ball.
+    glass.blob(mut ui, c.add(-d * 0.13, -d * 0.2), d * 0.2, glass.white(if lit { 30 } else { 14 }))
+    netui.glyphs.link(mut ui, c, d * 0.46, kind, if lit { glass.white(245) } else { glass.text2() })
+}
+
+priv fn hero(mut ui: gui.Ui, r: gui.Rect, w: Words, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let ov = v.overview
+    let d = std.f32.min(r.height() - 44.0, 108.0)
+    let c = gui.pos2(r.left() + 24.0 + d / 2.0, r.center().y)
+    let x0 = c.x + d / 2.0 + 24.0
+    if ov.updated is .None {
+        glass.card(mut ui, r, netui.widgets.RADIUS)
+        orb(mut ui, c, d, gui.rgb(142, 142, 160), .Other, false)
+        let _ = ui.text(gui.pos2(x0, r.center().y - 4.0), .LeftBottom, "Reading network…", gui.font_sb(22.0), glass.text2())
+        let _ = ui.text(gui.pos2(x0, r.center().y + 4.0), .LeftTop, "Looking at adapters, routes and Wi‑Fi", gui.font(13.0), glass.text3())
+        return
+    }
+    let .Some(a) = ov.primary_adapter() else { hero_offline(mut ui, r, v, mut cx, c, d, x0); return }
+    let accent = link_color(a.kind)
+    let load: f32 = 0.0
+    for i in ov.rx_hist.len().saturating_sub(5)..ov.rx_hist.len() { if std.f32.is_finite(ov.rx_hist[i]) { load = std.f32.max(load, ov.rx_hist[i]) } }
+    let link = std.f32.max(std.num.max(a.link_rx_bps, 1).to_f32() / 8.0, 1.0)
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, accent, 0.35 + 0.4 * std.f32.min(load / link * 20.0, 1.0), c)
+    orb(mut ui, c, d, accent, a.kind, true)
+
+    let stats_w = std.f32.clamp(r.width() * 0.4, 300.0, 440.0)
+    let stats_x = r.right() - PAD - 4.0 - stats_w
+    let text_w = std.f32.max(stats_x - 34.0 - x0, 60.0)
+    ui.segment(gui.pos2(stats_x - 22.0, r.top() + 26.0), gui.pos2(stats_x - 22.0, r.bottom() - 26.0), gui.stroke(1.0, glass.white(16)))
+
+    // Left: how it is, its name, the adapter, chips.
+    let color = if w.down { glass.ORANGE } else { glass.GREEN }
+    let y = r.top() + 30.0
+    netui.widgets.status_dot(mut ui, gui.pos2(x0 + 4.0, y), color, true)
+    let _ = ui.text(gui.pos2(x0 + 14.0, y), .LeftCenter, if w.down { "Connected · no internet" } else { "Connected" }, gui.font_sb(12.5), glass.lerp_color(color, gui.WHITE, 0.35))
+    let g = glass.elided(mut ui, w.name, text_w, gui.font_sb(26.0), glass.TEXT)
+    ui.galley(gui.pos2(x0 - 1.0, r.top() + 42.0), g)
+    let g = glass.elided(mut ui, w.line, text_w, gui.font(13.0), glass.text2())
+    ui.galley(gui.pos2(x0, r.top() + 80.0), g)
+    let x = x0
+    for chip in w.chips {
+        let about = chip.text.char_count().to_f32() * 7.0 + 16.0
+        if x + about > x0 + text_w { break }
+        x = netui.widgets.chip(mut ui, gui.pos2(x, r.top() + 117.0), chip.text, chip.tint, chip.glow).right() + 6.0
+    }
+
+    // Right: this PC, the router, DNS, the public address.
+    let cell_w = (stats_w - 20.0) / 2.0
+    let top = r.center().y - (50.0 * 2.0 + 12.0) / 2.0
+    let copied: Option<Copied> = .None
+    if stat_cell(mut ui, gui.pos2(stats_x + 0.0 * (cell_w + 20.0), top + 0.0 * 62.0), cell_w, "This PC", w.pc, "ov-pc") { copied = copied_of(w.pc, "IP copied") }
+    if stat_cell(mut ui, gui.pos2(stats_x + 1.0 * (cell_w + 20.0), top + 0.0 * 62.0), cell_w, "Router", w.router, "ov-gw") { copied = copied_of(w.router, "Router address copied") }
+    if stat_cell(mut ui, gui.pos2(stats_x + 0.0 * (cell_w + 20.0), top + 1.0 * 62.0), cell_w, "DNS", w.dns, "ov-dns") { copied = copied_of(w.dns, "DNS servers copied") }
+    public_cell(mut ui, gui.pos2(stats_x + 1.0 * (cell_w + 20.0), top + 1.0 * 62.0), cell_w, w.public_ip, ov.public_ip, mut copied)
+    copy(mut ui, mut cx, copied)
+}
+
+priv fn copied_of(c: Cell, toast: str) -> Option<Copied> { if c.copy is .Some(text) { .Some(Copied { text: text.clone(), toast: toast.clone() }) } else { .None } }
+
+/// The public address. It is looked up only when the user asks, because that asks an outside service.
+priv fn public_cell(mut ui: gui.Ui, at: gui.Pos2, w: f32, known: str, ip: net.PublicIp, mut copied: Option<Copied>) needs { desk.Net } {
+    let _ = glass.caps(mut ui, at, "Public IP", glass.text2())
+    let y = at.y + 16.0
+    let button = gui.rect_at(gui.pos2(at.x, y), 64.0, 24.0)
+    match ip {
+        .Unknown => {
+            if glass.pill_button(mut ui, gui.id("ov-pubip"), button, "Show", .Accent, false).clicked { desk.Net.fetch_public_ip() }
+            let g = glass.elided(mut ui, "Asks an outside service", w - 74.0, gui.font(11.5), glass.text3())
+            ui.galley(gui.pos2(button.right() + 10.0, button.center().y - g.size().y / 2.0), g)
+        }
+        .Loading => { let _ = ui.text(gui.pos2(at.x, y + 1.0), .LeftTop, "Looking up…", gui.font_sb(14.5), glass.text2()) }
+        .Known(_) => {
+            if copyable(mut ui, gui.id("ov-pubip-copy"), gui.pos2(at.x, y + 1.0), .LeftTop, known, gui.font_sb(14.5), glass.TEXT, w) { copied = .Some(Copied { text: known.clone(), toast: "Public IP copied" }) }
+            let g = glass.elided(mut ui, "How websites see you", w, gui.font(11.5), glass.text3())
+            ui.galley(gui.pos2(at.x, at.y + 40.0), g)
+        }
+        .Failed(why) => {
+            if glass.pill_button(mut ui, gui.id("ov-pubip-retry"), button, "Retry", .Glass, false).clicked { desk.Net.fetch_public_ip() }
+            // A few words; the whole reason under the pointer.
+            let g = glass.elided(mut ui, "Lookup failed", w - 74.0, gui.font(11.5), glass.lerp_color(glass.ORANGE, gui.WHITE, 0.35))
+            let r = gui.rect_at(gui.pos2(button.right() + 10.0, button.center().y - g.size().y / 2.0), g.size().x, g.size().y)
+            ui.galley(r.min, g)
+            let resp = ui.interact(r, gui.id("ov-pubip-err"), .Hover)
+            ui.hover_text(resp, why)
+        }
+    }
+}
+
+/// A label, a value that a click may copy, and a quiet line. True when the value is clicked.
+priv fn stat_cell(mut ui: gui.Ui, at: gui.Pos2, w: f32, label: str, c: Cell, name: str) -> bool {
+    let _ = glass.caps(mut ui, at, label, glass.text2())
+    let value = gui.pos2(at.x, at.y + 17.0)
+    let clicked = false
+    if c.copy is .Some(_) { clicked = copyable(mut ui, gui.id(name), value, .LeftTop, c.value, gui.font_sb(14.5), glass.TEXT, w) } else {
+        let g = glass.elided(mut ui, c.value, w, gui.font_sb(14.5), glass.text2())
+        ui.galley(value, g)
+    }
+    let g = glass.elided(mut ui, c.sub, w, gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(at.x, at.y + 40.0), g)
+    clicked
+}
+
+priv fn hero_offline(mut ui: gui.Ui, r: gui.Rect, v: net.NetView, mut cx: pages.Cx, c: gui.Pos2, d: f32, x0: f32) needs { os.Host, desk.All } {
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, glass.ORANGE, 0.12, c)
+    orb(mut ui, c, d, gui.rgb(150, 150, 168), .Other, false)
+    let w = r.right() - PAD - x0
+    let y = r.top() + 30.0
+    netui.widgets.status_dot(mut ui, gui.pos2(x0 + 4.0, y), glass.ORANGE, false)
+    let _ = ui.text(gui.pos2(x0 + 14.0, y), .LeftCenter, "Not connected", gui.font_sb(12.5), glass.text2())
+    let g = glass.elided(mut ui, "No network", w, gui.font_sb(26.0), glass.TEXT)
+    ui.galley(gui.pos2(x0 - 1.0, r.top() + 42.0), g)
+    let has_wifi = v.overview.wifi is .Some(_)
+    let any_up = v.overview.adapters.any { a => a.up }
+    let why = if any_up { "No adapter has a route to the internet. Check the cable or your router, or join a Wi‑Fi network." } else if has_wifi { "No adapter is connected. Plug in a network cable or join a Wi‑Fi network." } else { "No adapter is connected. Plug in a network cable to get online." }
+    let g = glass.elided(mut ui, why, w, gui.font(13.0), glass.text2())
+    ui.galley(gui.pos2(x0, r.top() + 80.0), g)
+    let button = gui.rect_at(gui.pos2(x0, r.top() + 104.0), 112.0, 28.0)
+    if glass.pill_button(mut ui, gui.id("ov-off-if"), button, "Interfaces", .Glass, false).clicked { cx.to_net = .Some(.Interfaces) }
+    if !has_wifi { return }
+    let second = gui.rect_at(gui.pos2(button.right() + 8.0, r.top() + 104.0), 144.0, 28.0)
+    if glass.pill_button(mut ui, gui.id("ov-off-wifi"), second, "Nearby Wi‑Fi", .Accent, false).clicked { show_nearby(mut ui, mut cx) }
+}
+
+// ------------------------------------------------------------------ cards
+
+/// The words of a card, placed exactly as on the cards of the Processes tab. `below` may be "".
+priv fn text_block(mut ui: gui.Ui, r: gui.Rect, label: str, value: str, unit: str, sub: str, below: str, accent: gui.Color, big: f32) {
+    let x = r.left() + 18.0
+    let l = glass.caps(mut ui, gui.pos2(x + 13.0, r.top() + 16.0), label, glass.text2())
+    legend_dot(mut ui, gui.pos2(x + 4.0, l.center().y), accent)
+    let _ = glass.big_value(mut ui, gui.pos2(x - 1.0, r.top() + 34.0), value, unit, big)
+    let w = r.width() - 30.0
+    let g = glass.elided(mut ui, sub, w, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(x, r.top() + 74.0), g)
+    if below.is_empty() { return }
+    let g = glass.elided(mut ui, below, w, gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(x, r.top() + 92.0), g)
+}
+
+/// Where a card's words go: its left half. The graph gets the right one.
+priv fn words_of(c: gui.Rect) -> gui.Rect { gui.rect(c.min, gui.pos2(c.left() + c.width() * 0.5, c.max.y)) }
+priv fn graph_of(c: gui.Rect) -> gui.Rect { gui.ltrb(c.left() + c.width() * 0.5 + 4.0, c.top() + 18.0, c.right() - 16.0, c.bottom() - 16.0) }
+priv fn number_size(c: gui.Rect) -> f32 { if c.width() >= 230.0 { 27.0 } else { 22.0 } }
+/// Where the light of a graph comes from.
+priv fn source_of(graph: gui.Rect) -> gui.Pos2 { gui.pos2(graph.center().x, graph.bottom() - 6.0) }
+
+priv fn cards(mut ui: gui.Ui, r: gui.Rect, w: Words, v: net.NetView, mut cx: pages.Cx, four: bool) needs { os.Host, desk.All } {
+    let at: [gui.Rect; 4] = [r; 4]
+    let card_w = if four { (r.width() - GAP * 3.0) / 4.0 } else { (r.width() - GAP) / 2.0 }
+    for i in 0..4u64 {
+        let (col, row) = if four { (i, 0u64) } else { (i % 2, i / 2) }
+        at[i] = gui.rect_at(gui.pos2(r.left() + col.to_f32() * (card_w + GAP), r.top() + row.to_f32() * (CARD_H + GAP)), card_w, CARD_H)
+    }
+    if v.overview.updated is .None {
+        for c in at { glass.card(mut ui, c, netui.widgets.RADIUS) }
+        return
+    }
+    for i in 0..2u64 {
+        let (label, accent) = if i == 0 { ("Download", glass.BLUE) } else { ("Upload", glass.PURPLE) }
+        let f = w.flows[i]
+        let max = std.f32.max(f.peak, 64.0 * 1024.0) * 1.15
+        let graph = graph_of(at[i])
+        let last: f32 = if f.values.is_empty() { 0.0 } else { f.values[f.values.len() - 1] }
+        glass.card_lit(mut ui, at[i], netui.widgets.RADIUS, accent, last / max, source_of(graph))
+        text_block(mut ui, words_of(at[i]), label, f.rate.value, f.rate.unit, f.sub, f.total, accent, number_size(at[i]))
+        glass.sparkline(mut ui, graph, f.values, max, net.NET_HIST, accent)
+    }
+    latency_card(mut ui, at[2], w.latency, v.overview)
+    devices_card(mut ui, at[3], w.devices, v.devices, mut cx)
+}
+
+priv fn latency_card(mut ui: gui.Ui, r: gui.Rect, l: Latency, ov: net.Overview) {
+    let (words, graph) = (words_of(r), graph_of(r))
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, glass.GREEN, if ov.gateway_ms is .Some(_) { 0.4 } else { 0.15 }, source_of(graph))
+    let fits = ui.line_of(l.long, gui.font(12.5), glass.TEXT).size().x <= words.width() - 30.0
+    let sub: view str = if !l.has_router { "No router" } else if l.recent is .None && ov.gateway_hist.len() >= 2 { "No reply from router" } else if fits { l.long } else { l.short }
+    let below: view str = if !l.has_router { l.short } else if fits { l.below_long } else { l.below_short }
+    text_block(mut ui, words, "Latency", l.value, l.unit, sub, below, glass.GREEN, number_size(r))
+    spark_gaps(mut ui, graph, ov.gateway_hist, l.max, net.NET_HIST, glass.GREEN)
+}
+
+priv fn devices_card(mut ui: gui.Ui, r: gui.Rect, w: Devices, t: net.DeviceTable, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let (words, graph) = (words_of(r), graph_of(r))
+    let accent = glass.ORANGE
+    let scanning = t.scanning() || desk.Net.is_scanning()
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, accent, if scanning { 0.5 } else { std.f32.min(w.online.to_f32() / 30.0, 1.0) * 0.6 }, source_of(graph))
+    // The whole card opens the Devices page.
+    let resp = ui.interact(r, gui.id("ov-devices-card"), .Click)
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    glass.chevron(mut ui, gui.pos2(r.right() - 20.0, r.top() + 22.0), 3.6, false, if resp.hovered { glass.TEXT } else { glass.text3() })
+    if resp.clicked { cx.to_net = .Some(.Devices) }
+
+    if !scanning && t.devices.is_empty() && (t.finished is .None || t.error is .Some(_)) {
+        let x = words.left() + 18.0
+        let l = glass.caps(mut ui, gui.pos2(x + 13.0, words.top() + 16.0), "Devices", glass.text2())
+        legend_dot(mut ui, gui.pos2(x + 4.0, l.center().y), accent)
+        let failed = t.error is .Some(_)
+        let _ = ui.text(gui.pos2(x - 1.0, words.top() + 38.0), .LeftTop, if failed { "Can't scan" } else { "Not scanned" }, gui.font_sb(19.0), glass.TEXT)
+        let why: view str = if t.error is .Some(e) { e } else { "Find who's on your network" }
+        let g = wrap(mut ui, why, words.width() - 30.0, gui.font(11.5), glass.text3(), 3)
+        ui.galley(gui.pos2(x, words.top() + 70.0), g)
+        let button = gui.rect_around(gui.pos2(graph.center().x, graph.center().y + 2.0), std.f32.min(96.0, graph.width()), 30.0)
+        if glass.pill_button(mut ui, gui.id("ov-scan"), button, if failed { "Try again" } else { "Scan" }, .Accent, true).clicked { desk.Net.scan() }
+        return
+    }
+    if scanning {
+        text_block(mut ui, words, "Devices", w.count, "found", w.progress, w.subnet, accent, number_size(r))
+        let bar = gui.ltrb(graph.left(), graph.bottom() - 8.0, graph.right(), graph.bottom())
+        netui.widgets.progress(mut ui, bar, t.progress, accent)
+        device_dots(mut ui, gui.ltrb(graph.left(), graph.top() + 6.0, graph.right() - 14.0, bar.top() - 8.0), w.dots)
+    } else {
+        text_block(mut ui, words, "Devices", w.count, "online", w.sub, w.scanned, accent, number_size(r))
+        device_dots(mut ui, gui.ltrb(graph.left(), graph.top() + 8.0, graph.right() - 14.0, graph.bottom()), w.dots)
+    }
+}
+
+/// A glowing dot for each device in its kind's colour, from the bottom up: a tiny map of the network.
+priv fn device_dots(mut ui: gui.Ui, r: gui.Rect, dots: [Dot]) {
+    if dots.len() == 0 || r.width() < 12.0 || r.height() < 12.0 { return }
+    let step: f32 = 13.0
+    let cols = std.f32.max(std.f32.floor((r.width() + 3.0) / step), 1.0).to_u64()
+    let rows = std.f32.max(std.f32.floor((r.height() + 3.0) / step), 1.0).to_u64()
+    let room = cols * rows
+    let shown = if dots.len() > room { room - 1 } else { dots.len() }
+    let more = dots.len() - shown
+    let x0 = r.right() - std.num.min(cols, shown + (if more > 0 { 1u64 } else { 0 })).to_f32() * step + step / 2.0
+    for i in 0..shown + (if more > 0 { 1u64 } else { 0 }) {
+        let c = gui.pos2(x0 + (i % cols).to_f32() * step, r.bottom() - step / 2.0 - (i / cols).to_f32() * step)
+        if i == shown { let _ = ui.text(c, .Center, "+$more", gui.font_sb(9.5), glass.text2()); break }
+        let d = dots[i]
+        let color = netui.glyphs.kind_color(d.kind)
+        if d.online {
+            glass.glow(mut ui, gui.rect_around(c, 8.0, 8.0), 4.0, glass.rgba(color, 120), 9.0)
+            ui.disc(c, 3.3, glass.lerp_color(color, gui.WHITE, 0.3))
+        } else { ui.ring(c, 2.7, gui.stroke(1.1, glass.text3())) }
+        if d.is_new && d.online { ui.ring(c, 5.6, gui.stroke(1.0, glass.rgba(color, 150))) }
+    }
+}

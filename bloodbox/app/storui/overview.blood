@@ -1,0 +1,201 @@
+/// Storage: the Overview page. All drives together at the top, a card for each below, and the chosen drive's details beside
+/// them. Port of src/storui/overview.rs.
+namespace storui.overview
+
+priv const GAP: f32 = 12.0
+priv const PAD: f32 = 18.0
+priv const CARD_H: f32 = 186.0
+priv const CARD_H_MAX: f32 = 236.0
+priv const CARD_MIN_W: f32 = 250.0
+
+pub struct State {
+    /// Root of the chosen drive ("D:\\").
+    priv sel: Option<str> = .None
+    /// The drive in the details, also while they slide away.
+    priv shown: Option<str> = .None
+    /// The new name while the drive shown is renamed.
+    priv rename: Option<str> = .None
+    priv rename_focus: bool = false
+    /// "Format…" was clicked for this drive, and when: a second click does it.
+    priv armed: Option<Armed> = .None
+    /// When the page was first painted: the gauges fill up once.
+    priv opened: Option<f64> = .None
+    /// The signs instead of the page.
+    priv sheet: bool = false
+    /// A drive to choose at the start.
+    priv first: Option<u8> = .None
+    /// How the cards were laid out in the last frame, for the arrow keys.
+    priv cols: u64 = 0
+    priv scroll_to: Option<u64> = .None
+    priv scrolled: f32 = 0.0
+    priv view_h: f32 = 0.0
+    /// Used again for every text, graph and bar, so that a frame allocates nothing.
+    priv line: str = ""
+    priv hist: Vec<f32> = []
+    priv widths: Vec<f32> = []
+    priv bars: Vec<u64> = []
+}
+
+priv struct Armed { root: str, at: f64 }
+
+/// Reads the page's test hooks: GLASSBOX_STORSEL=D chooses a drive, GLASSBOX_GLYPHS shows all signs.
+pub fn State.new() -> State needs { os.Host } {
+    let st = State { sheet: os.env("GLASSBOX_GLYPHS") is .Some(_) }
+    if os.env("GLASSBOX_STORSEL") is .Some(v) {
+        let name = v.trim()
+        if name.len() > 0 { st.first = .Some(std.text.ascii_upper(name.byte(0))) }
+    }
+    st
+}
+
+/// Root of the chosen drive ("D:\\").
+pub fn State.picked(st: State) -> Option<str> { st.sel.clone() }
+
+/// Chooses this drive the next time the page is shown. Set `cx.to_stor = .Some(.Overview)` as well.
+pub fn show_volume(mut ui: gui.Ui, letter: u8) { ui.keep(gui.id("stor-ov-show"), std.text.ascii_upper(letter).to_f64()) }
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let w: f32 = 150.0
+    let button = gui.rect_at(gui.pos2(rect.max.x - w, rect.min.y + 2.0), w, rect.height() - 4.0)
+    if glass.pill_button(mut ui, gui.id("stor-ov-settings"), button, "Storage settings", .Glass, false).clicked { desk.Pc.storage_settings() }
+    st.line.clear()
+    if v.drives.volumes.is_empty() {
+        if v.drives.updated is .None { st.line.push("Reading drives…") }
+    } else {
+        let t = totals(v.drives)
+        say(mut st.line, ["${t.n} drive", util.s(t.n), " · ", size(t.free), " free"])
+    }
+    let room = button.min.x - rect.min.x
+    if st.line.is_empty() || room <= 170.0 { return }
+    let g = glass.elided(mut ui, st.line, room - 30.0, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(button.min.x - 14.0 - g.size().x, rect.center().y - g.size().y / 2.0), g)
+}
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    if std.mem.take(mut st.first) is .Some(letter) { show_volume(mut ui, letter) }
+    if st.sheet {
+        netui.widgets.panel(mut ui, rect)
+        storui.glyphs.contact_sheet(mut ui, rect.shrink2(18.0, 20.0))
+        return
+    }
+    let d = v.drives
+    choose_asked(mut ui, mut st, d)
+    if d.volumes.is_empty() { empty(mut ui, rect, d); return }
+    if st.sel is .Some(_) && index_of(d, st.sel) is .None { st.sel = .None }
+    if st.sel is .Some(_) && st.shown != st.sel {
+        st.shown = st.sel.clone()
+        st.rename = .None
+        st.armed = .None
+    }
+    let opened = st.opened ?? ui.time
+    st.opened = .Some(opened)
+    let intro = ease_out(std.f32.min(age(ui, opened) / 0.9, 1.0))
+    if intro < 1.0 { ui.request_repaint() }
+    keys(mut ui, mut st, d)
+
+    let full_w = std.f32.min(netui.widgets.DETAIL_W, rect.width() * 0.45)
+    let detail_w = ui.animate_value(gui.id("stor-ov-detail-w"), if st.sel is .Some(_) { full_w } else { 0.0 }, 0.2)
+    let gap = GAP * std.f32.min(detail_w / netui.widgets.DETAIL_W, 1.0)
+    let main = rect.with_max_x(rect.max.x - detail_w - gap)
+    let top = gui.rect_at(main.min, main.width(), hero_h(rect))
+    hero(mut ui, top, mut st, v, mut cx, intro)
+    grid(mut ui, main.with_min_y(top.max.y + GAP - 4.0), mut st, d, intro, detail_w > 1.0)
+
+    if detail_w > 1.0 {
+        let visible = rect.with_min_x(rect.max.x - detail_w)
+        netui.widgets.panel(mut ui, visible)
+        let full = gui.rect_at(visible.min, full_w, rect.height())
+        ui.begin_scope(full)
+        ui.clip = visible
+        detail(mut ui, full, mut st, v, mut cx)
+        let _ = ui.end_scope()
+    } else if st.sel is .None {
+        st.shown = .None
+        st.rename = .None
+        st.armed = .None
+    }
+}
+
+priv fn hero_h(rect: gui.Rect) -> f32 { if rect.height() < 470.0 { 150.0 } else { 172.0 } }
+
+/// Chooses the drive that `show_volume` was called with. If the drives haven't been read yet, it waits for them.
+priv fn choose_asked(mut ui: gui.Ui, mut st: State, d: storage.Drives) {
+    let key = gui.id("stor-ov-show")
+    let .Some(letter) = ui.kept(key) else { return }
+    for i in 0..d.volumes.len() {
+        if d.volumes[i].letter != .Some(letter.to_u8()) { continue }
+        st.sel = .Some(d.volumes[i].root.clone())
+        st.scroll_to = .Some(i)
+        ui.forget(key)
+        return
+    }
+    if d.updated is .Some(_) { ui.forget(key) }
+}
+
+/// Nothing to show: still reading, an error, or no drives.
+priv fn empty(mut ui: gui.Ui, rect: gui.Rect, d: storage.Drives) needs { os.Crt } {
+    let r = gui.rect_at(rect.min, rect.width(), hero_h(rect))
+    glass.card(mut ui, r, netui.widgets.RADIUS)
+    let x = r.min.x + PAD
+    let (title, tint) = if d.error is .Some(_) { ("Couldn’t read your drives", glass.RED) } else if d.updated is .None { ("Reading drives…", glass.BLUE) } else { ("No drives found", glass.ORANGE) }
+    let label = glass.caps(mut ui, gui.pos2(x + 13.0, r.min.y + 16.0), "All drives", glass.text2())
+    dot(mut ui, gui.pos2(x + 4.0, label.center().y), tint)
+    let _ = ui.text(gui.pos2(x - 1.0, r.min.y + 38.0), .LeftTop, title, gui.font_sb(22.0), glass.TEXT)
+    let inside = r.width() - 2.0 * PAD
+    let g = match d.error {
+        .Some(e) => para(mut ui, e, inside, gui.font(12.5), glass.text2(), 2)
+        .None => para(mut ui, if d.updated is .None { "Looking for volumes, file systems and free space." } else { "Windows didn’t report any mounted volumes." }, inside, gui.font(12.5), glass.text2(), 2)
+    }
+    ui.galley(gui.pos2(x, r.min.y + 72.0), g)
+    let bar = gui.rect_at(gui.pos2(x, r.max.y - PAD - 40.0), inside, 24.0)
+    glass.gradient_rrect(mut ui, bar, 8.0, glass.white(10), glass.white(4))
+    glass.rim(mut ui, bar, 8.0, 0.6)
+    // Cards with empty tubes while it loads, so that the page doesn't jump when the drives are there.
+    if d.updated is .Some(_) || d.error is .Some(_) { return }
+    let area = rect.with_min_y(r.max.y + GAP - 4.0 + 4.0)
+    let cols = grid_cols(area.width())
+    let w = (area.width() - GAP * (cols - 1).to_f32()) / cols.to_f32()
+    for i in 0..cols {
+        let card = gui.rect_at(gui.pos2(area.min.x + i.to_f32() * (w + GAP), area.min.y), w, std.f32.min(CARD_H, area.height()))
+        if card.height() < 60.0 { break }
+        glass.card(mut ui, card, netui.widgets.RADIUS)
+        let tube = gui.rect_at(card.min.add(PAD, PAD), 30.0, card.height() - 2.0 * PAD)
+        liquid_tube(mut ui, tube, 0.0, glass.BLUE, 0.0)
+        let left = tube.max.x + 16.0
+        for line in [(4.0f32, 0.7f32, 10.0f32), (26.0, 0.45, 10.0), (62.0, 0.5, 20.0), (100.0, 0.6, 10.0)] {
+            ui.rect(gui.rect_at(gui.pos2(left, card.min.y + PAD + line.0), (card.max.x - PAD - left) * line.1, line.2), line.2 / 2.0, glass.white(10))
+        }
+    }
+}
+
+priv fn keys(mut ui: gui.Ui, mut st: State, d: storage.Drives) needs { os.Host, desk.All } {
+    if ui.wants_keyboard() || st.rename is .Some(_) { return }
+    if ui.key_pressed(.Escape) { if st.armed is .Some(_) { st.armed = .None } else { st.sel = .None } }
+    let n = d.volumes.len()
+    if n == 0 { return }
+    let cols = std.num.max(st.cols, 1)
+    let now = index_of(d, st.sel)
+    let (left, right, up) = (ui.key_pressed(.ArrowLeft), ui.key_pressed(.ArrowRight), ui.key_pressed(.ArrowUp))
+    if left || right || up || ui.key_pressed(.ArrowDown) {
+        let next: u64 = match now {
+            .None => 0
+            .Some(c) if left => c.saturating_sub(1)
+            .Some(c) if right => std.num.min(c + 1, n - 1)
+            .Some(c) if up => if c >= cols { c - cols } else { c }
+            .Some(c) => if c + cols < n { c + cols } else { c }
+        }
+        st.sel = .Some(d.volumes[next].root.clone())
+        st.scroll_to = .Some(next)
+    }
+    let .Some(c) = now else { return }
+    let v = d.volumes[c]
+    if ui.key_pressed(.Enter) && v.total > 0 { desk.Pc.open_folder(v.root) }
+    if ui.key_pressed(.F(2)) && can_rename(v) { start_rename(mut st, v) }
+}
+
+priv fn can_rename(v: storage.Volume) -> bool { v.letter is .Some(_) && v.total > 0 && !v.read_only && v.kind != .Network }
+
+priv fn start_rename(mut st: State, v: storage.Volume) {
+    st.rename = .Some(v.label.clone())
+    st.rename_focus = true
+}

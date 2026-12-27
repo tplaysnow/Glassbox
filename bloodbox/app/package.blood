@@ -1,0 +1,17 @@
+/// Bloodbox: Glassbox, the liquid-glass task manager, written in Blood.
+Package {
+    name: "bloodbox"
+    version: "1.0.0"
+    ffi: Ffi {
+        // Windows' own libraries only: there is no C source in this package.
+        symbols: ["*", "@indirect"]
+        windows: Link {
+            libs: [
+                "kernel32", "user32", "gdi32", "opengl32", "dwmapi", "imm32", "advapi32", "shell32", "ole32", "oleaut32"
+                "ntdll", "iphlpapi", "ws2_32", "wlanapi", "dnsapi", "setupapi", "cfgmgr32", "pdh", "mpr", "userenv"
+                "wtsapi32"
+            ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

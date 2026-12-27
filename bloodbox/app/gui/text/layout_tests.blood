@@ -1,0 +1,181 @@
+/// Port of the tests in epaint 0.33.3's `text_layout.rs` and `fonts.rs`, with the app's fonts in place of
+/// egui's. `test_intrinsic_size` has no counterpart (nothing here asks for the size without wrapping), nor
+/// has `test_fallback_glyph_width` (a family without any font can't be made).
+namespace gui
+
+/// Fonts at `ppp` pixels per point, ready for a frame.
+priv fn fonts_at(ppp: f32) -> Fonts needs { os.Host } {
+    let f = Fonts.new()
+    f.begin_frame(ppp)
+    f
+}
+
+priv fn row_text(f: Fonts, g: Galley, row: u64) -> str {
+    let r = f.store.slots[g.ix].rows[row]
+    let s = ""
+    for i in r.first..r.first + r.count { s.push_char(std.text.Char(f.store.slots[g.ix].letters[i].c)) }
+    s
+}
+priv fn row_texts(f: Fonts, g: Galley) -> Vec<str> { [row_text(f, g, i) for i in 0..g.rows] }
+
+test "no width at all still gives one row (test_zero_max_width)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let j = job("W", font(14.0), WHITE)
+        j.max_width = 0.0
+        assert f.layout(j).rows == 1
+    } }
+}
+
+test "what is cut off always ends with the ellipsis (test_truncate_with_newline)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        for text in ["Hello\nworld", "\nfoo"] {
+            for anywhere in [false, true] {
+                for width in [0.0f32, 5.0, 10.0, 20.0, std.f32.INFINITY] {
+                    let j = job(text, mono(12.0), WHITE)
+                    j.max_width = width
+                    j.max_rows = 1
+                    j.break_anywhere = anywhere
+                    let g = f.layout(j)
+                    assert g.elided && g.rows == 1
+                    assert row_text(f, g, 0).ends_with("…")
+                }
+            }
+        }
+        let j = job("Hello\nworld", mono(12.0), WHITE)
+        j.max_width = 50.0
+        j.max_rows = 1
+        let g = f.layout(j)
+        assert g.elided && row_texts(f, g) == ["Hello…"]
+    } }
+}
+
+test "Japanese breaks between characters and words stay whole (test_cjk, test_pre_cjk)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        // Every Japanese character is a box, as in the Rust app.
+        let box = f.simple("日", font(14.0), WHITE).rect.width()
+        let word = f.simple("English", font(14.0), WHITE).rect.width()
+        let j = job("日本語とEnglishの混在した文章", font(14.0), WHITE)
+        j.max_width = word + 3.0 * box
+        assert row_texts(f, f.layout(j)) == ["日本語と", "Englishの混在", "した文章"]
+        j.max_width = word + 4.0 * box + 1.0
+        assert row_texts(f, f.layout(j)) == ["日本語とEnglish", "の混在した文章"]
+    } }
+}
+
+test "cutting off at a line break keeps the row's width right (test_truncate_width)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let j = job("# DNA\nMore text", font(14.0), WHITE)
+        j.max_rows = 1
+        let g = f.layout(j)
+        assert g.elided && row_texts(f, g) == ["# DNA…"]
+        let r = f.store.slots[g.ix].rows[0]
+        let last = f.store.slots[g.ix].letters[r.first + r.count - 1]
+        assert r.pos == Pos2 {} && r.size.x == round_ui(last.x + last.advance)
+    } }
+}
+
+test "no text is one empty row, a line break at the end two rows (test_empty_row, test_end_with_newline)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let h = std.f32.round(f.row_height(font(14.0)))
+        let empty = f.simple("", font(14.0), WHITE)
+        assert empty.rows == 1 && f.chars(empty) == 0 && empty.size() == vec2(0.0, h)
+        let two = f.simple("Hi!\n", font(14.0), WHITE)
+        assert two.rows == 2 && row_text(f, two, 1) == ""
+        assert two.rect.height() == 2.0 * h && two.rect.width() == f.simple("Hi!", font(14.0), WHITE).rect.width()
+    } }
+}
+
+test "paragraphs laid out one by one look the same as all at once (test_split_paragraphs)" {
+    provide { std.Unsafe } { provide { os.Host } {
+        for ppp in [1.0f32, 1.4142135, 2.0] {
+            let f = fonts_at(ppp)
+            for halign in [Align.Min, Align.Center, Align.Max] {
+                for i in 0..6u64 {
+                    let j = split_job(i)
+                    j.halign = halign
+                    let split = f.layout(j)
+                    // Any limit on the rows turns splitting off.
+                    j.max_rows = 1_000_000
+                    let whole = f.layout(j)
+                    assert row_texts(f, split) == row_texts(f, whole)
+                    assert std.f32.abs(split.rect.width() - whole.rect.width()) < 0.05 && std.f32.abs(split.rect.height() - whole.rect.height()) < 0.05
+                    for r in 0..split.rows {
+                        let a = f.store.slots[split.ix].rows[r]
+                        let b = f.store.slots[whole.ix].rows[r]
+                        assert a.newline == b.newline && a.pos.distance(b.pos) < 0.05 && a.size.minus(b.size).length() < 0.05
+                    }
+                }
+            }
+        }
+    } }
+}
+
+/// The jobs of the original test, without its underlines and italics.
+priv fn split_job(i: u64) -> Job {
+    if i == 0 { return job("", mono(14.0), WHITE) }
+    if i == 1 { return job("ends with newlines\n\n", mono(14.0), WHITE) }
+    if i == 2 { return job("Simple test.", mono(14.0), WHITE) }
+    let j = job("This some text that may be long.\nDet kanske också finns lite ÅÄÖ här.", font(14.0), WHITE)
+    if i == 3 {
+        j.max_width = 50.0
+        return j
+    }
+    if i == 4 {
+        let k = job("1st paragraph has some non-ASCII characters:\n ÅÄÖ.", mono(15.0), WHITE)
+        let from = k.text.len()
+        k.append("2nd paragraph has some leading space.\n", font(14.0), WHITE)
+        k.sections[1].leading_space = 16.0
+        assert k.sections[1].from == from
+        k.append("3rd paragraph is kind of boring.\nAnd a newline", font(10.0), WHITE)
+        return k
+    }
+    let k = job("\n", font(14.0), WHITE)
+    k.append("", font(14.0), WHITE)
+    k
+}
+
+test "wrapping: words, a limit on rows, no ellipsis, line breaks ignored" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.25)
+        let j = job("one two three four", font(14.0), WHITE)
+        j.max_width = f.simple("one two ", font(14.0), WHITE).rect.width()
+        let g = f.layout(j)
+        assert !g.elided && row_text(f, g, 0) == "one two "
+        j.max_rows = 1
+        j.ellipsis = .None
+        assert f.layout(j).elided && row_texts(f, f.layout(j)) == ["one two "]
+        j.max_rows = 0
+        assert f.layout(j).elided && f.layout(j).rows == 0
+        let single = job("a\nb", font(14.0), WHITE)
+        single.break_on_newline = false
+        assert f.layout(single).rows == 1 && f.chars(f.layout(single)) == 3
+    } }
+}
+
+test "centred text lies around 0, right-aligned text ends there" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        let j = job("centre", font(14.0), WHITE)
+        let w = f.layout(j).rect.width()
+        j.halign = .Center
+        let g = f.layout(j)
+        assert g.rect.min.x < 0.0 && std.f32.abs(g.rect.min.x + w / 2.0) <= 1.0
+        j.halign = .Max
+        assert std.f32.abs(f.layout(j).rect.min.x + w) <= 1.0
+    } }
+}
+
+test "a row is as high as the fonts say" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let f = fonts_at(1.0)
+        // Segoe UI: ascent 2210, descent 514, no gap, 2048 units to the em, each rounded to 1/32 point.
+        assert f.row_height(font(14.0)) == round_ui(14.0 * 2210.0 / 2048.0) + round_ui(14.0 * 514.0 / 2048.0)
+        assert f.row_height(font_sb(14.0)) == f.row_height(font(14.0))
+        assert f.row_height(font(28.0)) > f.row_height(font(14.0))
+    } }
+}

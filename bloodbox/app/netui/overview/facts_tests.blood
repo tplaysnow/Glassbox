@@ -1,0 +1,79 @@
+namespace netui.overview
+
+priv fn v4(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits((a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()) }
+
+test "descriptions lose their noise" {
+    assert clean_description("Intel(R) Ethernet Controller (3) I225-V") == "Intel I225-V"
+    assert clean_description("Realtek PCIe GbE Family Controller") == "Realtek PCIe GbE"
+    assert clean_description("Killer(TM) Wi-Fi 6E ( r ) AX411 #2") == "Killer Wi-Fi 6E AX411 #2"
+    assert clean_description("Acme® Net™ (USB) Adapter") == "Acme Net (USB) Adapter"
+    assert clean_description("Broken (bracket") == "Broken (bracket"
+    assert clean_description("()") == "()" && clean_description("") == ""
+    // Nothing would be left: better what Windows says.
+    assert clean_description(" Ethernet Controller ") == "Ethernet Controller"
+    assert clean_description("A\u{a0}\u{a0}B") == "A B"
+    assert clean_description("\u{a0}Controller\u{3000}") == "Controller"
+}
+
+test "masks of every length" {
+    assert mask(22).text() == "255.255.252.0" && mask(32).text() == "255.255.255.255" && mask(0).text() == "0.0.0.0"
+    for p in 0..256u64 { let _ = mask(p.to_u8()) }
+}
+
+priv fn speed_at(down: u64, up: u64) -> str { link_speed(net.Adapter { link_rx_bps: down, link_tx_bps: up }) }
+
+test "link speeds" {
+    assert speed_at(0, 0) == "" && speed_at(1_000_000_000, 1_000_000_000) == "1 Gbps" && speed_at(1_000_000_000, 0) == "1 Gbps" && speed_at(0, 100_000_000) == "100 Mbps"
+    assert speed_at(1_200_000_000, 960_000_000) == "↓ 1.2 Gbps  ↑ 960 Mbps"
+    assert !speed_at(std.u64.MAX, 1).is_empty()
+}
+
+test "times to come" { provide { std.Unsafe } { provide { os.Host } {
+    assert when_at(1_000_030, 1_000_000, "Now") == "Now · in under a minute"
+    assert when_at(1_000_600, 1_000_000, "Now") == "Now · in 10 min"
+    assert when_at(1_072_000, 1_000_000, "X") == "X · in 20 h"
+    assert when_at(1_259_200, 1_000_000, "X") == "X · in 3 days"
+    assert when_at(std.u64.MAX, 1_000_000, "X") == "Never"
+    assert when_at(0, 1_000_000, "X").starts_with("X · ")
+} } }
+
+test "loss and jitter" {
+    assert loss_jitter([]) is .None && loss_jitter([1.0, 2.0]) is .None
+    assert loss_jitter([1.0, 3.0, 2.0]) == .Some((0.0, 1.5))
+    // Only neighbours count: a gap has no difference.
+    assert loss_jitter([1.0, std.f32.NAN, 9.0, 11.0]) == .Some((25.0, 2.0))
+    assert loss_jitter([std.f32.NAN; 4]) == .Some((100.0, 0.0))
+}
+
+priv fn one(index: u32, name: str, kind: net.LinkKind, up: bool) -> net.Adapter { net.Adapter { index, name: name.clone(), kind, up } }
+
+test "the other adapters in their order" {
+    let ov = net.Overview { adapters: [one(1, "vSwitch", .Virtual, true), one(2, "Tunnel", .Vpn, true), one(3, "b", .Ethernet, true), one(4, "A", .WiFi, true), one(5, "lo", .Loopback, true), one(6, "off", .Ethernet, false), one(7, "main", .Ethernet, true)], primary: .Some(6) }
+    assert other_adapters(ov) == [3, 2, 1, 0]
+    ov.primary = .Some(99)
+    assert other_adapters(ov).len() == 5
+}
+
+test "names and numbers" {
+    assert signed(-52) == "−52" && signed(3) == "3" && signed(std.i32.MIN) == "−2147483648"
+    assert band_str(5.0) == "5" && band_str(2.4) == "2.4"
+    assert quality_label(75).0 == "Excellent" && quality_label(50).0 == "Good" && quality_label(30).0 == "Fair" && quality_label(29).0 == "Weak"
+    let a = net.Adapter { name: "Wi-Fi", kind: .WiFi, ipv6: [(std.sys.Ipv6Addr.LOCALHOST, 128), (std.sys.Ipv6Addr { hi: 0xFE80 << 48, lo: 1 }, 64)] }
+    assert global_v6(a) is .None && ip_text(a) == ""
+    a.ipv6.push((std.sys.Ipv6Addr { hi: 0x20010DB8 << 32, lo: 7 }, 64))
+    assert global_v6(a) is .Some(ip) && ip.text() == "2001:db8::7"
+    let ov = net.Overview { wifi: .Some(net.WifiStatus { connected: true, ssid: .Some("Harbor") }) }
+    assert network_name(ov, a) == "Harbor"
+    ov.wifi = .Some(net.WifiStatus { connected: true, ssid: .Some("  ") })
+    assert network_name(ov, a) == "Wi-Fi"
+    assert until_bracket("Office [2] x") == "Office " && single_spaced_ends("\u{a0} Ü b \t") == "Ü b" && single_spaced_ends("  ") == ""
+}
+
+test "the internet is down after three rounds without an answer" {
+    let ov = net.Overview { internet_hist: [std.f32.NAN; 2].to_vec() }
+    assert !internet_down(ov)
+    ov.internet_hist.push(std.f32.NAN)
+    assert internet_down(ov)
+    ov.internet_hist.push(4.0)
+    assert !internet_down(ov)
+}

@@ -1,0 +1,112 @@
+/// What the Devices page calls things. The devices are made up.
+namespace netui.devices
+
+priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([a, b, c, d]) }
+priv fn device(last: u8) -> net.Device { net.Device { key: "d$last", ip: ip4(192, 168, 1, last), online: true } }
+priv fn port(n: u16, service: str) -> net.OpenPort { net.OpenPort { port: n, service: service.clone() } }
+
+test "names of services" {
+    assert service_label("airplay") == "AirPlay" && service_label("dns-tls") == "DNS TLS" && service_label("kerberos") == "Kerberos"
+    assert service_label("telnet") == "Telnet" && service_label("smb") == "SMB" && service_label("") == ""
+    assert service_names(["_airplay._tcp.local", "_http._tcp.", "_https._tcp", "_device-info._tcp", " _foo-bar._tcp ", "", "._tcp", "_"]) == ["AirPlay", "Web page", "foo-bar"]
+    assert service_names(["urn:schemas-upnp-org:device:MediaRenderer:1", "urn:x:service:Odd:1", "urn:x", "urn:x:device"]) == ["Media renderer", "Odd"]
+    assert service_names(["\u{a0}_http._tcp.local.\u{3000}", "\u{3000}"]) == ["Web page"]
+    assert upnp_type("urn:schemas-upnp-org:device:Basic:1") is .None && upnp_type("") is .None
+}
+
+test "first letters" { assert capitalize("") == "" && capitalize("just now") == "Just now" && capitalize("éa") == "Éa" }
+
+test "a line about a device" {
+    let d = device(9)
+    assert secondary(d) == d.kind.label()
+    d.randomized_mac = true
+    assert secondary(d) == "Private address · ${d.kind.label()}"
+    d.vendor = .Some("Tideline")
+    d.upnp = .Some(net.UpnpInfo { model: .Some("\u{3000}") })
+    assert secondary(d) == "Tideline · ${d.kind.label()}"
+    d.upnp = .Some(net.UpnpInfo { model: .Some("Harbor 4") })
+    d.is_gateway = true
+    assert secondary(d) == "Tideline Harbor 4 · Gateway"
+    d.upnp = .Some(net.UpnpInfo { model: .Some("TIDELINE Harbor") })
+    d.is_self = true
+    assert secondary(d) == "Tideline · This PC"
+    d.vendor = .None
+    d.os_hint = .Some("Windows")
+    assert secondary(d) == "TIDELINE Harbor · Windows"
+    let (tags, n) = row_tags(d)
+    assert n == 2 && tag_label(tags[0]) == "This PC" && tag_label(tags[1]) == "Router"
+}
+
+test "the web page of a device" {
+    let d = device(20)
+    assert web_url(d) is .None
+    d.ports = [port(22, "ssh"), port(8080, ""), port(80, "")]
+    assert web_url(d) == .Some("http://192.168.1.20/")
+    d.ports.push(port(8443, ""))
+    assert web_url(d) == .Some("http://192.168.1.20/")
+    d.ports.push(port(443, ""))
+    assert web_url(d) == .Some("https://192.168.1.20/")
+    d.ports = [port(5001, "https"), port(8080, "")]
+    assert web_url(d) == .Some("http://192.168.1.20:8080/")
+    d.ports = [port(5001, "https")]
+    assert web_url(d) == .Some("https://192.168.1.20:5001/")
+    // Only on the local network.
+    d.ip = ip4(203, 0, 113, 9)
+    assert web_url(d) is .None
+}
+
+test "searching" {
+    let d = device(33)
+    d.mac = .Some([0xAA, 0xBB, 0xCC, 0x01, 0x02, 0x03])
+    d.vendor = .Some("Tideline")
+    for q in ["kitchen", "1.33", "aa:bb:cc", "aabbcc", "aa-bb-cc", "bbcc.01", "tide", d.kind.label().lower()] { assert matches(d, "kitchen lamp", q) }
+    for q in ["abc", "private", "bathroom", "aab", "zz"] { assert !matches(d, "kitchen lamp", q) }
+    d.randomized_mac = true
+    assert matches(d, "", "priv") && !matches(d, "", "pri")
+}
+
+test "sorting" {
+    let (a, b) = (device(1), device(2))
+    b.rtt_ms = .Some(3.0)
+    a.rtt_ms = .Some(std.f32.NAN)
+    // What is missing comes last, both ways.
+    assert compare(.Latency, false, a, b, "", "") == .Greater && compare(.Latency, true, a, b, "", "") == .Greater
+    a.mac = .Some([1, 0, 0, 0, 0, 0])
+    assert compare(.Mac, false, a, b, "", "") == .Less && compare(.Mac, true, a, b, "", "") == .Less
+    assert compare(.Name, false, a, b, "b", "a") == .Greater && compare(.Name, true, a, b, "b", "a") == .Less
+    // Equal ones are in the order of their addresses, both ways.
+    assert compare(.Status, false, a, b, "", "") == .Less && compare(.Status, true, a, b, "", "") == .Less
+    b.online = false
+    b.last_seen = 5
+    assert compare(.Status, false, a, b, "", "") == .Less && compare(.Status, true, a, b, "", "") == .Greater
+    a.online = false
+    assert compare(.Status, false, a, b, "", "") == .Greater
+    b.ports = [port(80, "")]
+    assert compare(.Ports, true, a, b, "", "") == .Greater && compare(.Ip, true, a, b, "", "") == .Greater
+}
+
+test "how far a scan is" {
+    let t = net.DeviceTable { phase: .Discovering, progress: 0.5, hosts_total: 254 }
+    assert phase_text(t) == "Discovering… 127/254" && overall_progress(t) == 0.375
+    t.hosts_total = 0
+    assert phase_text(t) == "Discovering…"
+    t.phase = .Identifying
+    assert phase_text(t) == "Identifying…"
+    t.devices = [device(1), device(2)]
+    t.progress = 7.0
+    assert phase_text(t) == "Identifying… 2/2" && overall_progress(t) == 1.0
+    t.progress = std.f32.NAN
+    let _ = phase_text(t)
+    let _ = overall_progress(t)
+    t.phase = .Idle
+    assert phase_text(t) == "Starting…"
+}
+
+test "pings without an answer are bridged" {
+    let nan = std.f32.NAN
+    let line: Vec<f32> = [1.0, nan, nan, 4.0, nan, 6.0]
+    bridge(mut line)
+    assert line == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let short: Vec<f32> = []
+    bridge(mut short)
+}

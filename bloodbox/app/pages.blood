@@ -1,0 +1,65 @@
+/// What the pages of every tab share: what they are given for a frame, and what they can ask of the window.
+namespace pages
+
+/// Height of the row with the page switch and the page's own controls, and the gap below it.
+pub const TOOLBAR_H: f32 = 34.0
+pub const TOOLBAR_GAP: f32 = 12.0
+
+/// What a page knows about a process.
+pub struct ProcRef { pub name: str, pub icon: Option<gui.TextureId> = .None }
+
+/// What a page asks of the window. It happens after the page is painted.
+pub enum Action {
+    /// Switch to the Processes tab and select this PID.
+    ShowProcess(u32)
+    /// Text, and whether it is bad news.
+    Toast(str, bool)
+}
+
+/// The window keeps one of these and passes it to the page on screen.
+pub struct Cx {
+    /// The window, for Windows' dialogs.
+    pub hwnd: u64 = 0
+    pub is_admin: bool = false
+    /// Running processes by PID. Only up to date on pages that show processes (`needs_procs`).
+    pub procs: Map<u32, ProcRef> = Map.new()
+    pub actions: Vec<Action> = []
+    /// Set one to switch pages within the tab after this frame.
+    pub to_net: Option<net.Page> = .None
+    pub to_stor: Option<storage.Page> = .None
+    pub to_gpu: Option<gpu.Page> = .None
+}
+
+pub fn Cx.toast(mut cx: Cx, text: str, error: bool) { cx.actions.push(.Toast(text.clone(), error)) }
+pub fn Cx.show_process(mut cx: Cx, pid: u32) { cx.actions.push(.ShowProcess(pid)) }
+
+/// A process's icon in `r`, or its first letter.
+pub fn proc_icon(mut ui: gui.Ui, cx: Cx, r: gui.Rect, pid: u32) {
+    match cx.procs.get_view(pid) {
+        .Some(p) => match p.icon {
+            .Some(tex) => ui.picture(r, tex, gui.ltrb(0.0, 0.0, 1.0, 1.0), gui.WHITE)
+            .None => glass.monogram(mut ui, r, p.name)
+        }
+        .None => glass.monogram(mut ui, r, "?")
+    }
+}
+
+pub fn Cx.proc_name(cx: Cx, pid: u32) -> str {
+    match cx.procs.get_view(pid) {
+        .Some(p) => p.name.clone()
+        .None => if pid == 0 { "System Idle" } else if pid == 4 { "System" } else { "Unknown" }
+    }
+}
+
+/// Where a tab's page switch, the page's controls and the page go.
+@derive(Copy)
+pub struct Places { pub seg: gui.Rect, pub right: gui.Rect, pub body: gui.Rect }
+
+pub fn places(area: gui.Rect, seg_w: f32) -> Places {
+    let top = area.min.y
+    let seg = gui.rect_at(gui.pos2(area.min.x, top + 3.0), seg_w, TOOLBAR_H - 6.0)
+    Places {
+        seg, right: gui.ltrb(seg.max.x + 16.0, top, area.min.x + area.width(), top + TOOLBAR_H)
+        body: gui.ltrb(area.min.x, top + TOOLBAR_H + TOOLBAR_GAP, area.max.x, area.max.y)
+    }
+}

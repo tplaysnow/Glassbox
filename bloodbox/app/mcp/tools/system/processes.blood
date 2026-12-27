@@ -1,0 +1,240 @@
+/// Lists of processes, and all there is to know of one. Port of that part of src/mcp/tools/system.rs.
+namespace mcp.tools.system
+
+/// The higher number first, as Rust's `b.total_cmp(&a)` has it: NaN before all others.
+priv fn down(a: f64, b: f64) -> Ordering {
+    match (std.f64.is_nan(a), std.f64.is_nan(b)) { (true, true) => .Equal, (true, false) => .Less, (false, true) => .Greater, _ => util.cmp_f64(b, a) }
+}
+
+priv fn io_of(p: collector.ProcInfo) -> f64 { p.read_ps + p.write_ps }
+
+/// One process in a list. `h`: its CPU use of late.
+priv fn row(p: collector.ProcInfo, h: Option<collector.CpuPast>) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([("pid", p.pid.json()), ("name", .Str(p.name.clone())), ("cpu_percent", mcp.tools.pct(p.cpu)), ("memory_mb", mcp.tools.mb(p.mem))])
+    // Only when it says something the current value doesn't.
+    if h is .Some(old) && std.f32.abs(old.peak - p.cpu) >= 1.0 {
+        j.set("cpu_recent_average", mcp.tools.pct(old.avg))
+        j.set("cpu_recent_peak", mcp.tools.pct(old.peak))
+    }
+    let io = io_of(p)
+    if mcp.tools.moves(io) { j.set("disk_mb_per_s", mcp.tools.mb_per_s(io)) }
+    j
+}
+
+/// `q` is in lower case.
+priv fn matches(p: collector.ProcInfo, q: str) -> bool {
+    std.text.lower(p.name).contains(q) || "${p.pid}" == q || (p.exe is .Some(e) && std.text.lower(e).contains(q)) || (p.user is .Some(u) && std.text.lower(u).contains(q))
+}
+
+// ------------------------------------------------------------------ list
+
+/// All processes of one program, added up.
+priv struct Sum {
+    /// The first of them, as a position in the list of processes.
+    first: u64
+    /// Its name in lower case.
+    name: str
+    count: u64 = 0
+    cpu: f32 = 0.0
+    mem: u64 = 0
+    io: f64 = 0.0
+    /// When the oldest of them started.
+    started: u64 = std.u64.MAX
+}
+
+/// The processes at `at` by program, in the order in which the programs first turn up.
+priv fn add_up(procs: Vec<collector.ProcInfo>, at: Vec<u64>) -> Vec<Sum> {
+    let names: Vec<(str, u64)> = [(std.text.lower(procs[i].name), i) for i in at]
+    names.sort_by({ x, y => std.text.cmp(x.0, y.0) })
+    let sums: Vec<Sum> = []
+    for x in names {
+        let p = procs[x.1]
+        let n = sums.len()
+        if n == 0 || sums[n - 1].name != x.0 { sums.push(Sum { first: x.1, name: x.0.clone() }) }
+        let last = sums.len() - 1
+        sums[last].count += 1
+        sums[last].cpu += p.cpu
+        sums[last].mem = sums[last].mem.saturating_add(p.mem)
+        sums[last].io += io_of(p)
+        sums[last].started = std.num.min(sums[last].started, p.start_time)
+    }
+    sums.sort_by({ x, y => x.first.cmp(y.first) })
+    sums
+}
+
+priv fn list(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (snap, age) = mcp.tools.sample(cx)?
+    let q: Option<str> = if a.text("search") is .Some(s) { .Some(std.text.lower(s)) } else { .None }
+    // Positions in `snap.procs`.
+    let at: Vec<u64> = [i for i in 0..snap.procs.len() if q is .None || (q is .Some(q) && matches(snap.procs[i], q))]
+    let sort = a.text_or("sort", "cpu")
+    let limit = (a.int("limit") ?? 25).to_u64()
+    let j: mcp.json.Json = .Obj([("running", snap.procs.len().json()), ("sorted_by", .Str(sort.clone()))])
+    if q is .Some(_) { j.set("matching", at.len().json()) }
+
+    if a.flag("by_program") {
+        let sums = add_up(snap.procs, at)
+        match sort {
+            "memory" => sums.sort_by({ x, y => y.mem.cmp(x.mem) })
+            "disk" => sums.sort_by({ x, y => down(x.io, y.io) })
+            "name" => sums.sort_by({ x, y => std.text.cmp(x.name, y.name) })
+            "started" => sums.sort_by({ x, y => y.started.cmp(x.started) })
+            _ => sums.sort_by({ x, y => down(x.cpu.to_f64(), y.cpu.to_f64()) })
+        }
+        let rows: Vec<mcp.json.Json> = []
+        for i in 0..std.num.min(limit, sums.len()) {
+            let s = sums[i]
+            let r: mcp.json.Json = .Obj([("name", .Str(snap.procs[s.first].name.clone())), ("processes", s.count.json()), ("cpu_percent", mcp.tools.pct(s.cpu)), ("memory_mb", mcp.tools.mb(s.mem))])
+            if mcp.tools.moves(s.io) { r.set("disk_mb_per_s", mcp.tools.mb_per_s(s.io)) }
+            if s.count == 1 { r.set("pid", snap.procs[s.first].pid.json()) }
+            rows.push(move r)
+        }
+        j = j.with("programs", sums.len().json()).with_some("more", mcp.tools.more(sums.len(), rows.len())).with("list", .Arr(move rows))
+        return mcp.tool.ok(mcp.tools.note_age(move j, age))
+    }
+
+    let past = cx.back.ctl.cpu_past()
+    let procs = snap.procs
+    match sort {
+        "memory" => at.sort_by({ x, y => procs[y].mem.cmp(procs[x].mem) })
+        "disk" => at.sort_by({ x, y => down(io_of(procs[x]), io_of(procs[y])) })
+        "name" => {
+            let names: Vec<(str, u64)> = [(std.text.lower(procs[i].name), i) for i in at]
+            names.sort_by({ x, y => std.text.cmp(x.0, y.0) })
+            at = [n.1 for n in names]
+        }
+        "started" => at.sort_by({ x, y => procs[y].create.cmp(procs[x].create) })
+        _ => at.sort_by({ x, y => down(procs[x].cpu.to_f64(), procs[y].cpu.to_f64()) })
+    }
+    let rows: Vec<mcp.json.Json> = []
+    for i in 0..std.num.min(limit, at.len()) {
+        let p = procs[at[i]]
+        let r = row(p, past.lookup(p.pid)).with_some("user", p.user)
+        if sort == "started" { r.set("started", .Str(win.format_start(p.start_time))) }
+        rows.push(move r)
+    }
+    j = j.with_some("more", mcp.tools.more(at.len(), rows.len())).with("list", .Arr(move rows))
+    mcp.tool.ok(mcp.tools.note_age(move j, age))
+}
+
+// ------------------------------------------------------------------ one process
+
+/// The process a call means.
+priv enum Picked {
+    /// Its position in the list of processes.
+    One(u64)
+    /// Several: a list to choose from.
+    Several(mcp.json.Json)
+    /// None: what to do instead.
+    No(str)
+}
+
+priv fn pick(snap: collector.Snapshot, a: mcp.tool.Args) -> Picked {
+    let procs = snap.procs
+    if a.int("pid") is .Some(pid) {
+        return if procs.find_index({ p => p.pid.to_i64() == pid }) is .Some(i) { .One(i) } else { .No(no_process(pid)) }
+    }
+    let .Some(name) = a.text("name") else { return .No("get_process needs a pid or a name.") }
+    let q = std.text.lower(name)
+    let full = "$q.exe"
+    let v: Vec<u64> = [i for i in 0..procs.len() if mcp.same_fold(procs[i].name, name) || std.text.lower(procs[i].name) == full]
+    if v.is_empty() { v = [i for i in 0..procs.len() if matches(procs[i], q)] }
+    v.sort_by({ x, y => down(procs[x].cpu.to_f64(), procs[y].cpu.to_f64()).then(procs[y].mem.cmp(procs[x].mem)) })
+    if v.is_empty() { return .No("Nothing called \"$name\" is running.") }
+    if v.len() == 1 { return .One(v[0]) }
+    let rows: Vec<mcp.json.Json> = []
+    for i in 0..std.num.min(v.len(), 20) {
+        let p = procs[v[i]]
+        let r = row(p, .None)
+        if !p.cmd.is_empty() { r.set("command_line", .Str(mcp.plain(p.cmd, 160))) }
+        rows.push(move r)
+    }
+    .Several(.Obj([("found", v.len().json()), ("note", .Str("Several processes match. Call again with the pid of the one you mean.")), ("list", .Arr(move rows))]))
+}
+
+priv fn brief(p: collector.ProcInfo) -> mcp.json.Json { .Obj([("pid", p.pid.json()), ("name", .Str(p.name.clone()))]) }
+
+priv fn details(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (snap, age) = mcp.tools.sample(cx)?
+    let at = match move pick(snap, a) {
+        .One(i) => i
+        .Several(list) => return mcp.tool.ok(move list)
+        .No(why) => return .Err(move why)
+    }
+    let p = snap.procs[at]
+    let v = gpu_use(cx)
+    let j = brief(p).with_some("program", p.exe)
+    let hidden = mcp.trim(p.cmd).is_empty()
+    if !hidden { j.set("command_line", .Str(mcp.plain(p.cmd, 2000))) }
+    j = j.with_some("user", p.user).with("cpu_percent", mcp.tools.pct(p.cpu)).with("cores_in_use", mcp.json.round(p.cores.to_f64(), 2))
+    if cx.back.ctl.cpu_past().lookup(p.pid) is .Some(h) {
+        j.set("cpu_recent_average", mcp.tools.pct(h.avg))
+        j.set("cpu_recent_peak", mcp.tools.pct(h.peak))
+    }
+    j = j.with("memory_mb", mcp.tools.mb(p.mem)).with("disk_read_mb_per_s", mcp.tools.mb_per_s(p.read_ps)).with("disk_write_mb_per_s", mcp.tools.mb_per_s(p.write_ps))
+    j.set("cpu_time", .Str(fmt.duration(p.cpu_time_ms / 1000)))
+    if p.start_time > 0 {
+        j.set("started", .Str(win.format_start(p.start_time)))
+        j.set("running_for", .Str(fmt.duration(os.unix_now().saturating_sub(p.start_time))))
+    }
+    let on = on_gpus(v, p.pid)
+    if !on.is_empty() { j.set("gpu", .Arr(move on)) }
+    if tasks.parent(snap, p) is .Some(par) { j.set("started_by", brief(par)) } else if p.ppid is .Some(pp) {
+        j.set("started_by", .Str("PID $pp, which has exited"))
+    }
+    let kids = tasks.children(snap, p)
+    if !kids.is_empty() {
+        j.set("started_count", kids.len().json())
+        j.set("started_processes", .Arr([brief(snap.procs[kids[i]]) for i in 0..std.num.min(kids.len(), 20)]))
+    }
+    if net.conns.snapshot() is .Ok(all) { add_conns(mut j, all, p.pid) }
+    if tasks.is_protected(p) || collector.is_critical(p.pid) { j.set("critical", .Str("Windows can't run without it; ${brand.NAME} won't end it.")) }
+    if p.exe is .None && hidden && !cx.back.admin {
+        j.set("note", .Str("Windows hides this process's path and command line from apps without administrator rights."))
+    }
+    mcp.tool.ok(mcp.tools.note_age(move j, age))
+}
+
+/// GPU use per process is only measured on demand, and takes two samples.
+priv fn gpu_use(cx: mcp.Ctx) -> gpu.GpuView needs { os.Host } {
+    let (hub, asked) = (cx.back.gpu, os.now())
+    hub.want(.Processes, 4.0)
+    let v = gpu.GpuView {}
+    let _ = cx.wait(1.8) {
+        hub.sync(mut v)
+        if (v.procs_ready && since(v.measured, asked)) || v.procs_error is .Some(_) || v.error is .Some(_) { Option.Some(true) } else { Option<bool>.None }
+    }
+    v
+}
+
+/// What the process does on each graphics card.
+priv fn on_gpus(v: gpu.GpuView, pid: u32) -> Vec<mcp.json.Json> {
+    let out: Vec<mcp.json.Json> = []
+    for g in v.procs {
+        if g.pid != pid || !(g.util >= 0.05 || g.dedicated > 0 || g.shared > 0) { continue }
+        let (card, used): (str, Option<u64>) = if v.gpu(g.gpu) is .Some(c) { (c.short_name(), c.dedicated_used) } else { ("", .None) }
+        let r: mcp.json.Json = .Obj([("gpu", .Str(move card)), ("percent", mcp.tools.pct(g.util))])
+        if mcp.tools.gpu.believable(g.dedicated, used) { r.set("memory_mb", mcp.tools.mb(g.dedicated)) }
+        r.set("shared_mb", mcp.tools.mb(g.shared))
+        if !g.engine.is_empty() { r.set("engine", .Str(g.engine.clone())) }
+        out.push(move r)
+    }
+    out
+}
+
+/// How many connections the process has open, and the ports where it waits for others.
+priv fn add_conns(mut j: mcp.json.Json, all: Vec<net.Conn>, pid: u32) {
+    let open: u64 = 0
+    let ports: Vec<u16> = []
+    for c in all {
+        if c.pid != pid { continue }
+        if c.state == .Some(.Established) { open += 1 }
+        if c.state == .Some(.Listen) && !ports.contains(c.local.port()) { ports.push(c.local.port()) }
+    }
+    ports.sort()
+    if open > 0 { j.set("open_connections", open.json()) }
+    if !ports.is_empty() {
+        ports.truncate(20)
+        j.set("listens_on_ports", ports.json())
+    }
+}

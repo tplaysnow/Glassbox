@@ -1,0 +1,187 @@
+/// Where the devices go on the map: rings around the router. Part of `netui.devices` (src/netui/devices.rs).
+namespace netui.devices
+
+/// The most nodes the map draws. With more it shows those that are online or match, and points to the list.
+priv const MAP_MAX: u64 = 120
+priv const TAU: f32 = 6.2831853071795864
+priv const PI: f32 = 3.1415926535897932
+
+/// Sizes of a node, largest first; the first that fits is taken.
+@derive(Copy)
+priv struct Scale {
+    badge: f32
+    label_w: f32
+    /// How high a node is on a ring: badge and label.
+    h: f32
+    font: f32
+    labels: bool
+    orb: f32
+}
+
+priv const SCALES: [Scale; 4] = [
+    Scale { badge: 34.0, label_w: 96.0, h: 62.0, font: 11.5, labels: true, orb: 66.0 }
+    Scale { badge: 28.0, label_w: 80.0, h: 54.0, font: 11.0, labels: true, orb: 58.0 }
+    Scale { badge: 24.0, label_w: 66.0, h: 46.0, font: 10.5, labels: true, orb: 50.0 }
+    Scale { badge: 20.0, label_w: 30.0, h: 30.0, font: 10.5, labels: false, orb: 44.0 }
+]
+
+@derive(Copy)
+priv struct Ring { rx: f32 = 0.0, ry: f32 = 0.0, n: u64 = 0, start: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Layout { scale: Scale, c: gui.Pos2, rings: [Ring; 4] = [Ring {}; 4], count: u64 = 0 }
+
+/// Ellipses around the router: as few and with as large nodes as `n` devices allow. Each gets devices in proportion to
+/// its circumference, so they are evenly apart.
+priv fn layout(n: u64, area: gui.Rect) -> Layout {
+    for si in 0..4u64 {
+        let s = SCALES[si]
+        let last = si == 3
+        let lab: f32 = if s.labels { 18.0 } else { 0.0 }
+        let c = area.center().minus(gui.vec2(0.0, lab * 0.5))
+        let ry_max = std.f32.max(area.height() * 0.5 - s.badge * 0.5 - lab * 0.5, 16.0)
+        let rx_max = std.f32.max(area.width() * 0.5 - std.f32.max(s.label_w, s.badge) * 0.5, 16.0)
+        let ry_out = std.f32.min(ry_max, rx_max / 0.8)
+        let rx_out = std.f32.min(rx_max, ry_out * 1.75)
+        // The inner ring must clear the router and its two lines of text.
+        let ry_in = s.orb * 0.5 + 36.0 + s.badge * 0.5
+        let rx_in = s.orb * 0.5 + s.label_w * 0.5 + 26.0
+        let f0 = std.f32.max(ry_in / ry_out, rx_in / rx_out)
+        if f0 > 1.0 && !last { continue }
+        f0 = std.f32.min(f0, 1.0)
+        for count in 1..5u64 {
+            // Well away from the router, so that its labels don't crowd the middle.
+            let least: f32 = match count { 1 => 0.62, 2 => 0.52, 3 => 0.42, _ => 0.36 }
+            let f_in = std.f32.min(std.f32.max(f0, least), 1.0)
+            // Between two rings there must be room for a node. More rings only make that smaller, so take smaller
+            // nodes instead.
+            if count > 1 && !(last && count == 4) {
+                let gap = (1.0 - f_in) / (count - 1).to_f32()
+                if gap * ry_out < s.h * 0.9 || gap * rx_out < s.label_w * 0.5 {
+                    if last { continue }
+                    break
+                }
+            }
+            let fs: [f32; 4] = [0.0; 4]
+            let caps: [u64; 4] = [0; 4]
+            let total: u64 = 0
+            for k in 0..count {
+                fs[k] = if count == 1 { f_in } else { f_in + (1.0 - f_in) * k.to_f32() / (count - 1).to_f32() }
+                let (rx, ry) = (rx_out * fs[k], ry_out * fs[k])
+                caps[k] = std.f32.max(std.f32.floor(TAU / std.f32.max(s.label_w / rx, s.h / ry)), 1.0).to_u64()
+                total += caps[k]
+            }
+            if total < n && !(last && count == 4) { continue }
+            let counts = distribute(n, caps, count)
+            let out = Layout { scale: s, c }
+            for k in 0..count {
+                if counts[k] == 0 { continue }
+                out.rings[out.count] = Ring { rx: rx_out * fs[k], ry: ry_out * fs[k], n: counts[k] }
+                out.count += 1
+            }
+            stagger(mut out.rings, out.count)
+            return out
+        }
+    }
+    Layout { scale: SCALES[3], c: area.center() }
+}
+
+/// How many of `n` devices go on each of `rings` rings that have room for `caps`.
+priv fn distribute(n: u64, caps: [u64; 4], rings: u64) -> [u64; 4] {
+    let total: u64 = 0
+    for k in 0..rings { total += caps[k] }
+    total = std.num.max(total, 1)
+    let counts: [u64; 4] = [0; 4]
+    let left = n
+    for k in 0..rings { counts[k] = n * caps[k] / total; left = left.saturating_sub(counts[k]) }
+    // The rest goes on the outer rings first while they have room, and on the outermost if there is none.
+    while left > 0 {
+        let placed = false
+        for back in 0..rings {
+            let k = rings - 1 - back
+            if left > 0 && counts[k] < caps[k] { counts[k] += 1; left -= 1; placed = true }
+        }
+        if !placed { counts[rings - 1] += left; break }
+    }
+    counts
+}
+
+/// This PC (the first node) is on the left of the router. Each outer ring is turned so that its nodes are between the
+/// inner ones, and links don't run through other badges.
+priv fn stagger(mut rings: [Ring; 4], count: u64) {
+    for r in 0..count {
+        let step = TAU / std.num.max(rings[r].n, 1).to_f32()
+        if r == 0 { rings[r].start = PI; continue }
+        let start = PI
+        let best: f32 = -1.0
+        for c in 0..16 {
+            let off = PI + step * c.to_f32() / 16.0
+            let worst = PI
+            for j in 0..rings[r].n {
+                let a = off + step * j.to_f32()
+                for inner in 0..r {
+                    let q = rings[inner]
+                    let turn = TAU / std.num.max(q.n, 1).to_f32()
+                    for i in 0..q.n { worst = std.f32.min(worst, ang_dist(a, q.start + turn * i.to_f32())) }
+                }
+            }
+            if worst > best { start = off; best = worst }
+        }
+        rings[r].start = start
+    }
+}
+
+priv fn ang_dist(a: f32, b: f32) -> f32 {
+    let d = std.f32.rem_euclid(a - b, TAU)
+    std.f32.min(d, TAU - d)
+}
+
+priv const CIRCLE: [gui.Vec2; 96] = full_turn()
+priv fn full_turn() -> [gui.Vec2; 96] {
+    let out: [gui.Vec2; 96] = [gui.Vec2 {}; 96]
+    for i in 0..96u64 {
+        let a = (i.to_f32() / 96.0 * TAU).to_f64()
+        out[i] = gui.Vec2 { x: std.f64.cos(a).to_f32(), y: std.f64.sin(a).to_f32() }
+    }
+    // The one that C's `sinf` rounds differently (`tools\angles.py`).
+    out[56].y = -0.5
+    out
+}
+
+/// The outline of an ellipse.
+priv fn ellipse(mut ui: gui.Ui, c: gui.Pos2, rx: f32, ry: f32, s: gui.Stroke) {
+    let points = ui.take_points()
+    for d in CIRCLE { points.push(c.add(rx * d.x, ry * d.y)) }
+    ui.closed_line(points, s)
+    ui.give_points(move points)
+}
+
+/// Order around the rings: you first, then what people carry, then media, then what runs the house. A kind's place in
+/// it is its place in `KINDS`.
+priv const KINDS: [net.DeviceKind; 13] = [.ThisPc, .Router, .Computer, .Phone, .Tablet, .Tv, .Speaker, .Console, .Printer, .Camera, .Nas, .Iot, .Unknown]
+
+priv fn group(d: net.Device) -> u64 {
+    if d.is_self { return 0 }
+    match d.kind {
+        .ThisPc => 0, .Router => 1, .Computer => 2, .Phone => 3, .Tablet => 4, .Tv => 5, .Speaker => 6, .Console => 7
+        .Printer => 8, .Camera => 9, .Nas => 10, .Iot => 11, .Unknown => 12
+    }
+}
+
+priv fn ease_out_back(x: f32) -> f32 {
+    let c1: f32 = 1.70158
+    let c3: f32 = 2.70158
+    let k = std.f32.clamp(x, 0.0, 1.0) - 1.0
+    1.0 + c3 * k * k * k + c1 * k * k
+}
+
+/// Where a ray from `c` along `dir` leaves `r`, if it passes through it.
+priv fn ray_exit(c: gui.Pos2, dir: gui.Vec2, r: gui.Rect) -> Option<f32> {
+    let ix: f32 = if std.f32.abs(dir.x) < 1.0e-6 { 1.0e9 } else { 1.0 / dir.x }
+    let iy: f32 = if std.f32.abs(dir.y) < 1.0e-6 { 1.0e9 } else { 1.0 / dir.y }
+    let (tx1, tx2) = ((r.left() - c.x) * ix, (r.right() - c.x) * ix)
+    let (ty1, ty2) = ((r.top() - c.y) * iy, (r.bottom() - c.y) * iy)
+    let near = std.f32.max(std.f32.min(tx1, tx2), std.f32.min(ty1, ty2))
+    let far = std.f32.min(std.f32.max(tx1, tx2), std.f32.max(ty1, ty2))
+    if far >= std.f32.max(near, 0.0) { .Some(far) } else { .None }
+}

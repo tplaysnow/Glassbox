@@ -1,0 +1,250 @@
+/// Where widgets go: from the top down, or one in the middle. Port of egui's layout.rs and placer.rs for
+/// the two layouts the app uses, and of the parts of ui.rs that make regions and widgets.
+///
+/// Regions are opened and closed: `begin_…` … `end_…`. What a region changes (clip, opacity, spacing, layer)
+/// is put back at its end. Never `return` in between.
+namespace gui
+
+@derive(Copy)
+priv struct Place {
+    /// The region's name, for `ui.id()`.
+    id: Id = Id { raw: 0 }
+    /// Its name among the widgets: different for every region of a frame.
+    own: Id = Id { raw: 0 }
+    /// The name of the next widget that has none of its own.
+    next: Id = Id { raw: 0 }
+    /// Around what has been placed.
+    min: Rect = ZERO_RECT
+    /// The space there is. It grows when something larger is placed.
+    max: Rect = ZERO_RECT
+    /// The next thing goes to its top edge.
+    cursor: Rect = ZERO_RECT
+    /// One widget that fills the region (`centered_and_justified`).
+    centered: bool = false
+}
+
+/// `size` placed in `outer`: in the middle, or at the left and in the middle of the height.
+priv fn align_in(centered: bool, w: f32, h: f32, outer: Rect) -> Rect {
+    let c = outer.center()
+    rect_at(Pos2 { x: if centered { c.x - w / 2.0 } else { outer.min.x }, y: c.y - h / 2.0 }, w, h).round_ui()
+}
+
+priv fn space_left(p: Place) -> Rect {
+    let a = p.max
+    a.min.y = p.cursor.min.y
+    a.max.y = std.f32.max(a.max.y, a.min.y)
+    a.max.x = std.f32.max(a.max.x, a.min.x)
+    a = a.intersect(p.cursor)
+    if a.max.x < a.min.x { a.min.x = 0.5 * (a.min.x + a.max.x); a.max.x = a.min.x }
+    if a.max.y < a.min.y { a.min.y = 0.5 * (a.min.y + a.max.y); a.max.y = a.min.y }
+    a
+}
+
+/// The space the next thing of this size takes up.
+priv fn next_frame(p: Place, w: f32, h: f32) -> Rect {
+    let a = space_left(p)
+    if !p.centered { return rect_at(a.min, w, h).round_ui() }
+    let (fw, fh) = (std.f32.max(w, a.width()), std.f32.max(h, a.height()))
+    rect_at(Pos2 { x: (a.min.x + a.max.x) / 2.0 - fw / 2.0, y: a.min.y }, fw, fh).round_ui()
+}
+
+priv fn placed(id: Id, own: Id, space: Rect, centered: bool) -> Place {
+    let cursor = space
+    cursor.max.y = std.f32.INFINITY
+    let p = Place { id, own, next: own.with("auto"), min: ZERO_RECT, max: space, cursor, centered }
+    let seed = align_in(centered, 0.0, 0.0, next_frame(p, 0.0, 0.0)).center()
+    p.min = Rect { min: seed, max: seed }
+    p
+}
+
+@overflow(wrap)
+priv fn take_id(mut p: Place, n: u64) -> Id {
+    let id = p.next
+    p.next = Id { raw: id.raw + n }
+    id
+}
+
+priv fn Place.include(mut p: Place, r: Rect) { p.min = p.min.union(r); p.max = p.max.union(r) }
+
+priv fn Place.include_y(mut p: Place, y: f32) {
+    let line = Rect { min: Pos2 { x: std.f32.INFINITY, y }, max: Pos2 { x: std.f32.NEG_INFINITY, y } }
+    p.include(line)
+    p.cursor = p.cursor.union(line)
+}
+
+/// The cursor moves on past `widget`, which sits in `frame`.
+priv fn Place.advance(mut p: Place, frame: Rect, widget: Rect, gap: f32) {
+    p.cursor.min.x = std.f32.min(p.cursor.min.x, frame.min.x)
+    p.cursor.max.x = std.f32.max(p.cursor.max.x, frame.max.x)
+    p.cursor.min.y = widget.max.y + gap
+    p.include(frame)
+}
+
+/// Takes the space for something `w` x `h`: its rectangle, larger than asked for in a centered region.
+priv fn take_space(mut ui: Ui, w: f32, h: f32) -> (Id, Rect) {
+    let frame = next_frame(ui.place, w, h)
+    let (fw, fh) = if ui.place.centered { (std.f32.max(w, frame.width()), std.f32.max(h, frame.height())) } else { (w, h) }
+    let widget = align_in(ui.place.centered, fw, fh, frame)
+    ui.place.advance(frame, widget, ui.spacing.y)
+    (take_id(mut ui.place, 1), widget)
+}
+
+// ------------------------------------------------------------------ widgets
+
+/// Places a widget of this size after the last one (`allocate_exact_size`).
+pub fn Ui.allocate(mut ui: Ui, w: f32, h: f32, sense: Sense) -> (Rect, Response) {
+    let (id, space) = take_space(mut ui, w, h)
+    let r = ui.interact(space, id, sense)
+    (align_in(ui.place.centered, w, h, space), r)
+}
+
+/// Makes `r` part of the region and lets it react (`allocate_rect`).
+pub fn Ui.allocate_rect(mut ui: Ui, r: Rect, sense: Sense) -> Response {
+    let at = r.round_ui()
+    let id = advance_after(mut ui, at)
+    ui.interact(at, id, sense)
+}
+
+priv fn advance_after(mut ui: Ui, r: Rect) -> Id {
+    let at = r.round_ui()
+    ui.place.advance(at, at, ui.spacing.y)
+    take_id(mut ui.place, 1)
+}
+
+/// A widget at a place of its own choice. The region doesn't grow.
+pub fn Ui.interact(mut ui: Ui, r: Rect, id: Id, sense: Sense) -> Response {
+    let layer = ui.layers[ui.at].id
+    add_widget(mut ui, Widget { id, layer, rect: r, hot: ui.clip.intersect(r), sense, enabled: ui.enabled })
+}
+
+/// Room below the last thing.
+pub fn Ui.add_space(mut ui: Ui, amount: f32) {
+    let y = ui.place.cursor.min.y + round_ui(amount)
+    ui.place.cursor.min.y = y
+    ui.place.include_y(y)
+}
+
+/// The region covers `r` too.
+pub fn Ui.expand_to(mut ui: Ui, r: Rect) { ui.place.include(r) }
+
+// ------------------------------------------------------------------ what a region is like
+
+/// The region's name, to make names from that are different in every region.
+pub fn Ui.id(ui: Ui) -> Id { ui.place.id }
+/// Where the next thing goes.
+pub fn Ui.cursor_rect(ui: Ui) -> Rect { ui.place.cursor }
+pub fn Ui.max_rect(ui: Ui) -> Rect { ui.place.max }
+pub fn Ui.min_rect(ui: Ui) -> Rect { ui.place.min }
+pub fn Ui.available(ui: Ui) -> Rect { space_left(ui.place) }
+pub fn Ui.available_width(ui: Ui) -> f32 { space_left(ui.place).width() }
+/// The layer that is painted on now.
+pub fn Ui.layer(ui: Ui) -> LayerId { ui.layers[ui.at].id }
+pub fn Ui.is_enabled(ui: Ui) -> bool { ui.enabled }
+/// Something at `r` would show. Skip the work if not.
+pub fn Ui.is_visible(ui: Ui, r: Rect) -> bool { !ui.hidden && r.intersects(ui.clip) }
+
+/// Widgets made from now on, until the region ends, don't react and look faint.
+pub fn Ui.disable(mut ui: Ui) {
+    ui.enabled = false
+    if !ui.hidden { ui.fade *= DISABLED }
+}
+
+/// The region is `h` high, whatever is in it (`set_height`).
+pub fn Ui.set_height(mut ui: Ui, h: f32) {
+    if h > 0.0 {
+        let r = align_in(ui.place.centered, 0.0, h, next_frame(ui.place, 0.0, h))
+        ui.place.include_y(r.min.y)
+        ui.place.include_y(r.max.y)
+    }
+    let r = align_in(ui.place.centered, 0.0, h, next_frame(ui.place, 0.0, h))
+    ui.place.max.min.y = r.min.y
+    ui.place.max.max.y = r.max.y
+    ui.place.max = ui.place.max.union(ui.place.min)
+    ui.place.cursor.min.y = ui.place.max.min.y
+    ui.place.cursor.max.y = ui.place.max.max.y
+}
+
+/// The region is at most `w` wide.
+pub fn Ui.set_max_width(mut ui: Ui, w: f32) {
+    let r = align_in(ui.place.centered, w, 0.0, next_frame(ui.place, w, 0.0))
+    ui.place.max.min.x = r.min.x
+    ui.place.max.max.x = r.max.x
+    ui.place.max = ui.place.max.union(ui.place.min)
+    ui.place.cursor.min.x = ui.place.max.min.x
+    ui.place.cursor.max.x = ui.place.max.max.x
+}
+
+/// Names of widgets without their own go on as if `n` more had been placed.
+pub fn Ui.skip_ids(mut ui: Ui, n: u64) { let _ = take_id(mut ui.place, n) }
+
+// ------------------------------------------------------------------ regions
+
+priv fn save(mut ui: Ui) {
+    ui.saved.push(Saved { clip: ui.clip, fade: ui.fade, spacing: ui.spacing, enabled: ui.enabled, hidden: ui.hidden, at: ui.at, place: ui.place })
+}
+
+/// The whole of a region counts as a widget: it covers what is on layers behind it.
+priv fn remember_region(mut ui: Ui) {
+    let layer = ui.layers[ui.at].id
+    widgets_insert(mut ui.widgets, Widget { id: ui.place.own, layer, rect: ui.place.min, hot: ui.clip.intersect(ui.place.min), sense: .Hover, enabled: ui.enabled })
+}
+
+priv fn open_region(mut ui: Ui, space: Rect, centered: bool) {
+    let next = take_id(mut ui.place, 1)
+    save(mut ui)
+    let name = ui.place.id.with("child")
+    ui.place = placed(name, name.with_n(next.raw), space, centered)
+}
+
+/// Starts a region at `space` that leaves its surroundings alone (`new_child`).
+pub fn Ui.begin_region(mut ui: Ui, space: Rect) { open_region(mut ui, space, false) }
+
+/// Ends the innermost region of any kind and returns what it covered.
+pub fn Ui.end_region(mut ui: Ui) -> Rect {
+    let covered = ui.place.min
+    let n = ui.saved.len()
+    if n == 0 { ui.unbalanced += 1; return covered }
+    remember_region(mut ui)
+    restore(mut ui)
+    covered
+}
+
+priv fn restore(mut ui: Ui) {
+    let last = ui.saved.len() - 1
+    let s = ui.saved[last]
+    ui.saved.truncate(last)
+    ui.clip = s.clip
+    ui.fade = s.fade
+    ui.spacing = s.spacing
+    ui.enabled = s.enabled
+    ui.hidden = s.hidden
+    ui.at = s.at
+    ui.place = s.place
+}
+
+/// Starts a region at `space` that becomes part of the region around it (`scope_builder` with `max_rect`).
+pub fn Ui.begin_scope(mut ui: Ui, space: Rect) { open_scope(mut ui, space, false) }
+
+priv fn open_scope(mut ui: Ui, space: Rect, centered: bool) {
+    // Its end takes the name that its start took.
+    let next = ui.place.next
+    open_region(mut ui, space, centered)
+    ui.saved[ui.saved.len() - 1].place.next = next
+}
+
+/// Ends it: what comes after goes below it. Returns what it covered.
+pub fn Ui.end_scope(mut ui: Ui) -> Rect {
+    let covered = ui.end_region()
+    let _ = advance_after(mut ui, covered)
+    covered
+}
+
+/// Paint on another layer until `end_layer`, over the whole window (`layer_painter`).
+pub fn Ui.begin_layer(mut ui: Ui, order: Order, id: Id) {
+    save(mut ui)
+    ui.at = layer_index(mut ui.layers, LayerId { order, id })
+    ui.clip = ui.screen
+    ui.fade = 1.0
+    ui.hidden = false
+}
+pub fn Ui.end_layer(mut ui: Ui) { if ui.saved.len() == 0 { ui.unbalanced += 1 } else { restore(mut ui) } }

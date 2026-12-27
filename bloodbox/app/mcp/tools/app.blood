@@ -1,0 +1,412 @@
+/// Tools: show_in_…, change_…, take_screenshot, open_in_windows, restart_as_admin, stop_task, check_request. The program
+/// itself: what it shows and how, things it opens for the user, and requests that wait for them. Port of
+/// src/mcp/tools/app.rs.
+namespace mcp.tools.app
+
+@derive(Copy, Eq, Show)
+pub enum Do { Show, Change, Picture, Open, Elevate, Stop, Check }
+
+/// What the user is asked for first, with all that is needed to do it later.
+pub enum Act {
+    /// `what`: the word the AI chose, for the answer.
+    Open { what: str, target: Target }
+    /// Start again as administrator.
+    Elevate
+}
+
+/// What opens on the user's screen.
+@derive(Eq, Show)
+pub enum Target {
+    /// The place of this file in Explorer.
+    Reveal(str)
+    Folder(str)
+    /// A drive's properties; the first number is the window they belong to.
+    Properties(u64, u8)
+    Format(u64, u8)
+    Optimize
+    DiskManagement
+    StorageSettings
+    LocationSettings
+    /// A device's web page.
+    Page(str)
+}
+
+const MAX_PID: i64 = 4_294_967_295
+const SPEEDS: [(str, u32); 4] = [("0.5s", 500), ("1s", 1000), ("2s", 2000), ("paused", 0)]
+
+/// "1s", "paused".
+pub fn speed_word(ms: u32) -> str {
+    for s in SPEEDS { if s.1 == ms { return s.0.clone() } }
+    "1s"
+}
+
+/// What the window shows: "network > devices".
+pub fn shown(w: mcp.WindowState) -> str { if w.page.is_empty() { w.tab.clone() } else { "${w.tab} > ${w.page}" } }
+
+pub fn tools() -> Vec<mcp.tool.Tool> {
+    [
+        mcp.tool.Tool {
+            name: "show_in_${brand.ID}", title: "Show in ${brand.NAME}"
+            about: "Opens a page in the ${brand.NAME} window and picks what you name there, so the user sees what you are talking about: a process, a device, a drive, a folder in the space analysis. Brings the window back if it is minimized."
+            risk: .App
+            args: [
+                mcp.tool.one_of("page", ["processes", "network", "devices", "connections", "interfaces", "storage", "disks", "space", "cleanup", "gpu", "gpu_processes", "ai"], "The page to open. Left out, it follows from what you pick.")
+                mcp.tool.int("pid", 1, MAX_PID, "Select this process.")
+                mcp.tool.text("search", "Put this in the page's search field (processes, devices, connections, gpu_processes).")
+                mcp.tool.one_of("view", ["list", "tree"], "How to list processes.")
+                mcp.tool.text("device", "Select this network device: its name or IP address.")
+                mcp.tool.text("drive", "Select this drive, for example C.")
+                mcp.tool.int("disk", 0, 255, "Select this physical disk by its number.")
+                mcp.tool.text("folder", "Go to this folder in the space analysis (analyze_space has to cover it first).")
+            ]
+            doing: { a => if a.text("page") is .Some(p) { "Opened ${page_label(p)} in ${brand.NAME}" } else { "Showed something in ${brand.NAME}" } }
+            run: .App(.Show)
+        }
+        mcp.tool.Tool {
+            name: "change_${brand.ID}", title: "Change ${brand.NAME}"
+            about: "Changes ${brand.NAME} itself, not the PC: how often it refreshes, its glass look (see-through, glow, shine, ambient light, frosted or clear), or the window (minimize, restore, maximize, close). Closing it also ends your access."
+            risk: .App
+            args: [
+                mcp.tool.one_of("refresh", ["0.5s", "1s", "2s", "paused"], "How often readings refresh.")
+                mcp.tool.int("transparency", 0, 100, "How much of the desktop shows through, in percent.")
+                mcp.tool.int("glow", 0, 200, "How much graphs glow, in percent. 100 is normal.")
+                mcp.tool.int("shine", 0, 200, "How much the glass shines, in percent. 100 is normal.")
+                mcp.tool.int("ambient", 0, 200, "How strong the colored light in the background is, in percent. 100 is normal.")
+                mcp.tool.one_of("backdrop", ["frosted", "clear"], "Blur what is behind the window, or not.")
+                mcp.tool.one_of("appearance", ["reset"], "Put the look back to how it came.")
+                mcp.tool.one_of("window", ["minimize", "restore", "maximize", "close"], "What to do with the window.")
+            ]
+            doing: { _ => "Changed how ${brand.NAME} looks or refreshes" }
+            run: .App(.Change)
+        }
+        mcp.tool.Tool {
+            name: "take_screenshot", title: "Picture of ${brand.NAME}"
+            about: "A picture of the ${brand.NAME} window as the user sees it now. The other tools give you the numbers; use this to check how something looks or what is on their screen. Doesn't show other windows."
+            args: []
+            doing: { _ => "Took a picture of the ${brand.NAME} window" }
+            run: .App(.Picture)
+        }
+        mcp.tool.Tool {
+            name: "open_in_windows", title: "Open in Windows"
+            about: "Opens something outside ${brand.NAME} on the user's screen: a file's place in Explorer (file_location, with path or pid), a folder, a drive's properties, Windows' own tools (optimize_drives, disk_management, storage_settings, location_settings), the Format window of a drive (the user has to start the formatting there), or the web page of a device on the network."
+            risk: .Change
+            args: [
+                mcp.tool.one_of("what", ["file_location", "folder", "drive_properties", "optimize_drives", "disk_management", "format_drive", "storage_settings", "location_settings", "device_page"], "What to open.").required()
+                mcp.tool.text("path", "For file_location and folder: the full path.")
+                mcp.tool.int("pid", 1, MAX_PID, "For file_location: show this process's program file.")
+                mcp.tool.text("drive", "For drive_properties and format_drive: the drive letter.")
+                mcp.tool.text("device", "For device_page: the device's name or IP address.")
+                mcp.tool.reason().required()
+            ]
+            doing: { a => "Asked to open ${open_label(a.text_or("what", ""))}" }
+            run: .App(.Open)
+        }
+        mcp.tool.Tool {
+            name: "restart_as_admin", title: "Restart as administrator"
+            about: "Restarts ${brand.NAME} with administrator rights, which closing network connections, some cleanups and full details about system processes need. Windows asks the user to confirm. Your access comes back by itself after a few seconds."
+            risk: .Change
+            args: [mcp.tool.reason().required()]
+            doing: { _ => "Asked to restart ${brand.NAME} as administrator" }
+            run: .App(.Elevate)
+        }
+        mcp.tool.Tool {
+            name: "stop_task", title: "Stop a scan"
+            about: "Stops something long that ${brand.NAME} is doing: the network scan, port scans, or the space analysis. What was found so far stays."
+            risk: .App
+            args: [mcp.tool.one_of("what", ["network_scan", "port_scans", "space_analysis"], "What to stop.").required()]
+            doing: { a => "Stopped the ${a.text_or("what", "").replace("_", " ")}" }
+            run: .App(.Stop)
+        }
+        mcp.tool.Tool {
+            name: "check_request", title: "Check on a request"
+            about: "The outcome of something you asked for that was still \"waiting_for_user\" or \"running\". Waits up to 25 seconds for it. Tell the user to look at the ${brand.NAME} window before you call this."
+            args: [mcp.tool.int("request", 1, std.i64.MAX, "The request number you were given.").required()]
+            doing: { _ => "Waited for your answer" }
+            run: .App(.Check)
+        }
+    ]
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match what {
+        .Show => show(cx, a)
+        .Change => change(cx, a)
+        .Picture => picture(cx)
+        .Open => ask_open(cx, a)
+        .Elevate => ask_elevate(cx)
+        .Stop => stop(cx, a)
+        .Check => cx.collect((a.int("request") ?? 0).to_u64())
+    }
+}
+
+pub fn perform(move act: Act, hub: mcp.McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match act {
+        .Open { what, target } => {
+            open_now(target, hub.back.stor)?
+            mcp.tool.ok(.Obj([("done", .Str("Opened ${open_label(what)}")), ("note", .Str("It opened on the user's screen; you can't see it."))]))
+        }
+        .Elevate => {
+            if !win.relaunch_as_admin() { return .Err("The user didn't confirm it with Windows, so ${brand.NAME} goes on without administrator rights.") }
+            // The new window is on its way; this one closes once the answer is out.
+            let _ = os.launched(std.sys.Thread.spawn(hub, os.named("${brand.ID}-close")) { move h =>
+                os.sleep_ms(900)
+                h.with() { mut s => s.ui.push(.Window(.Close)) }
+                h.draw(true)
+            })
+            mcp.tool.ok(.Obj([("done", .Str("${brand.NAME} is restarting as administrator")), ("note", .Str("Wait about 5 seconds before the next call."))]))
+        }
+    }
+}
+
+priv fn done(text: str) -> Result<mcp.tool.Output, str> { mcp.tool.ok(.Obj([("done", .Str(text.clone()))])) }
+
+// ------------------------------------------------------------------ the window
+
+priv fn page_label(page: str) -> str {
+    match page {
+        "network" => "Network"
+        "devices" => "Network › Devices"
+        "connections" => "Network › Connections"
+        "interfaces" => "Network › Interfaces"
+        "storage" => "Storage"
+        "disks" => "Storage › Disks"
+        "space" => "Storage › Space"
+        "cleanup" => "Storage › Cleanup"
+        "gpu" => "GPU"
+        "gpu_processes" => "GPU › Processes"
+        "ai" => "AI"
+        _ => "Processes"
+    }
+}
+
+priv fn place_of(page: str) -> mcp.Place {
+    match page {
+        "network" => mcp.Place { tab: .Some("network"), net: .Some(.Overview) }
+        "devices" => mcp.Place { tab: .Some("network"), net: .Some(.Devices) }
+        "connections" => mcp.Place { tab: .Some("network"), net: .Some(.Connections) }
+        "interfaces" => mcp.Place { tab: .Some("network"), net: .Some(.Interfaces) }
+        "storage" => mcp.Place { tab: .Some("storage"), stor: .Some(.Overview) }
+        "disks" => mcp.Place { tab: .Some("storage"), stor: .Some(.Disks) }
+        "space" => mcp.Place { tab: .Some("storage"), stor: .Some(.Space) }
+        "cleanup" => mcp.Place { tab: .Some("storage"), stor: .Some(.Cleanup) }
+        "gpu" => mcp.Place { tab: .Some("gpu"), gpu: .Some(.Overview) }
+        "gpu_processes" => mcp.Place { tab: .Some("gpu"), gpu: .Some(.Processes) }
+        "ai" => mcp.Place { tab: .Some("ai") }
+        _ => mcp.Place { tab: .Some("processes") }
+    }
+}
+
+/// What is picked says which page it is on, unless one is named.
+priv fn page_for(a: mcp.tool.Args) -> str {
+    if a.text("page") is .Some(p) { p.clone() } else if a.has("device") { "devices" } else if a.has("folder") { "space" } else if a.has("disk") { "disks" } else if a.has("drive") { "storage" } else { "processes" }
+}
+
+priv fn show(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let page = page_for(a)
+    let s = place_of(page)
+    let picked: Option<str> = .None
+    if a.int("pid") is .Some(pid) {
+        let (snap, _) = mcp.tools.sample(cx)?
+        let .Some(at) = snap.procs.find_index({ p => p.pid.to_i64() == pid }) else { return .Err("No process has PID $pid (any more).") }
+        s.pid = .Some(snap.procs[at].pid)
+        picked = .Some("${snap.procs[at].name} (PID $pid)")
+    }
+    if a.text("device") is .Some(q) {
+        let d = mcp.tools.network.find_device(cx, q)?
+        picked = .Some(d.display_name())
+        s.device = .Some(d.key.clone())
+    }
+    if a.text("drive") is .Some(d) {
+        let l = mcp.tools.drive_letter(d)?
+        s.drive = .Some(l)
+        picked = .Some("${storage.letter_text(l)}:")
+    }
+    if a.int("disk") is .Some(n) {
+        s.disk = .Some(n.to_u32())
+        picked = .Some("disk $n")
+    }
+    if a.text("folder") is .Some(f) {
+        let path = mcp.tools.local_path(f)?
+        mcp.tools.storage.covered(cx, path)?
+        picked = .Some(path.clone())
+        s.folder = .Some(move path)
+    }
+    s.search = a.text("search")
+    s.tree = if a.text("view") is .Some(v) { .Some(v == "tree") } else { .None }
+    cx.ui(.Show(move s))
+    done(if picked is .Some(p) { "${brand.NAME} shows $p on ${page_label(page)}" } else { "${brand.NAME} shows ${page_label(page)}" })
+}
+
+priv fn part(a: mcp.tool.Args, name: str) -> Option<f32> { if a.int(name) is .Some(v) { .Some(v.to_f32() / 100.0) } else { .None } }
+
+priv fn change(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let did: Vec<str> = []
+    if a.text("refresh") is .Some(r) {
+        for s in SPEEDS {
+            if s.0 != r { continue }
+            cx.ui(.Speed(s.1))
+            did.push(if s.1 == 0 { "paused the refresh" } else { "readings refresh every $r" })
+        }
+    }
+    let look = mcp.LookChange {
+        reset: a.has("appearance"), transparency: part(a, "transparency"), glow: part(a, "glow"), shine: part(a, "shine"), ambient: part(a, "ambient")
+        frosted: if a.text("backdrop") is .Some(b) { .Some(b == "frosted") } else { .None }
+    }
+    if look != (mcp.LookChange {}) {
+        cx.ui(.Look(look))
+        did.push(if look.reset { "put the look back" } else { "changed the look" })
+    }
+    if a.text("window") is .Some(w) {
+        cx.ui(.Window(match w { "minimize" => .Minimize, "maximize" => .Maximize, "close" => .Close, _ => .Restore }))
+        did.push("window: $w")
+    }
+    if did.is_empty() { return .Err("Say what to change: refresh, transparency, glow, shine, ambient, backdrop, appearance or window.") }
+    done(std.text.join(did, ", "))
+}
+
+priv fn picture(cx: mcp.Ctx) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    if cx.window().minimized { return .Err("The ${brand.NAME} window is minimized, so there is nothing to take a picture of. change_${brand.ID} can restore it.") }
+    match move cx.picture(8.0) {
+        .None => .Err("The window didn't answer in time.")
+        .Some(.Err(e)) => .Err(move e)
+        .Some(.Ok(png)) => {
+            let w = cx.window()
+            .Ok(mcp.tool.Output { data: mcp.json.obj().with_str("showing", shown(w)).with_some("selected", w.selected), image: .Some(move png) })
+        }
+    }
+}
+
+// ------------------------------------------------------------------ outside the program
+
+priv fn open_label(what: str) -> str {
+    match what {
+        "file_location" => "a file's location"
+        "folder" => "a folder"
+        "drive_properties" => "a drive's properties"
+        "optimize_drives" => "Optimize Drives"
+        "disk_management" => "Disk Management"
+        "format_drive" => "the Format window"
+        "storage_settings" => "Storage settings"
+        "location_settings" => "Location settings"
+        _ => "a device's web page"
+    }
+}
+
+/// Windows' code for a file that another program keeps to itself.
+const SHARING_VIOLATION: u32 = 32
+/// Set in the tag of links that stand for another file or folder.
+const STANDS_FOR_ANOTHER: u32 = 0x2000_0000
+
+/// The attributes of what is at `path`, links followed; None if there is nothing. As Rust's `fs::metadata` looks.
+priv fn attributes(path: str) -> Option<u32> needs { os.Host } {
+    let units = storage.actions.long_path(path)
+    units.push(0)
+    let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+    let h = os.Kernel.create_file(units, 0, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if h != os.INVALID_HANDLE && h != 0 {
+        let info = os.FileInfo {}
+        let known = os.Kernel.file_info(h, mut info) != 0
+        let _ = os.Kernel.close(h)
+        return if known { .Some(info.attributes) } else { .None }
+    }
+    let why = os.Kernel.last_error()
+    if why != SHARING_VIOLATION && why != os.ERROR_ACCESS_DENIED { return .None }
+    // It is there, but can't be opened: the folder it is in still lists it.
+    let fd = os.FindData {}
+    let f = os.Kernel.find_first(units, os.FIND_BASIC, mut fd, 0, .None, 0)
+    if f == os.INVALID_HANDLE || f == 0 { return .None }
+    let _ = os.Kernel.find_close(f)
+    if (fd.attributes & os.FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (fd.reparse_tag & STANDS_FOR_ANOTHER) != 0 { .None } else { .Some(fd.attributes) }
+}
+
+/// What a call of open_in_windows means: the request for the user, and what happens once they allow it.
+priv struct Opening { title: str, detail: str = "", cost: mcp.Cost = .Free, target: Target }
+
+priv fn opening(cx: mcp.Ctx, what: str, a: mcp.tool.Args) -> Result<Opening, str> needs { os.Host } {
+    match what {
+        "file_location" => {
+            let path = if a.text("path") is .Some(p) { mcp.tools.local_path(p)? } else if a.int("pid") is .Some(pid) { mcp.tools.system.program_file(cx, pid)? } else {
+                return .Err("file_location needs a path or a pid.")
+            }
+            if attributes(path) is .None { return .Err("There is nothing at $path.") }
+            .Ok(Opening { title: "Show a file in Explorer", detail: path.clone(), target: .Reveal(move path) })
+        }
+        "folder" => {
+            let .Some(given) = a.text("path") else { return .Err("folder needs a path.") }
+            let path = mcp.tools.local_path(given)?
+            if ((attributes(path) ?? 0) & os.FILE_ATTRIBUTE_DIRECTORY) == 0 { return .Err("$path isn't a folder.") }
+            .Ok(Opening { title: "Open a folder in Explorer", detail: path.clone(), target: .Folder(move path) })
+        }
+        "drive_properties" | "format_drive" => {
+            let .Some(given) = a.text("drive") else { return .Err("$what needs a drive.") }
+            let l = mcp.tools.drive_letter(given)?
+            let v = mcp.tools.storage.volume(cx, l)?
+            let d = storage.letter_text(l)
+            let hwnd = cx.back.hwnd
+            if what == "drive_properties" { return .Ok(Opening { title: "Open the properties of $d:", target: .Properties(hwnd, l) }) }
+            if storage.actions.format_refusal(l) is .Some(why) { return .Err(why.clone()) }
+            .Ok(Opening {
+                title: "Open Windows' Format window for $d:", detail: v.display_name()
+                cost: .Care("Formatting erases the drive. Nothing happens until you start it in that window."), target: .Format(hwnd, l)
+            })
+        }
+        "optimize_drives" => .Ok(Opening { title: "Open Windows' Optimize Drives", target: .Optimize })
+        "disk_management" => .Ok(Opening { title: "Open Windows' Disk Management", target: .DiskManagement })
+        "storage_settings" => .Ok(Opening { title: "Open Windows' Storage settings", target: .StorageSettings })
+        "location_settings" => .Ok(Opening { title: "Open Windows' Location settings", detail: "Wi-Fi names need location access", target: .LocationSettings })
+        _ => {
+            let .Some(q) = a.text("device") else { return .Err("device_page needs a device.") }
+            let d = mcp.tools.network.find_device(cx, q)?
+            let name = d.display_name()
+            let .Some(url) = netui.devices.web_url(d) else { return .Err("$name has no web page that ${brand.NAME} knows of. scan_ports may find one.") }
+            .Ok(Opening { title: "Open the web page of $name", detail: url.clone(), target: .Page(url.clone()) })
+        }
+    }
+}
+
+priv fn ask_open(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let what = a.text_or("what", "")
+    let Opening { title, detail, cost, target } = opening(cx, what, a)?
+    cx.ask(mcp.Ask { title: move title, detail: move detail, cost: move cost, always: true }, .App(.Open { what: move what, target: move target }))
+}
+
+priv fn open_now(t: Target, stor: storage.StorHub) -> Result<(), str> needs { os.Host } {
+    match t {
+        .Folder(path) => return storage.actions.open_folder(path)
+        .Reveal(path) => storage.actions.reveal(path)
+        .Properties(hwnd, l) => storage.actions.properties(hwnd, "${storage.letter_text(l)}:\\")
+        .Format(hwnd, l) => stor.format_dialog(hwnd, l)
+        .Optimize => storage.actions.optimize()
+        .DiskManagement => storage.actions.disk_management()
+        .StorageSettings => storage.actions.storage_settings()
+        .LocationSettings => { let _ = storage.actions.shell_execute("open", net.info.LOCATION_SETTINGS_URI, .None) }
+        .Page(url) => storage.actions.open_address(url)
+    }
+    .Ok(())
+}
+
+priv fn ask_elevate(cx: mcp.Ctx) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    if cx.back.admin { return .Err("${brand.NAME} already runs as administrator.") }
+    cx.ask(mcp.Ask { title: "Restart ${brand.NAME} as administrator", detail: "Windows asks you to confirm it" }, .App(.Elevate))
+}
+
+priv fn stop(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let b = cx.back
+    let (was, what): (bool, str) = match a.text_or("what", "") {
+        "network_scan" => {
+            let on = b.net.is_scanning()
+            b.net.cancel_scan()
+            (on, "network scan")
+        }
+        "port_scans" => {
+            b.net.cancel_ports()
+            (true, "port scans")
+        }
+        _ => {
+            let on = b.stor.is_analyzing()
+            b.stor.cancel_analyze()
+            (on, "space analysis")
+        }
+    }
+    done(if was { "Stopping the $what" } else { "No $what was running" })
+}

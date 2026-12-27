@@ -1,0 +1,203 @@
+/// The Devices page as a whole, on the made-up network: keys and clicks, what a resting page costs, and that no table
+/// can end the app.
+namespace netui.devices
+
+priv const STEP: f64 = 0.016666666666666666
+
+/// The page without a window, and the network it shows.
+priv struct Bench {
+    world: demo.World
+    ui: gui.Ui
+    input: gui.Input
+    frame: gui.Frame = gui.Frame {}
+    out: gui.Output = gui.Output {}
+    v: net.NetView = net.NetView {}
+    cx: pages.Cx = pages.Cx {}
+    st: State = State {}
+    /// `v` is the test's own, not the made-up network's.
+    fixed: bool = false
+}
+
+priv fn bench(world: demo.World, w: f32, h: f32) -> Bench needs { os.Host } {
+    Bench { world, ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h) } }
+}
+
+priv fn draw(mut b: Bench) needs { os.Host, desk.All } {
+    b.world.begin_frame(b.input.time)
+    if !b.fixed { desk.Net.sync(mut b.v) }
+    b.ui.begin_frame(mut b.input)
+    let s = b.input.screen
+    toolbar(mut b.ui, gui.ltrb(s.min.x + 300.0, 10.0, s.max.x - 10.0, 44.0), mut b.st, b.v, mut b.cx)
+    body(mut b.ui, gui.ltrb(s.min.x + 10.0, 56.0, s.max.x - 10.0, s.max.y - 10.0), mut b.st, b.v, mut b.cx)
+    b.ui.end_frame(mut b.frame, mut b.out)
+    b.input.time += STEP
+    b.input.events.clear()
+}
+
+priv fn draw_some(mut b: Bench, n: u64) needs { os.Host, desk.All } { for _ in 0..n { draw(mut b) } }
+
+priv fn tap(mut b: Bench, key: gui.Key) needs { os.Host, desk.All } {
+    b.input.events.push(.Key { key, pressed: true, repeat: false, mods: gui.Mods {} })
+    draw(mut b)
+    b.input.events.push(.Key { key, pressed: false, repeat: false, mods: gui.Mods {} })
+    draw(mut b)
+}
+
+priv fn click(mut b: Bench, pos: gui.Pos2) needs { os.Host, desk.All } {
+    b.input.events.push(.PointerMoved(pos))
+    draw(mut b)
+    b.input.events.push(.PointerButton { pos, button: .Primary, pressed: true, mods: gui.Mods {} })
+    draw(mut b)
+    b.input.events.push(.PointerButton { pos, button: .Primary, pressed: false, mods: gui.Mods {} })
+    draw(mut b)
+}
+
+test "keys and clicks select, search and rename" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        let b = bench(world, 1200.0, 780.0)
+        draw_some(mut b, 2)
+        let t = b.v.devices.devices.clone()
+        assert b.st.order.len() == t.len() && b.st.selected is .None
+        tap(mut b, .ArrowDown)
+        assert b.st.selected == .Some(t[b.st.order[0]].key.clone())
+        tap(mut b, .ArrowDown)
+        assert b.st.selected == .Some(t[b.st.order[1]].key.clone())
+        tap(mut b, .End)
+        assert b.st.selected == .Some(t[b.st.order[t.len() - 1]].key.clone())
+        draw_some(mut b, 60)
+        // The list came along to the last row.
+        assert b.st.offset + b.st.view_h >= t.len().to_f32() * ROW - 0.1
+        tap(mut b, .Home)
+        draw_some(mut b, 3)
+        assert b.st.offset == 0.0
+        tap(mut b, .Escape)
+        assert b.st.selected is .None
+        draw_some(mut b, 60)
+        assert b.st.shown is .None
+        // The third row.
+        click(mut b, gui.pos2(200.0, 56.0 + 40.0 + 2.5 * ROW))
+        assert b.st.selected == .Some(t[b.st.order[2]].key.clone())
+
+        // By name, then rename it: everything is selected, so typing replaces it.
+        b.st.pick(t[3].display_name().upper())
+        draw(mut b)
+        assert b.st.picked() == .Some(t[3].key.clone())
+        b.st.rename = .Some(Rename { key: t[3].key.clone(), text: "Old" })
+        draw_some(mut b, 2)
+        b.input.events.push(.Text("Harbor lamp"))
+        draw(mut b)
+        tap(mut b, .Enter)
+        draw(mut b)
+        assert b.st.rename is .None && b.v.devices.devices[3].custom_name == .Some("Harbor lamp") && b.st.texts[3].name == "Harbor lamp"
+        assert b.cx.actions.len() == 1
+
+        b.st.find("  hARbor LAMP ")
+        draw(mut b)
+        assert b.st.order.len() == 1 && b.st.search_text() == "hARbor LAMP"
+        // White space of other scripts counts as little as ASCII's, around a search and alone.
+        b.st.find("\u{a0}harbor lamp\u{3000}")
+        draw(mut b)
+        assert b.st.order.len() == 1 && b.st.search_text() == "harbor lamp"
+        b.st.find("\u{3000}")
+        draw(mut b)
+        assert b.st.order.len() == t.len() && b.st.search_text() == ""
+        // As a name it means none.
+        b.st.rename = .Some(Rename { key: t[3].key.clone(), text: "Harbor lamp" })
+        b.cx.actions.clear()
+        draw_some(mut b, 2)
+        b.input.events.push(.Text("\u{3000}"))
+        draw(mut b)
+        tap(mut b, .Enter)
+        draw(mut b)
+        assert b.v.devices.devices[3].custom_name is .None && b.cx.actions.len() == 1
+        assert b.cx.actions[0] is .Toast(said, false) && said == "Name reset to ${t[3].display_name()}"
+        b.st.find("nothing is called this")
+        draw_some(mut b, 2)
+        assert b.st.order.is_empty() && b.st.selected is .Some(_)
+        tap(mut b, .Escape)
+        assert b.st.selected is .None && !b.st.search.is_empty()
+        tap(mut b, .Escape)
+        assert b.st.search.is_empty() && b.st.order.len() == t.len()
+    } }
+} } }
+
+test "a resting page allocates nothing and wants no more frames" { provide { std.Unsafe } { provide { os.Host } {
+    for (view, picked) in [(View.List, false), (View.List, true), (View.Map, false), (View.Map, true)] {
+        let world = demo.World.new("")
+        provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+            let b = bench(world, 1200.0, 780.0)
+            b.st.view = view
+            if picked { b.st.pick("192.168.1.12") }
+            draw_some(mut b, 180)
+            assert b.st.selected is .Some(_) == picked && b.out.repaint_after == std.f64.INFINITY
+            b.fixed = true
+            draw_some(mut b, 5)
+            let before = std.perf.heap_allocs()
+            draw_some(mut b, 20)
+            assert std.perf.heap_allocs() == before && b.frame.calls.len() > 0
+        } }
+    }
+} } }
+
+priv const ODD: [str; 8] = ["", " ", "\n", "a\nb\tc", "ﬁ 日本語 🎛 é", "a very long name that fits nowhere, not even in the widest of all windows, however far it is pulled apart", "::::", "._tcp"]
+
+/// A device where everything is strange in its own way.
+priv fn odd(i: u64) -> net.Device {
+    let d = net.Device { key: "odd $i", ip: std.sys.Ipv4Addr.from_bits(0xC0A8_0100 + i.to_u32()), online: i % 3 != 0, is_new: i % 4 == 0, is_self: i % 50 == 7, is_gateway: i % 60 == 11 }
+    d.kind = KINDS[i % 13]
+    d.last_seen = if i % 5 == 0 { 0 } else if i % 5 == 1 { std.u64.MAX } else { i }
+    d.first_seen = if i % 2 == 0 { std.u64.MAX } else { i }
+    let strange = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, -5.0, 0.0, 3.4e38, 1.0e-40]
+    d.rtt_ms = .Some(strange[i % 7])
+    for k in 0..i % 70 { d.ping_hist.push(strange[(i + k) % 7]) }
+    d.ttl = .Some((i % 256).to_u8())
+    if i % 2 == 0 { d.mac = .Some([(i % 256).to_u8(); 6]) }
+    d.randomized_mac = i % 6 == 0
+    let s = ODD[i % 8].clone()
+    d.hostname = .Some(s.clone())
+    d.vendor = .Some(ODD[(i + 3) % 8].clone())
+    d.os_hint = .Some(s.clone())
+    d.custom_name = if i % 9 == 0 { .Some(s.clone()) } else { .None }
+    d.upnp = .Some(net.UpnpInfo { model: .Some(ODD[(i + 5) % 8].clone()), manufacturer: .Some(s.clone()), device_type: .Some("urn:device") })
+    d.services = [s.clone(), "urn:", "_", ODD[(i + 1) % 8].clone()]
+    for k in 0..i % 9 { d.ports.push(net.OpenPort { port: (k * 8191).to_u16(), service: ODD[k % 8].clone(), banner: .Some(ODD[(k + 2) % 8].clone()) }) }
+    d.port_scan = match i % 4 { 0 => .NotScanned, 1 => .Running { done: 500, total: 0 }, 2 => .Running { done: std.u16.MAX, total: 3 }, _ => .Done { at: std.u64.MAX } }
+    d
+}
+
+test "no table can end the app" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        for (w, h) in [(1200.0f32, 780.0f32), (780.0, 520.0), (400.0, 160.0), (330.0, 70.0)] {
+            let b = bench(world, w, h)
+            b.fixed = true
+            for n in [0u64, 1, 2, 40, 300] {
+                b.v.gens[DEVICES] += 1
+                b.v.devices = net.DeviceTable { subnet: .Some((std.sys.Ipv4Addr.from_bits(0), 255)), finished: .Some(std.u64.MAX), note: .Some("Only a part of a very large network was looked at.") }
+                for i in 0..n { b.v.devices.devices.push(odd(i)) }
+                for phase in [net.ScanPhase.Idle, .Discovering, .Identifying, .Done] {
+                    b.v.devices.phase = phase
+                    b.v.devices.hosts_total = if n == 2 { 0 } else { std.u32.MAX }
+                    b.v.devices.progress = match n { 0 => std.f32.NAN, 1 => -1.0, 2 => std.f32.INFINITY, _ => 0.5 }
+                    b.v.devices.error = if n == 40 { .Some("Windows didn’t say why.\n\nReally.") } else { .None }
+                    b.v.gens[DEVICES] += 1
+                    for view in [View.List, .Map] {
+                        b.st.view = view
+                        for sort in [SortKey.Name, .Ip, .Mac, .Latency, .Ports, .Status] { b.st.sort = sort; b.st.desc = !b.st.desc; draw(mut b) }
+                        for i in [0u64, 7, 11, 39, 299] {
+                            if i < n { b.st.selected = .Some("odd $i") }
+                            b.input.events.push(.PointerMoved(gui.pos2((i * 37 % 1200).to_f32(), (i * 53 % 780).to_f32())))
+                            draw_some(mut b, 3)
+                        }
+                        // It is gone before the panel has slid out.
+                        let kept = std.mem.take(mut b.v.devices.devices)
+                        draw_some(mut b, 2)
+                        b.v.devices.devices = move kept
+                    }
+                }
+            }
+            assert b.frame.calls.len() > 0
+        }
+    } }
+} } }

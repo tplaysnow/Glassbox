@@ -1,0 +1,360 @@
+/// Network: the panel with everything about the selected connection. Port of the detail part of src/netui/conns.rs.
+namespace netui.conns
+
+/// What was clicked in the panel. It happens after the panel is painted.
+priv enum Event { Copied(str), Select(ConnKey), ShowAll }
+
+priv fn detail(mut ui: gui.Ui, rect: gui.Rect, mut st: State, conns: [net.Conn], mut cx: pages.Cx) needs { desk.Net, desk.Pc } {
+    let .Some(sh) = std.mem.take(mut st.shown) else { return }
+    let events: Vec<Event> = []
+    let closed = detail_parts(mut ui, rect, mut st, sh, conns, mut cx, mut events)
+    let name = if events.is_empty() { "" } else { sh.name.clone() }
+    st.shown = .Some(move sh)
+    if closed { pick(mut st, conns, .None); return }
+    for e in events {
+        match e {
+            .Copied(what) => cx.toast(what, false)
+            .Select(k) => {
+                for i in 0..conns.len() {
+                    if key_of(conns[i]) != k { continue }
+                    if st.mode == .ByApp && st.collapsed.remove(st.built.groups[st.built.infos[i].group].key) { st.dirty = true }
+                    break
+                }
+                pick(mut st, conns, .Some(k))
+                st.reveal = true
+            }
+            .ShowAll => {
+                st.search = name.clone()
+                st.filter = .All
+                st.dirty = true
+                st.reveal = true
+            }
+        }
+    }
+}
+
+/// Paints the panel. True if it was closed.
+priv fn detail_parts(mut ui: gui.Ui, rect: gui.Rect, mut st: State, sh: Shown, conns: [net.Conn], mut cx: pages.Cx, mut events: Vec<Event>) -> bool needs { desk.Net, desk.Pc } {
+    let pid = sh.conn.pid
+    let inner = rect.shrink2(18.0, 16.0)
+    let around = ui.clip
+    ui.clip = rect.intersect(around)
+
+    // Header: app icon, name, PID and a link to the Processes tab.
+    let icon = gui.rect_at(inner.min.add(0.0, 2.0), 40.0, 40.0)
+    pages.proc_icon(mut ui, cx, icon, pid)
+    let tx = icon.right() + 12.0
+    let g = glass.elided(mut ui, sh.name, inner.right() - tx - 30.0, gui.font_sb(17.0), glass.TEXT)
+    ui.galley(gui.pos2(tx, icon.top() - 1.0), g)
+    let sy = icon.top() + 31.0
+    let pid_r = ui.text(gui.pos2(tx, sy), .LeftCenter, "PID $pid", gui.font(12.5), glass.text2())
+    if cx.procs.contains(pid) {
+        let dot = ui.text(gui.pos2(pid_r.right() + 6.0, sy), .LeftCenter, "·", gui.font(12.5), glass.text3())
+        let lg = glass.elided(mut ui, "Show in Processes", inner.right() - dot.right() - 10.0, gui.font(12.5), netui.widgets.LINK)
+        let lr = gui.rect_at(gui.pos2(dot.right() + 6.0, sy - lg.size().y / 2.0), lg.size().x, lg.size().y)
+        let resp = ui.interact(lr.expand2(3.0, 3.0), gui.id("conn-show-proc"), .Click)
+        ui.galley(lr.min, lg)
+        if resp.hovered {
+            ui.segment(lr.left_bottom(), lr.right_bottom(), gui.stroke(1.0, netui.widgets.LINK))
+            ui.set_cursor(.PointingHand)
+        }
+        if resp.clicked { cx.show_process(pid) }
+    } else if pid != 0 && pid != 4 {
+        let _ = ui.text(gui.pos2(pid_r.right() + 8.0, sy), .LeftCenter, "· process ended", gui.font(12.5), glass.text3())
+    }
+    let close_r = gui.rect_around(gui.pos2(inner.right() - 8.0, inner.top() + 10.0), 24.0, 24.0)
+    let close = ui.interact(close_r, gui.id("conn-detail-close"), .Click)
+    glass.close_glyph(mut ui, close_r.center(), close.hovered)
+    ui.clip = around
+    if close.clicked { return true }
+
+    // Footer: Close connection (IPv4 TCP only; Windows has no API to reset IPv6 connections).
+    let established = sh.conn.proto is .Tcp && sh.conn.state == .Some(.Established) && !sh.gone
+    let closable = established && sh.conn.local.is_v4()
+    let btn_h: f32 = 32.0
+    let footer_h: f32 = if closable { btn_h + (if cx.is_admin { 0.0 } else { 22.0 }) } else if established { 18.0 } else { 0.0 }
+    let body_bottom = inner.bottom() - (if footer_h > 0.0 { footer_h + 12.0 } else { 0.0 })
+    let body = gui.ltrb(inner.left(), icon.bottom() + 16.0, inner.right() + 8.0, body_bottom)
+    if body.height() > 20.0 {
+        ui.begin_scope(body)
+        ui.clip = body.intersect(ui.clip)
+        ui.begin_scroll(gui.id("conn-detail-scroll"))
+        find_siblings(mut st.siblings, st.built, conns, sh)
+        detail_body(mut ui, sh, st.siblings, conns, mut st.texts, mut events)
+        let _ = ui.end_scroll()
+        let _ = ui.end_scope()
+    }
+
+    if closable {
+        let button = gui.rect_at(gui.pos2(inner.left(), inner.bottom() - footer_h), inner.width(), btn_h)
+        if cx.is_admin { close_button(mut ui, button, mut st.confirm, sh, mut cx) } else {
+            let resp = ui.interact(button, gui.id("conn-close-na"), .Click)
+            ui.clip = rect.intersect(around)
+            glass.capsule(mut ui, button, 0.0, .Some((glass.RED, 0.06)))
+            let _ = ui.text(button.center(), .Center, "Close connection", gui.font_sb(13.0), glass.text3())
+            let _ = ui.text(gui.pos2(button.center().x, button.bottom() + 12.0), .Center, "Needs administrator", gui.font(11.5), glass.text3())
+            ui.clip = around
+            if resp.hovered { ui.set_cursor(.NotAllowed) }
+            if resp.clicked { cx.toast("Run ${brand.NAME} as administrator to close connections", false) }
+        }
+    } else if established {
+        ui.clip = rect.intersect(around)
+        let _ = ui.text(gui.pos2(inner.center().x, inner.bottom() - 9.0), .Center, "Windows can only close IPv4 connections", gui.font(11.5), glass.text3())
+        ui.clip = around
+    }
+    false
+}
+
+/// "Close connection": the second click does it.
+priv fn close_button(mut ui: gui.Ui, r: gui.Rect, mut confirm: Option<(ConnKey, f64)>, sh: Shown, mut cx: pages.Cx) needs { desk.Net, desk.Pc } {
+    let key = key_of(sh.conn)
+    if confirm is .Some(c) {
+        let left = CONFIRM_SECS - (ui.time - c.1).to_f32()
+        if left > 0.0 { ui.request_repaint_after((left + 0.05).to_f64()) } else { confirm = .None }
+    }
+    let confirming = false
+    let armed: f32 = 0.0
+    if confirm is .Some(c) && c.0 == key {
+        confirming = true
+        armed = (ui.time - c.1).to_f32()
+    }
+    let resp = glass.pill_button(mut ui, gui.id("conn-close"), r, if confirming { "Click again to close" } else { "Close connection" }, .Danger, confirming)
+    // Like End task: the rest of a double-click, or a click right after arming, is no decision.
+    let least = std.f32.clamp(desk.Pc.double_click_secs(), 0.45, 1.0)
+    let hasty = confirming && (resp.double_clicked || resp.triple_clicked || armed < least)
+    if !resp.clicked || hasty { return }
+    if !confirming { confirm = .Some((key, ui.time)); return }
+    confirm = .None
+    match desk.Net.close_conn(sh.conn) {
+        .Ok(_) => {
+            let to = if sh.conn.remote_host is .Some(h) { h.clone() } else if sh.conn.remote is .Some(ra) { ra.ip().text() } else { "" }
+            cx.toast("Closed ${sh.name}'s connection to $to", false)
+        }
+        .Err(e) => cx.toast("Couldn't close the connection: $e", true)
+    }
+}
+
+/// Finds the other endpoints of the selected one's app, unless they are known.
+priv fn find_siblings(mut s: Siblings, b: Built, conns: [net.Conn], sh: Shown) {
+    let me = key_of(sh.conn)
+    if s.of == .Some(me) && s.nr == b.nr { return }
+    s.of = .Some(me)
+    s.nr = b.nr
+    s.total = 0
+    s.rows.clear()
+    let key = std.text.lower(sh.name)
+    for g in 0..b.groups.len() {
+        if b.groups[g].key != key { continue }
+        for i in 0..conns.len() { if b.infos[i].group == g && key_of(conns[i]) != me { s.rows.push(i) } }
+        break
+    }
+    s.rows.sort_by() { x, y => std.Ord.cmp(b.infos[x].rank, b.infos[y].rank).then(std.Ord.cmp(conns[x].remote, conns[y].remote)).then(std.Ord.cmp(conns[x].local, conns[y].local)) }
+    s.total = s.rows.len()
+    s.rows.truncate(SIBLINGS)
+}
+
+priv fn detail_body(mut ui: gui.Ui, sh: Shown, sibs: Siblings, conns: [net.Conn], mut t: Texts, mut events: Vec<Event>) {
+    let w = ui.available_width() - 8.0
+    diagram(mut ui, w, sh, mut t)
+    ui.add_space(6.0)
+    netui.widgets.divider(mut ui, w)
+
+    let c: view net.Conn = sh.conn
+    let (state, color, lit) = if sh.gone { ("Closed", GREY, false) } else { state_look(c) }
+    let _ = kv(mut ui, w, "Protocol", "${c.proto.label()} · ${if c.local.is_v6() { "IPv6" } else { "IPv4" }}", mut t.tail)
+    let _ = kv(mut ui, w, "State", state, mut t.tail, dot: .Some((color, lit)))
+    if c.remote is .Some(_) && c.proto is .Tcp { let _ = kv(mut ui, w, "Direction", if sh.inbound { "Incoming" } else { "Outgoing" }, mut t.tail) }
+    t.line.clear()
+    push_addr(mut t.line, c.local)
+    if kv(mut ui, w, "Local address", t.line, mut t.tail, copy: true) {
+        ui.copy_text(t.line)
+        events.push(.Copied("Local address copied"))
+    }
+    if c.remote is .Some(ra) {
+        t.line.clear()
+        push_addr(mut t.line, ra)
+        if kv(mut ui, w, "Remote address", t.line, mut t.tail, copy: true) {
+            ui.copy_text(t.line)
+            events.push(.Copied("Remote address copied"))
+        }
+        let scope = remote_scope(c)
+        if c.remote_host is .Some(h) {
+            if kv(mut ui, w, "Remote host", h, mut t.tail, copy: true) {
+                ui.copy_text(h.clone())
+                events.push(.Copied("Host name copied"))
+            }
+        } else if scope is .Loopback { let _ = kv(mut ui, w, "Remote host", "localhost", mut t.tail) } else { let _ = kv(mut ui, w, "Remote host", "No reverse DNS", mut t.tail, color: glass.text3()) }
+        let _ = kv(mut ui, w, "Service", service_text(if sh.inbound { c.local.port() } else { ra.port() }), mut t.tail)
+        let _ = kv(mut ui, w, "Scope", scope.label(), mut t.tail, dot: .Some((scope_tint(scope), true)))
+    } else {
+        let _ = kv(mut ui, w, "Service", service_text(c.local.port()), mut t.tail)
+        t.line.clear()
+        push_reach_long(mut t.line, c.local)
+        let _ = kv(mut ui, w, "Reachable from", t.line, mut t.tail)
+    }
+
+    // Other endpoints of the same app.
+    if sibs.total == 0 { return }
+    ui.add_space(4.0)
+    netui.widgets.divider(mut ui, w)
+    let (hr, _) = ui.allocate(w, 20.0, .Hover)
+    let _ = glass.caps(mut ui, hr.min.add(0.0, 2.0), "Same app", glass.text2())
+    let _ = ui.text(gui.pos2(hr.right(), hr.top() + 8.0), .RightCenter, plural(sibs.total, "other", "others"), gui.font(11.5), glass.text3())
+    ui.add_space(2.0)
+    for i in sibs.rows { if sibling_row(mut ui, w, conns[i], mut t) { events.push(.Select(key_of(conns[i]))) } }
+    if sibs.total > SIBLINGS {
+        t.line.clear()
+        t.line.push("Show all ")
+        t.line.push(util.thousands(sibs.total + 1))
+        t.line.push(" in the list")
+        if netui.widgets.kv_link(mut ui, w, "", t.line) { events.push(.ShowAll) }
+    }
+}
+
+/// One compact row in "Same app": status dot, remote (or how it listens), port. Returns true when clicked.
+priv fn sibling_row(mut ui: gui.Ui, w: f32, c: net.Conn, mut t: Texts) -> bool {
+    let (r, resp) = ui.allocate(w, 26.0, .Click)
+    if resp.hovered {
+        ui.rect(r.expand2(4.0, 0.0), 7.0, glass.white(12))
+        ui.set_cursor(.PointingHand)
+    }
+    let cy = r.center().y
+    let (_, color, lit) = state_look(c)
+    netui.widgets.status_dot(mut ui, gui.pos2(r.left() + 5.0, cy), color, lit)
+    let name: Option<str> = if c.remote is .Some(ra) { service(ra.port()) } else { .None }
+    let port = name ?? ":${if c.remote is .Some(ra) { ra.port() } else { c.local.port() }}"
+    let pg = ui.line_of(port, gui.font(11.5), glass.text3())
+    let x = r.left() + 16.0
+    let room = r.right() - x - pg.size().x - 10.0
+    let ng = if c.remote is .Some(_) && c.remote_host is .Some(h) { elide_left(mut ui, mut t.tail, h, room, gui.font(12.5), glass.TEXT) } else {
+        t.line.clear()
+        if c.remote is .Some(ra) { push_ip(mut t.line, ra.ip()) } else {
+            t.line.push(if c.proto is .Udp { "UDP on " } else { "Listening on " })
+            push_reach_phrase(mut t.line, c.local)
+        }
+        glass.elided(mut ui, t.line, room, gui.font(12.5), glass.TEXT)
+    }
+    ui.galley(gui.pos2(x, cy - ng.size().y / 2.0), ng)
+    ui.galley(gui.pos2(r.right() - pg.size().x, cy - pg.size().y / 2.0), pg)
+    resp.clicked
+}
+
+@derive(Copy)
+priv struct KvOpt {
+    /// A click copies the value. It is cut off at the left then: host names keep their domain, addresses their port.
+    copy: bool = false
+    color: gui.Color = glass.TEXT
+    dot: Option<(gui.Color, bool)> = .None
+}
+
+/// `widgets.kv` with a value colour, left elision and a status dot. Returns true when a copyable value is clicked.
+priv fn kv(mut ui: gui.Ui, w: f32, key: str, value: str, mut tail: str, o: KvOpt = KvOpt {}) -> bool {
+    let (r, resp) = ui.allocate(w, 24.0, if o.copy { .Click } else { .Hover })
+    let cy = r.center().y
+    let _ = ui.text(gui.pos2(r.left(), cy), .LeftCenter, key, gui.font(12.5), glass.text2())
+    let max_w = w * 0.64 - (if o.dot is .Some(_) { 12.0 } else { 0.0 })
+    let g = if o.copy { elide_left(mut ui, mut tail, value, max_w, gui.font_sb(12.5), o.color) } else { glass.elided(mut ui, value, max_w, gui.font_sb(12.5), o.color) }
+    let vx = r.right() - g.size().x
+    if o.copy && resp.hovered {
+        ui.rect(gui.rect_at(gui.pos2(vx - 5.0, r.top() + 1.0), g.size().x + 10.0, r.height() - 2.0), 6.0, glass.white(12))
+        ui.set_cursor(.Copy)
+    }
+    if o.dot is .Some(d) { netui.widgets.status_dot(mut ui, gui.pos2(vx - 10.0, cy), d.0, d.1) }
+    ui.galley(gui.pos2(vx, cy - g.size().y / 2.0), g)
+    o.copy && resp.clicked
+}
+
+// ------------------------------------------------------------------ the wire
+
+priv fn node(mut ui: gui.Ui, center: gui.Pos2, d: f32, tint: Option<gui.Color>, glowing: bool) {
+    let r = gui.rect_around(center, d, d)
+    if tint is .Some(t) {
+        if glowing { glass.glow(mut ui, r, d / 2.0, glass.rgba(t, 60), 16.0) }
+        glass.capsule(mut ui, r, 0.0, .Some((t, 0.24)))
+    } else { glass.capsule(mut ui, r, 0.0, .None) }
+}
+
+/// This PC ── state ── remote, as two glass nodes joined by a wire that shows the connection's state and direction.
+priv fn diagram(mut ui: gui.Ui, w: f32, sh: Shown, mut t: Texts) {
+    let (r, _) = ui.allocate(w, 98.0, .Hover)
+    let c: view net.Conn = sh.conn
+    let nd: f32 = 46.0
+    let lc = gui.pos2(r.left() + nd / 2.0, r.top() + nd / 2.0 + 2.0)
+    let rc = gui.pos2(r.right() - nd / 2.0, lc.y)
+    let (label, tint, lit) = if sh.gone { ("Closed", GREY, false) } else { state_look(c) }
+    let has_remote = c.remote is .Some(_)
+    let scope = remote_scope(c)
+    let live = lit && has_remote
+
+    // Wire.
+    let a = lc.add(nd / 2.0 + 7.0, 0.0)
+    let b = rc.add(-(nd / 2.0 + 7.0), 0.0)
+    if live {
+        glass.glow(mut ui, gui.rect(a.add(0.0, -1.5), b.add(0.0, 1.5)), 1.5, glass.rgba(tint, 90), 10.0)
+        ui.segment(a, b, gui.stroke(1.8, glass.lerp_color(tint, gui.WHITE, 0.25)))
+    } else { ui.dashed_line([a, b], gui.stroke(1.5, if lit { glass.rgba(tint, 190) } else { glass.text3() }), 5.0, 4.0) }
+    // Direction: toward the remote for outgoing, toward this PC for incoming or waiting endpoints.
+    let d: f32 = if sh.inbound || !has_remote { -1.0 } else { 1.0 }
+    let arrow = if live { glass.lerp_color(tint, gui.WHITE, 0.35) } else { glass.text3() }
+    for k in [0.2f32, 0.8] {
+        let m = a.plus(b.sub(a).times(k))
+        ui.polygon([m.add(4.0 * d, 0.0), m.add(-3.0 * d, -4.0), m.add(-3.0 * d, 4.0)], arrow, gui.NO_STROKE)
+    }
+    // State chip in the middle of the wire.
+    let cw = ui.line_of(label, gui.font_sb(11.0), glass.TEXT).size().x + 16.0
+    let mid = gui.pos2((a.x + b.x) / 2.0, a.y)
+    if lit && !sh.gone { let _ = netui.widgets.chip(mut ui, gui.pos2(mid.x - cw / 2.0, mid.y), label, tint, live) } else {
+        let cr = gui.rect_around(mid, cw, 20.0)
+        glass.capsule(mut ui, cr, 0.0, .None)
+        let _ = ui.text(cr.center(), .Center, label, gui.font_sb(11.0), glass.text2())
+    }
+
+    // Nodes.
+    node(mut ui, lc, nd, .None, false)
+    glyph_pc(mut ui, lc, nd * 0.5, glass.TEXT)
+    if has_remote {
+        node(mut ui, rc, nd, .Some(scope_tint(scope)), live)
+        match scope {
+            .Internet => glyph_globe(mut ui, rc, nd * 0.5, glass.TEXT)
+            .Lan => glyph_house(mut ui, rc, nd * 0.5, glass.TEXT)
+            .Loopback | .Any => glyph_pc(mut ui, rc, nd * 0.5, glass.TEXT)
+        }
+    } else {
+        node(mut ui, rc, nd, .None, false)
+        glyph_waves(mut ui, rc, nd * 0.5, glass.text2())
+    }
+
+    // Labels: left column under this PC, right column under the remote.
+    let half = w / 2.0 - 10.0
+    let ty = r.top() + nd + 12.0
+    let _ = ui.text(gui.pos2(r.left(), ty), .LeftTop, "This PC", gui.font_sb(12.5), glass.TEXT)
+    t.line.clear()
+    t.line.push("Port ")
+    push_port(mut t.line, c.local.port())
+    if (!has_remote || sh.inbound) && service(c.local.port()) is .Some(s) { t.line.push(" · "); t.line.push(s) }
+    let g = glass.elided(mut ui, t.line, half, gui.font(11.5), glass.text2())
+    ui.galley(gui.pos2(r.left(), ty + 18.0), g)
+
+    t.line.clear()
+    let tg = if c.remote is .Some(ra) {
+        if c.remote_host is .Some(h) { elide_left(mut ui, mut t.tail, site_of(h), half, gui.font_sb(12.5), glass.TEXT) } else {
+            push_ip(mut t.line, ra.ip())
+            elide_left(mut ui, mut t.tail, t.line, half, gui.font_sb(12.5), glass.TEXT)
+        }
+    } else {
+        push_reach(mut t.line, c.local)
+        elide_left(mut ui, mut t.tail, t.line, half, gui.font_sb(12.5), glass.TEXT)
+    }
+    ui.galley(gui.pos2(r.right() - tg.size().x, ty), tg)
+    t.line.clear()
+    if c.remote is .Some(ra) {
+        t.line.push(scope.label())
+        t.line.push(" · ")
+        if !sh.inbound && service(ra.port()) is .Some(s) { t.line.push(s) } else {
+            t.line.push("port ")
+            push_port(mut t.line, ra.port())
+        }
+    } else { t.line.push(if c.proto is .Udp { "Receives datagrams" } else { "Waiting for connections" }) }
+    let sg = glass.elided(mut ui, t.line, half, gui.font(11.5), glass.text2())
+    ui.galley(gui.pos2(r.right() - sg.size().x, ty + 18.0), sg)
+}

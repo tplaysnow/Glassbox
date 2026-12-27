@@ -1,0 +1,646 @@
+/// From a click to the changed file and back, in made-up user folders. Port of `src/mcp/connect/tests.rs`. Those
+/// about Claude Code are in `claude_tests.blood`. First what all tests of this folder share.
+namespace mcp.connect
+
+/// A new empty folder for one test: under GLASSBOX_TEST_SCRATCH if set, else the temp folder.
+pub fn scratch(name: str) -> str needs { os.Host } {
+    let base = os.env("GLASSBOX_TEST_SCRATCH") ?? (os.env("TEMP") ?? "")
+    assert base != ""
+    let dir = "$base\\bloodbox-$name-${os.Kernel.current_process_id()}"
+    clean(dir)
+    mkdir(dir)
+    dir
+}
+
+pub fn clean(dir: str) needs { os.Host } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// Writes a file, and makes the folders it is in.
+pub fn write(path: str, text: str) needs { os.Host } {
+    mkdir(std.path.parent_in(.Windows, path) ?? "")
+    put_file(path, std.bytes.of_str(text))
+}
+
+pub fn put_file(path: str, bytes: Vec<u8>) needs { os.Host } { assert overwrite(path, bytes) }
+
+/// Writes over what is there, the way most apps save. False if that isn't possible just now.
+priv fn overwrite(path: str, bytes: [u8]) -> bool needs { os.Host } {
+    let .Ok(h) = mcp.connect.file.open(path, os.GENERIC_WRITE, 7, 2, 0) else { return false }
+    let done: u32 = 0
+    let ok = os.Secrets.write(os.ptr(h), bytes, bytes.len.to_u32(), mut done, .None) != 0 && done.to_u64() == bytes.len
+    let _ = os.Kernel.close(h)
+    ok
+}
+
+pub fn mkdir(path: str) needs { os.Host } {
+    let made = try std.sys.Fs.make_dir_all(path)
+    assert made is .Ok(_)
+}
+
+pub fn delete(path: str) needs { os.Host } { assert mcp.connect.file.remove(path) == 0 }
+
+/// What is in a file; "(none)" if it isn't there.
+pub fn text_of(path: str) -> str needs { os.Host } {
+    let r: Option<str> = try std.sys.Fs.read_text(path)
+    r ?? "(none)"
+}
+
+/// The names in a folder.
+pub fn list(dir: str) -> Vec<str> needs { os.Host } {
+    let r = try std.sys.Fs.list(dir)
+    let names: Vec<str> = if r is .Ok(v) { [e.name.clone() for e in v] } else { ["(no folder)"] }
+    names.sort()
+    names
+}
+
+/// Runs one of Windows' own small programs. `args`: with a | between them.
+pub fn execute(program: str, args: str) -> bool needs { os.Host } {
+    let c = std.sys.command(program)
+    c.args = std.text.split(args, "|")
+    (try std.sys.Process.run_status(c)) is .Ok(o) && o.status is .Code(0)
+}
+
+/// Opens a file and keeps it from others: `share` says what they still may (1: read it).
+priv fn keep_open(path: str, share: u32) -> u64 needs { os.Host } {
+    let r = mcp.connect.file.open(path, os.GENERIC_READ, share, os.OPEN_EXISTING, 0)
+    assert r is .Ok(_)
+    if r is .Ok(h) { h } else { 0 }
+}
+priv fn let_go(h: u64) needs { os.Host } { assert os.Kernel.close(h) != 0 }
+
+/// A made-up user with a Bloodbox.exe.
+priv struct Home { dir: str, exe: str }
+
+priv fn new_home(name: str) -> Home needs { os.Host } {
+    let dir = scratch(name)
+    let exe = "$dir\\Apps & Tools\\Bloodbox.exe"
+    write(exe, "")
+    Home { dir, exe }
+}
+
+priv fn places_of(home: Home) -> mcp.connect.apps.Places needs { os.Host } {
+    let p = mcp.connect.apps.Places.inside(home.dir)
+    p.exe = .Some(home.exe.clone())
+    p
+}
+
+priv fn begin(home: Home) -> Connector needs { os.Host } { begin_with(places_of(home)) }
+priv fn begin_with(move places: mcp.connect.apps.Places) -> Connector needs { os.Host } {
+    let c = made(os.Waker.none(), .Some(move places), [], false)
+    assert c.looking() && c.view().is_empty()
+    look_now(c)
+    assert !c.looking()
+    c
+}
+
+priv fn put(home: Home, file: str, text: str) needs { os.Host } { write("${home.dir}\\$file", text) }
+priv fn get(home: Home, file: str) -> str needs { os.Host } { text_of("${home.dir}\\$file") }
+
+/// A look that doesn't wait for its turn.
+priv fn look_now(c: Connector) needs { os.Host } {
+    with(c) { mut s => s.looked = .None }
+    c.look()
+    until() { !c.looking() }
+}
+
+priv fn until(done: () -> bool) needs { os.Host } {
+    for _ in 0..3000u64 {
+        if done() { return }
+        os.sleep_ms(10)
+    }
+    // It never happened.
+    assert false
+}
+
+priv fn link(c: Connector, id: str) -> Link needs { os.Host } {
+    for a in c.view() { if a.id == id { return a.link.clone() } }
+    .Failed("no $id")
+}
+
+/// The link once the work is done.
+priv fn settled(c: Connector, id: str) -> Link needs { os.Host } {
+    until() { !(link(c, id) is .Working) }
+    link(c, id)
+}
+
+priv fn click_on(c: Connector, id: str) -> Link needs { os.Host } { c.connect(id); settled(c, id) }
+priv fn click_off(c: Connector, id: str) -> Link needs { os.Host } { c.disconnect(id); settled(c, id) }
+
+priv fn why(l: Link) -> str { if l is .Failed(why) { why.clone() } else { "it worked: $l" } }
+
+/// Forgets what the user has to do next, as if the program had been closed and opened again.
+priv fn reopen(c: Connector) needs { os.Host } { edit(c) { mut s => s.notes = [] } }
+
+priv fn is_busy(c: Connector) -> bool needs { os.Host } { with(c) { mut s => s.busy } }
+
+/// How many files were read so far.
+priv fn reads(c: Connector) -> u64 needs { os.Host } {
+    until() { !is_busy(c) }
+    with(c) { mut s => if s.worker is .Some(w) { w.reads } else { 9999 } }
+}
+
+priv const JSONC: str = "// alex's settings\r\n{\r\n\t\"apiKey\": \"sk-made-up-0123\", // keep this\r\n\t\"mcpServers\": {\r\n\t\t\"files\": { \"command\": \"npx\", \"env\": { \"TOKEN\": \"made-up\" } },\r\n\t},\r\n\t\"n\": 1.50,\r\n}\r\n"
+priv const JSON: str = "{\n  \"apiKey\": \"sk-made-up-0123\",\n  \"mcpServers\": {\n    \"files\": {\n      \"command\": \"npx\",\n      \"env\": {\n        \"TOKEN\": \"made-up\"\n      }\n    }\n  }\n}"
+priv const OPENCODE: str = "{\n  // alex's\n  \"$$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"servers\": {}\n  }\n}\n"
+priv const CODEX: str = "model = \"gpt\"\n\n# work\n[projects.'C:\\work']\ntrust_level = \"trusted\"\n\n[mcp_servers.files]\ncommand = \"npx\"\nenv = { TOKEN = \"made-up\" }\n"
+
+@timeout(secs: 180)
+test "every app there and back" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-all")
+        let files = [
+            ("claude-desktop", r"AppData\Roaming\Claude", "claude_desktop_config.json", JSON)
+            ("codex", ".codex", "config.toml", CODEX)
+            ("opencode", r".config\opencode", "opencode.jsonc", OPENCODE)
+            ("lm-studio", ".lmstudio", "mcp.json", "{\n  \"mcpServers\": {}\n}")
+            ("cursor", ".cursor", "mcp.json", JSON)
+            ("devin", r"AppData\Roaming\devin", "mcp_config.json", JSONC)
+            ("gemini", ".gemini", "settings.json", JSONC)
+        ]
+        for (_, dir, file, text) in files { put(home, "$dir\\$file", text) }
+        let c = begin(home)
+        assert [a.id.clone() for a in c.view()] == ["claude-desktop", "codex", "opencode", "lm-studio", "cursor", "devin", "gemini"]
+        for (id, dir, name, text) in files {
+            let file = "$dir\\$name"
+            assert link(c, id) == .Off
+            let next = mcp.connect.apps.APPS[mcp.connect.apps.index_of(id) ?? 99].next
+            assert click_on(c, id) == .Done(next.clone())
+            let new = get(home, file)
+            assert new.contains("Bloodbox.exe") && new.contains("--mcp") && !new.contains("127.0.0.1")
+            // A second click changes nothing.
+            assert click_on(c, id) == .Done(next.clone())
+            assert get(home, file) == new
+            reopen(c)
+            assert link(c, id) == .On
+            assert click_off(c, id) == .Off
+            assert get(home, file) == text
+            assert click_off(c, id) == .Off
+            assert get(home, file) == text
+            // Nothing is left lying around.
+            assert list("${home.dir}\\$dir") == [name.clone()]
+        }
+        clean(home.dir)
+    } }
+}
+
+/// Bloodbox and Glassbox set up in the same files: neither connecting nor disconnecting one changes the other's
+/// entry. (Not in the Rust tests.)
+@timeout(secs: 180)
+test "next to glassbox" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-both")
+        let theirs = "${home.dir}\\Glassbox.exe"
+        write(theirs, "")
+        let q = mcp.json.quote(theirs)
+        let files = [
+            ("codex", r".codex\config.toml", "[mcp_servers.glassbox]\ncommand = '$theirs'\nargs = [\"--mcp\"]\n")
+            ("opencode", r".config\opencode\opencode.json", "{\n  \"mcp\": {\n    \"glassbox\": {\n      \"type\": \"local\",\n      \"command\": [$q, \"--mcp\"]\n    }\n  }\n}")
+            ("gemini", r".gemini\settings.json", "{\n  \"mcpServers\": {\n    \"glassbox\": {\n      \"command\": $q,\n      \"args\": [\"--mcp\"]\n    }\n  }\n}")
+        ]
+        for (_, file, text) in files { put(home, file, text) }
+        let c = begin(home)
+        for (id, file, text) in files {
+            assert link(c, id) == .Off
+            assert click_off(c, id) == .Off
+            assert get(home, file) == text
+            assert click_on(c, id) is .Done(_)
+            let both = get(home, file)
+            assert both.contains("glassbox") && both.contains("bloodbox") && both.contains("Glassbox.exe") && both.contains("Bloodbox.exe")
+            assert click_off(c, id) == .Off
+            assert get(home, file) == text
+        }
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "makes the file but not the folder" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-new")
+        mkdir("${home.dir}\\.cursor")
+        mkdir("${home.dir}\\.codex")
+        put(home, r"bin\opencode.cmd", "")
+        let c = begin(home)
+        assert click_on(c, "cursor") == .Done("Restart Cursor to use it.")
+        let exe = mcp.json.quote(home.exe)
+        assert get(home, r".cursor\mcp.json") == "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"type\": \"stdio\",\n      \"command\": $exe,\n      \"args\": [\"--mcp\"]\n    }\n  }\n}\n"
+        assert click_on(c, "codex") == .Done("Restart Codex to use it.")
+        assert get(home, r".codex\config.toml") == "[mcp_servers.bloodbox]\ncommand = '${home.exe}'\nargs = [\"--mcp\"]\n"
+        // OpenCode is installed, but was never opened.
+        assert why(click_on(c, "opencode")) == "OpenCode has no settings folder yet. Open it once, then try again."
+        assert !mcp.connect.file.is_dir("${home.dir}\\.config")
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "a bloodbox that was moved" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-moved")
+        let old = mcp.json.quote("${home.dir}\\Old\\Bloodbox.exe")
+        let text = "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"command\": $old, // mine\n      \"args\": [\"--mcp\"],\n      \"timeout\": 90000\n    }\n  }\n}\n"
+        put(home, r".lmstudio\mcp.json", text)
+        put(home, r".gemini\settings.json", r#"{"mcpServers": {"bloodbox": {"httpUrl": "http://127.0.0.1:1/mcp", "headers": {"Authorization": "Bearer old"}}}}"#)
+        put(home, r".cursor\mcp.json", "{\"mcpServers\": {\"bloodbox\": {\"url\": \"http://127.0.0.1:${mcp.PORT}/mcp\"}}}")
+        let c = begin(home)
+        assert link(c, "lm-studio") == .Moved
+        assert link(c, "gemini") == .Moved
+        assert link(c, "cursor") == .On
+        assert click_on(c, "lm-studio") == .Done("Restart LM Studio to use it.")
+        assert get(home, r".lmstudio\mcp.json") == std.text.replace(text, old, mcp.json.quote(home.exe))
+        assert click_on(c, "gemini") is .Done(_)
+        assert !get(home, r".gemini\settings.json").contains("Bearer")
+        // It is moved again while the program is open.
+        reopen(c)
+        assert link(c, "lm-studio") == .On
+        assert os.Kernel.move_file(os.wide(home.exe), os.wide("${home.dir}\\Bloodbox.exe"), 0) != 0
+        look_now(c)
+        assert link(c, "lm-studio") == .Moved
+        assert why(click_on(c, "lm-studio")) == "Bloodbox.exe was moved while it was open. Close Bloodbox, open it again, then try again."
+        // Any Bloodbox.exe will do.
+        let other = "${home.dir}\\bloodbox (2).exe"
+        write(other, "")
+        put(home, r".lmstudio\mcp.json", "{\"mcpServers\": {\"bloodbox\": {\"command\": ${mcp.json.quote(other)}}}}")
+        look_now(c)
+        assert link(c, "lm-studio") == .On
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "says what went wrong and changes nothing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-fail")
+        let dir = "${home.dir}\\.gemini"
+        let f = "$dir\\settings.json"
+        write(f, "")
+        let c = begin(home)
+        for (text, reason) in [
+            ("{\"a\": 1, \"b\"", "There’s a mistake in its settings file")
+            ("[]", "Its settings file is one that Bloodbox can’t change safely.")
+            ("{\"mcpServers\": [\"a\"]}", "Its settings file is one that Bloodbox can’t change safely.")
+            ("not text", "Its settings file couldn’t be read. Use “Copy setup” instead.")
+            (r#"{"mcpServers": {"bloodbox": {"command": "npx", "args": ["other"]}}}"#, "It already has another “bloodbox”")
+        ] {
+            let bytes: Vec<u8> = if text == "not text" { ['{', '"', 'a', '"', ':', ' ', '"', 0xFF, '"', '}'] } else { std.bytes.of_str(text) }
+            put_file(f, bytes.clone())
+            let got = why(click_on(c, "gemini"))
+            assert got.starts_with(reason)
+            let now: Option<Vec<u8>> = try std.sys.Fs.read(f)
+            assert now == .Some(bytes)
+            assert list(dir) == ["settings.json"]
+        }
+        // Correct it, and it works.
+        write(f, JSONC)
+        assert click_on(c, "gemini") is .Done(_)
+        let connected = text_of(f)
+
+        // Another program holds on to it. "Try again" then does what failed: it disconnects.
+        let other = keep_open(f, 1)
+        assert why(click_off(c, "gemini")) == "Its settings file is in use. Close Gemini CLI, then try again."
+        assert why(click_on(c, "gemini")) == "Its settings file is in use. Close Gemini CLI, then try again."
+        assert text_of(f) == connected
+        let_go(other)
+        assert click_on(c, "gemini") == .Off
+        assert text_of(f) == JSONC
+        // After that, "Connect" is that again.
+        assert click_on(c, "gemini") is .Done(_)
+
+        // The message goes away when the user settles it by hand.
+        let other = keep_open(f, 1)
+        assert click_off(c, "gemini") is .Failed(_)
+        let_go(other)
+        look_now(c)
+        assert link(c, "gemini") is .Failed(_)
+        write(f, JSONC)
+        look_now(c)
+        assert link(c, "gemini") == .Off
+        // The app is gone.
+        clean(dir)
+        c.connect("gemini")
+        until() { c.view().is_empty() }
+        clean(home.dir)
+    } }
+}
+
+/// Every reason reads like a sentence for people.
+test "reasons are plain" {
+    let all: [Fail; 17] = [.Gone, .NoFolder, .Unreadable, .Broken, .Shape, .Taken, .InUse, .Restless, .ReadOnly, .Denied, .Full, .Moved, .Path, .Refused, .Slow, .NoLink, .HandsOff]
+    for f in all {
+        for app in mcp.connect.apps.APPS {
+            for on in [true, false] {
+                let t = reason(f, app, on)
+                // The list has room for three short lines.
+                let n: u64 = 0
+                for _ in t.chars() { n += 1 }
+                assert t.ends_with(".") && n <= 115 && !t.contains("...")
+                for odd in ["'", "\"", "{", "}", "_"] { assert !t.contains(odd) }
+            }
+        }
+    }
+    for a in mcp.connect.apps.APPS { assert a.next.ends_with(".") && a.next.contains(std.text.split(a.name, " ")[0]) }
+}
+
+// ------------------------------------------------------------------ VS Code
+
+/// The links that were to be opened.
+priv fn opened(notes: mcp.connect.apps.Opener) -> Vec<str> needs { os.Host } {
+    let .Notes(n) = notes else { return [] }
+    n.with<mcp.connect.apps.Notes, Vec<str>> { mut n => n.urls.clone() }
+}
+
+@timeout(secs: 180)
+test "vscode asks the user" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-vscode")
+        mkdir("${home.dir}\\AppData\\Roaming\\Code\\User")
+        let p = places_of(home)
+        let notes = p.opener
+        let c = begin_with(p)
+        let (user, copilot) = (r"AppData\Roaming\Code\User\mcp.json", r".copilot\mcp-config.json")
+        assert click_on(c, "vscode") == .Done("Confirm it in VS Code.")
+        assert opened(notes) == [mcp.connect.apps.install_link(home.exe)]
+        look_now(c)
+        assert link(c, "vscode") == .Done("Confirm it in VS Code.")
+        // They changed their mind.
+        assert click_off(c, "vscode") == .Off
+        // They say yes: VS Code writes its file.
+        assert click_on(c, "vscode") == .Done("Confirm it in VS Code.")
+        let exe = mcp.json.quote(home.exe)
+        let text = "{\n\t\"servers\": {\n\t\t\"bloodbox\": {\n\t\t\t\"type\": \"stdio\",\n\t\t\t\"command\": $exe,\n\t\t\t\"args\": [\"--mcp\"]\n\t\t}\n\t},\n\t\"inputs\": []\n}"
+        put(home, user, text)
+        look_now(c)
+        assert link(c, "vscode") == .Done("Start a new chat in VS Code to use it.")
+        reopen(c)
+        assert link(c, "vscode") == .On
+        // An entry that is there is put right without asking again, in every file that has one.
+        let old = std.text.replace(text, "Apps & Tools", "Old")
+        put(home, user, old)
+        put(home, copilot, std.text.replace(old, "servers", "mcpServers"))
+        look_now(c)
+        assert link(c, "vscode") == .Moved
+        assert click_on(c, "vscode") == .Done("Start a new chat in VS Code to use it.")
+        assert opened(notes).len() == 2
+        assert get(home, user) == text
+        assert get(home, copilot) == std.text.replace(text, "servers", "mcpServers")
+        // Taken out of both.
+        assert click_off(c, "vscode") == .Off
+        assert get(home, user) == "{\n\t\"servers\": {},\n\t\"inputs\": []\n}"
+        assert get(home, copilot) == "{\n\t\"mcpServers\": {},\n\t\"inputs\": []\n}"
+        // The link leads nowhere.
+        if notes is .Notes(n) { n.with<mcp.connect.apps.Notes, ()> { mut n => n.works = false } }
+        assert why(click_on(c, "vscode")) == "VS Code couldn’t be opened. Use “Copy setup” instead."
+        clean(home.dir)
+    } }
+}
+
+// ------------------------------------------------------------------ looking and waiting
+
+/// Looks like the window does while the list is shown, for so long.
+priv fn show_for(c: Connector, ms: u64) needs { os.Host } {
+    let end = os.now().plus(ms.to_f64() / 1000.0)
+    while os.now().since(end) == 0.0 {
+        c.look()
+        os.sleep_ms(5)
+    }
+}
+
+/// The Rust test counts how often a frame is asked for. That is asked exactly when `gen` changes because of news.
+@timeout(secs: 180)
+test "looks only when needed and draws only news" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-look")
+        put(home, r".gemini\settings.json", JSONC)
+        put(home, r".codex\config.toml", CODEX)
+        let c = made(os.Waker.none(), .Some(places_of(home)), [], false)
+        let v = AiView {}
+        c.sync(mut v)
+        assert v.looking && v.apps.is_empty()
+        let gen = v.gen
+        show_for(c, 500)
+        c.sync(mut v)
+        // The first look: that it is over, and what it found.
+        assert !v.looking && v.apps.len() == 2 && reads(c) == 2 && v.gen == gen + 2
+        gen = v.gen
+        // Nothing changes: no file is read, nothing is drawn, and there is no thread between the looks.
+        show_for(c, 2500)
+        c.sync(mut v)
+        assert reads(c) == 2 && v.gen == gen && !is_busy(c)
+        // One file changes, but not in what it says about us: it is read, and nothing is drawn.
+        put(home, r".codex\config.toml", "$CODEX\n")
+        show_for(c, 2500)
+        c.sync(mut v)
+        assert reads(c) == 3 && v.gen == gen
+        // Now it does.
+        put(home, r".codex\config.toml", "[mcp_servers.bloodbox]\nurl = \"http://127.0.0.1:4527/mcp\"\n")
+        show_for(c, 2500)
+        c.sync(mut v)
+        assert reads(c) == 4 && v.gen == gen + 1 && link(c, "codex") == .On && v.apps == c.view()
+        clean(home.dir)
+    } }
+}
+
+/// The list looks again every 2 s for as long as it is on screen.
+test "looks over and over on the same thread" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("again")
+        let c = begin(home)
+        for _i in 0..100u64 { look_now(c) }
+        until() { os.resting<Connector>(c.crew) > 0 }
+        os.sleep_ms(50)
+        // A look may be asked for just before the thread that did the last one sleeps.
+        assert os.resting<Connector>(c.crew) <= 2
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "a file that is being written" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-half")
+        let file = r".gemini\settings.json"
+        let entry = "{\"mcpServers\": {\"bloodbox\": {\"command\": ${mcp.json.quote(home.exe)}, \"args\": [\"--mcp\"]}}, \"x\": "
+        put(home, file, "${entry}1}")
+        let c = begin(home)
+        assert link(c, "gemini") == .On
+        // Half of it, or nobody else gets in: it says what it said before.
+        put(home, file, entry)
+        look_now(c)
+        assert link(c, "gemini") == .On
+        put(home, file, "{}")
+        let other = keep_open("${home.dir}\\$file", 0)
+        look_now(c)
+        assert link(c, "gemini") == .On
+        let_go(other)
+        look_now(c)
+        assert link(c, "gemini") == .Off
+        // Broken for a while: it is, and isn't read again and again.
+        put(home, file, entry)
+        mcp.connect.file.set_age("${home.dir}\\$file", 60.0)
+        look_now(c)
+        let before = reads(c)
+        look_now(c)
+        assert link(c, "gemini") == .Off && reads(c) == before
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "clicks while it works" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-clicks")
+        put(home, r".gemini\settings.json", JSONC)
+        put(home, r".cursor\mcp.json", JSON)
+        let c = begin(home)
+        // Nobody can click on what isn't there.
+        c.connect("codex")
+        c.connect("nonsense")
+        // The file is held on to, so this takes a while.
+        let other = keep_open("${home.dir}\\.gemini\\settings.json", 0)
+        c.connect("gemini")
+        assert link(c, "gemini") == .Working
+        // More clicks on it don't count, others wait for their turn.
+        c.connect("gemini")
+        c.disconnect("gemini")
+        c.connect("cursor")
+        assert link(c, "cursor") == .Working
+        let waiting = with(c) { mut s =>
+            let n: u64 = 0
+            for j in s.jobs { if j is .Set(_, _) { n += 1 } }
+            n
+        }
+        assert waiting <= 2
+        os.sleep_ms(200)
+        let_go(other)
+        assert settled(c, "gemini") is .Done(_)
+        assert settled(c, "cursor") is .Done(_)
+        until() { !is_busy(c) }
+        assert get(home, r".gemini\settings.json").contains("Bloodbox.exe")
+        clean(home.dir)
+    } }
+}
+
+/// One of the windows below.
+priv struct Window { c: Connector, stop: os.Flag, clicks: os.Global }
+
+/// Two windows and the app itself, all at the same file: whatever happens to our entry, nothing the app has written
+/// is ever lost, and the file is whole at all times.
+@timeout(secs: 180)
+test "everybody at once" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-crowd")
+        let f = "${home.dir}\\.gemini\\settings.json"
+        write(f, "{\n  \"n\": 0,\n  \"mcpServers\": {}\n}")
+        let stop = os.Flag.new()
+        // Clicks, and windows that are closed again.
+        let clicks = os.Global.new<Vec<u64>>([0, 0])
+        for _ in 0..2u64 {
+            let w = Window { c: begin(home), stop, clicks }
+            let made = os.launched(std.sys.Thread.spawn(move w, os.named("window")) { move w =>
+                while !w.stop.is_set() {
+                    let _ = click_on(w.c, "gemini")
+                    let _ = click_off(w.c, "gemini")
+                    w.clicks.with<Vec<u64>, ()> { mut n => n[0] += 2 }
+                }
+                w.clicks.with<Vec<u64>, ()> { mut n => n[1] += 1 }
+            })
+            assert made
+        }
+        let end = os.now().plus(4.0)
+        // On a busy disk it takes longer until enough has happened.
+        let limit = os.now().plus(120.0)
+        let n: i64 = 0
+        while os.now().since(end) == 0.0 || (os.now().since(limit) == 0.0 && (n <= 20 || clicks.with<Vec<u64>, u64> { mut n => n[0] } <= 10)) {
+            // The app writes in place, so for a moment the file is empty or half there.
+            let text = match (mcp.connect.file.patiently() { mcp.connect.file.read(f) }) { .Ok(t) => t ?? "", .Err(_) => "" }
+            // A change of the app would be gone.
+            assert (mcp.connect.jsonc.get(text, ["n"])?) == .Some(.Int(n))
+            let new = mcp.connect.jsonc.put(text, ["n"], .Int(n + 1))?
+            if overwrite(f, std.bytes.of_str(new)) { n += 1 }
+            os.sleep_ms((n % 50).to_u64())
+        }
+        stop.set(true)
+        until() { clicks.with<Vec<u64>, u64> { mut n => n[1] } == 2 }
+        let total = clicks.with<Vec<u64>, u64> { mut n => n[0] }
+        std.sys.Stdio.eprintln("$n changes by the app, $total clicks")
+        assert n > 20 && total > 10
+        assert (mcp.connect.jsonc.get(text_of(f), ["n"])?) == .Some(.Int(n))
+        assert list("${home.dir}\\.gemini") == ["settings.json"]
+        clean(home.dir)
+    } }
+}
+
+@timeout(secs: 180)
+test "automated runs change nothing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = new_home("connect-auto")
+        put(home, r".gemini\settings.json", JSONC)
+        let c = made(os.Waker.none(), .Some(places_of(home)), [], true)
+        look_now(c)
+        assert why(click_on(c, "gemini")) == "This is an automated run of Bloodbox, so nothing is changed."
+        assert get(home, r".gemini\settings.json") == JSONC
+        clean(home.dir)
+    } }
+}
+
+test "the demo only pretends" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let c = made(os.Waker.none(), .None, demo(), true)
+        assert !c.looking()
+        let start = c.view()
+        assert start.len() == 6 && start[0].link is .On && start[1].link is .Off && start[2].link is .Done(_) && start[3].link is .Working
+        assert start[4].link is .Moved && start[5].link is .Failed(_)
+        // They are the apps they should be.
+        assert [a.id.clone() for a in start] == ["claude-code", "claude-desktop", "codex", "opencode", "lm-studio", "vscode"]
+        c.look()
+        assert c.view() == start
+        c.connect("claude-desktop")
+        c.disconnect("claude-code")
+        c.connect("opencode")
+        let now = c.view()
+        assert now[0].link == .Working && now[1].link == .Working && now[2] == start[2] && now[3].link == .Working
+        assert settled(c, "claude-desktop") == .Done("Quit Claude completely and open it again.")
+        assert settled(c, "claude-code") == .Off
+        let now = c.view()
+        for i in 2..6u64 { assert now[i] == start[i] }
+    } }
+}
+
+/// Adds and cuts our entry in the settings of this PC, in memory only. Prints yes or no, never what is in them.
+@skip("reads the real settings of the AI apps on this PC")
+test "this pc in memory only" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some(p) = mcp.connect.apps.Places.here() else { assert false; return }
+        let w = mcp.connect.work.Worker.new(p)
+        let start = os.now()
+        let here = w.look()
+        let first = start.elapsed()
+        let start = os.now()
+        for _ in 0..100u64 { let _ = w.look() }
+        std.sys.Stdio.eprintln("first look ${(first * 1000.0).to_u64()} ms, then ${(start.elapsed() * 10_000.0).to_u64()} µs each")
+        for (i, link) in here {
+            let app = mcp.connect.apps.APPS[i]
+            for s in (mcp.connect.apps.spots(app, w.places) { n => w.places.program(n) }) ?? [] {
+                let .Ok(.Some(text)) = mcp.connect.file.read(s.file) else { std.sys.Stdio.eprintln("${app.name}: $link, no file"); continue }
+                let bare: Option<Option<str>> = try s.without(text)
+                let bare = (bare ?? .None) ?? text.clone()
+                let new: Option<Option<str>> = try s.with(bare, app, r"C:\Apps & Tools\Bloodbox.exe")
+                let same = false
+                if new is .Some(.Some(t)) {
+                    let back: Option<Option<str>> = try s.without(t)
+                    same = back is .Some(.Some(b)) && b == bare
+                }
+                std.sys.Stdio.eprintln("${app.name}: $link, can be changed: ${new is .Some(.Some(_))}, the same after undoing it: $same")
+            }
+        }
+    } }
+}
+
+test "setup to paste" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = setup_text()
+        assert t == "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"command\": ${mcp.json.quote(os.exe_path())},\n      \"args\": [\"--mcp\"]\n    }\n  }\n}"
+        assert mcp.json.parse(t) is .Ok(_)
+        assert setup_by_address("http://127.0.0.1:4527/mcp", "0123abcd") ==
+            "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"type\": \"http\",\n      \"url\": \"http://127.0.0.1:4527/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer 0123abcd\"\n      }\n    }\n  }\n}"
+    } }
+}

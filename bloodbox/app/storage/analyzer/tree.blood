@@ -1,0 +1,331 @@
+/// The size tree: collecting it while the workers walk, rolling it up, and taking parts out again. Port of the
+/// builder, finishing and `remove` in `src/storage/analyzer.rs`.
+namespace storage.analyzer
+
+/// Length of `SpaceTree.largest`.
+priv const LARGEST: u64 = 200
+/// Nodes are stored in fixed chunks while scanning so the arena never reallocates (no 2x memory spike).
+priv const CHUNK_BITS: u32 = 15
+priv const CHUNK: u64 = 1 << 15
+
+/// Room for a new chunk: the first one starts small and grows, so a small folder takes little memory.
+priv fn first_or(chunks: u64, full: u64) -> u64 { if chunks == 0 { 1024 } else { full } }
+
+/// Bytes and files of each category, by its position in `storage.CATEGORIES`.
+@derive(Copy)
+priv struct Split { bytes: [u64; 12] = [0; 12], files: [u64; 12] = [0; 12] }
+
+@inline
+priv fn count_in(mut s: Split, kind: u64, bytes: u64, files: u64) {
+    s.bytes[kind] += bytes
+    s.files[kind] += files
+}
+
+priv fn count_all(mut s: Split, more: Split) { for k in 0..NCAT { count_in(mut s, k, more.bytes[k], more.files[k]) } }
+
+/// Compact per-category split of a SmallFiles node: 4-bit category packed above a 27-bit file count.
+@derive(Copy)
+priv struct SmallKind { node: u32, kind_files: u32, bytes: u64 }
+
+priv const KIND_SHIFT: u32 = 27
+priv const FILES_MASK: u32 = (1 << 27) - 1
+
+priv fn SmallKind.kind(k: SmallKind) -> u64 { std.num.min((k.kind_files >> KIND_SHIFT).to_u64(), NCAT - 1) }
+priv fn SmallKind.files(k: SmallKind) -> u64 { (k.kind_files & FILES_MASK).to_u64() }
+
+/// SmallKind records in fixed 1 MiB chunks; one node's records never straddle two chunks.
+priv struct SmallKinds { chunks: Vec<Vec<SmallKind>> = [] }
+
+priv const SMALL_CHUNK: u64 = 1 << 16
+
+priv fn push_split(mut s: SmallKinds, node: u32, split: Split) {
+    if s.chunks.is_empty() || s.chunks[s.chunks.len() - 1].len() + NCAT > SMALL_CHUNK {
+        s.chunks.push(Vec.with_capacity<SmallKind>(first_or(s.chunks.len(), SMALL_CHUNK)))
+    }
+    let last = s.chunks.len() - 1
+    for k in 0..NCAT {
+        if split.files[k] > 0 {
+            let files = std.num.min(split.files[k], FILES_MASK.to_u64()).to_u32()
+            s.chunks[last].push(SmallKind { node, kind_files: (k.to_u32() << KIND_SHIFT) | files, bytes: split.bytes[k] })
+        }
+    }
+}
+
+/// Where the records of `node` are: the chunk, and from where to where. Records are in node order.
+priv fn find_split(s: SmallKinds, node: u32) -> Option<(u64, u64, u64)> {
+    let c = std.slice.partition_point(s.chunks, { c => c.len() > 0 && c[c.len() - 1].node < node })
+    if c >= s.chunks.len() { return .None }
+    let from = std.slice.partition_point(s.chunks[c], { e => e.node < node })
+    let to = from
+    while to < s.chunks[c].len() && s.chunks[c][to].node == node { to += 1 }
+    if from == to { .None } else { .Some((c, from, to)) }
+}
+
+/// Node arena used while scanning. A folder's children get one contiguous id range, so every child id is larger
+/// than its parent's.
+priv struct Builder {
+    chunks: Vec<Vec<storage.Node>> = []
+    len: u64 = 0
+    /// Per-category split of SmallFiles nodes, in node order.
+    small: SmallKinds = SmallKinds {}
+    totals: Split = Split {}
+}
+
+priv fn add_node(mut b: Builder, move n: storage.Node) {
+    if b.chunks.is_empty() || b.chunks[b.chunks.len() - 1].len() >= CHUNK { b.chunks.push(Vec.with_capacity<storage.Node>(first_or(b.chunks.len(), CHUNK))) }
+    b.chunks[b.chunks.len() - 1].push(move n)
+    b.len += 1
+}
+
+priv fn mark_denied(mut b: Builder, id: u32) { b.chunks[(id >> CHUNK_BITS).to_u64()][id.to_u64() % CHUNK].denied = true }
+
+/// Moves the entries of folder `id` out of `w` into the tree: subfolders, big files, then the small files as one
+/// node. Returns the id of the first. `children` comes empty, with room for them all.
+priv fn add_folder(mut b: Builder, id: u32, mut w: Walker, move small: Option<storage.Node>, move children: Vec<u32>) -> u32 {
+    let first = b.len.to_u32()
+    for i in 0..w.dirs.len() { add_node(mut b, std.mem.replace(mut w.dirs[i], blank())) }
+    for i in 0..w.bigs.len() { add_node(mut b, std.mem.replace(mut w.bigs[i], blank())) }
+    if move small is .Some(n) {
+        push_split(mut b.small, b.len.to_u32(), w.small)
+        add_node(mut b, move n)
+    }
+    let end = b.len.to_u32()
+    if end > first {
+        for c in first..end { children.push(c) }
+        b.chunks[(id >> CHUNK_BITS).to_u64()][id.to_u64() % CHUNK].children = move children
+    }
+    first
+}
+
+priv fn blank() -> storage.Node { storage.Node { name: "", kind: .Dir } }
+
+/// Turns the arena into the final tree: rolls sizes up, sorts children, finds the largest files.
+priv fn finish(move b: Builder, root_path: str, denied_dirs: u32, skipped_links: u32, start: os.Instant, cancel: os.Flag) -> Result<storage.SpaceTree, str> needs { os.Host } {
+    let Builder { chunks, len, small, totals } = move b
+    let nodes = joined(move chunks, len)
+    if cancel.is_set() { return .Err("Cancelled") }
+    roll_up(mut nodes)
+    if cancel.is_set() { return .Err("Cancelled") }
+
+    let largest = top_files(nodes)
+    let categories: Vec<storage.CategoryTotal> = []
+    for k in 0..NCAT {
+        if totals.files[k] > 0 { categories.push(storage.CategoryTotal { category: storage.CATEGORIES[k], bytes: totals.bytes[k], files: totals.files[k] }) }
+    }
+    sort_categories(mut categories)
+    let tree = storage.SpaceTree { root_path: root_path.clone(), nodes, categories, largest, denied_dirs, skipped_links, elapsed: start.elapsed(), scanned_at: os.unix_now() }
+
+    // Ids are handed out under the same lock that records the split, so its chunks are already in node order.
+    let side = Side { root: root_path.clone(), scanned_at: tree.scanned_at, elapsed: tree.elapsed, nodes: tree.nodes.len(), small }
+    // The last scan's is freed at the end of `finish`, when nobody waits for it.
+    with_side { mut s => std.mem.swap(mut s, mut side) }
+    .Ok(tree)
+}
+
+/// The chunks as one list of `len` nodes.
+priv fn joined(move chunks: Vec<Vec<storage.Node>>, len: u64) -> Vec<storage.Node> {
+    // A single chunk is the tree: nothing is copied.
+    if chunks.len() == 1 { return std.mem.take(mut chunks[0]) }
+    // Moved chunk by chunk so peak memory is the tree plus one chunk, not two trees.
+    let nodes: Vec<storage.Node> = Vec.with_capacity<storage.Node>(len)
+    for chunk in move chunks {
+        // `append_move` would take over the buffer of the first one, and grow it.
+        if nodes.is_empty() { for n in move chunk { nodes.push(move n) } } else { nodes.append_move(move chunk) }
+    }
+    nodes
+}
+
+/// Children always have larger ids than their parent, so one reverse pass sees final child totals.
+priv fn roll_up(mut nodes: Vec<storage.Node>) {
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        if !(nodes[i].kind is .Dir) || nodes[i].children.is_empty() { continue }
+        let kids = std.mem.take(mut nodes[i].children)
+        let size: u64 = 0
+        let files: u32 = 0
+        let dirs: u32 = 0
+        let newest: u64 = 0
+        for c in kids {
+            let n = nodes[c.to_u64()]
+            size += n.size
+            files = files.saturating_add(n.files)
+            dirs = dirs.saturating_add(n.dirs + if n.kind is .Dir { 1 } else { 0 })
+            newest = std.num.max(newest, n.modified)
+        }
+        if kids.len() > 1 { kids.sort_unstable_by { a, b => bigger_first(nodes[a.to_u64()].size, a, nodes[b.to_u64()].size, b) } }
+        nodes[i].children = kids
+        nodes[i].size = size
+        nodes[i].files = files
+        nodes[i].dirs = dirs
+        if newest > 0 { nodes[i].modified = newest }
+    }
+}
+
+@inline
+priv fn bigger_first(size_a: u64, a: u32, size_b: u64, b: u32) -> Ordering { if size_a != size_b { size_b.cmp(size_a) } else { a.cmp(b) } }
+
+priv fn sort_categories(mut c: Vec<storage.CategoryTotal>) {
+    c.sort_by { a, b => if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { b.files.cmp(a.files) } }
+}
+
+/// The largest live File nodes, largest first. Of two equally large ones the first counts.
+priv fn top_files(nodes: Vec<storage.Node>) -> Vec<u32> {
+    let top: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(LARGEST)
+    for i in 0..nodes.len() {
+        if !(nodes[i].kind is .File) || nodes[i].removed { continue }
+        top.insert_top_k((nodes[i].size, i.to_u32()), LARGEST) { a, b => a.0 > b.0 }
+    }
+    [t.1 for t in top]
+}
+
+// ------------------------------------------------------------------ the small files of the last scan
+
+/// Per-category split of the SmallFiles nodes of the latest finished scan (so `remove` stays exact).
+priv struct Side { root: str = "", scanned_at: u64 = 0, elapsed: f64 = 0.0, nodes: u64 = 0, small: SmallKinds = SmallKinds {} }
+
+priv fn Side.matches(s: Side, t: storage.SpaceTree) -> bool {
+    s.root == t.root_path && s.scanned_at == t.scanned_at && s.elapsed == t.elapsed && s.nodes == t.nodes.len()
+}
+
+priv fn with_side<R>(body: (mut Side) -> R from { body }) -> R needs { os.Host } {
+    os.shared_once<Side>(os.ONCE_SMALL_FILES, { => Side {} }).with<Side, R>(body)
+}
+
+// ------------------------------------------------------------------ taking something out
+
+/// The user moved `id` to the Recycle Bin: mark it removed, detach it from its parent and subtract its size (and
+/// file and folder counts) from every ancestor. Also fixes `categories` and `largest`.
+pub fn remove(mut t: storage.SpaceTree, id: u32) needs { os.Host } {
+    if id == storage.ROOT || id.to_u64() >= t.nodes.len() || t.nodes[id.to_u64()].removed { return }
+    let n = t.nodes[id.to_u64()]
+    let (size, files, parent) = (n.size, n.files, n.parent)
+    let dirs = n.dirs + if n.kind is .Dir { 1 } else { 0 }
+
+    let gone = Gone {}
+    mark_removed(mut t, id, mut gone)
+    count_small_files(t, mut gone)
+    t.denied_dirs = t.denied_dirs.saturating_sub(gone.denied)
+
+    detach(mut t, id, parent, size, files, dirs)
+
+    for e in mut t.categories {
+        let k = e.category.index()
+        e.bytes = e.bytes.saturating_sub(gone.split.bytes[k])
+        e.files = e.files.saturating_sub(gone.split.files[k])
+    }
+    t.categories.retain { e => e.bytes > 0 || e.files > 0 }
+    sort_categories(mut t.categories)
+
+    let before = t.largest.len()
+    let nodes = t.nodes.view_of()
+    t.largest.retain { i => i.to_u64() < nodes.len() && !nodes[i.to_u64()].removed }
+    // The list was full, so files beyond it may now qualify.
+    if t.largest.len() < before && before >= LARGEST { t.largest = top_files(t.nodes) }
+}
+
+/// What a removed file or folder held.
+priv struct Gone {
+    split: Split = Split {}
+    denied: u32 = 0
+    /// SmallFiles nodes: their split isn't in the tree.
+    small: Vec<u32> = []
+}
+
+/// Marks the whole subtree removed (ids stay valid) and adds up what it held per category.
+priv fn mark_removed(mut t: storage.SpaceTree, id: u32, mut gone: Gone) {
+    let stack: Vec<u32> = [id]
+    while (try stack.pop()).ok() is .Some(cur) {
+        let i = cur.to_u64()
+        if i >= t.nodes.len() || t.nodes[i].removed { continue }
+        t.nodes[i].removed = true
+        match t.nodes[i].kind {
+            .Dir => {
+                if t.nodes[i].denied { gone.denied += 1 }
+                for c in t.nodes[i].children { stack.push(c) }
+            }
+            .File => count_in(mut gone.split, kind_of_name(t.nodes[i].name, t.nodes[i].size), t.nodes[i].size, 1)
+            .SmallFiles => gone.small.push(cur)
+        }
+    }
+}
+
+/// Adds the small files to `gone.split`: exactly if `t` is the latest scan, and by estimate otherwise.
+priv fn count_small_files(t: storage.SpaceTree, mut gone: Gone) needs { os.Host } {
+    if gone.small.is_empty() { return }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    with_side { mut side =>
+        let known = side.matches(t)
+        for id in gone.small {
+            let there = if known { find_split(side.small, id) } else { Option<(u64, u64, u64)>.None }
+            if there is .Some((c, from, to)) {
+                for k in side.small.chunks[c][from..to] { count_in(mut gone.split, k.kind(), k.bytes, k.files()) }
+            } else {
+                bytes += t.nodes[id.to_u64()].size
+                files += t.nodes[id.to_u64()].files.to_u64()
+            }
+        }
+    }
+    if bytes != 0 || files != 0 { spread_unknown(t.categories, bytes, files, mut gone.split) }
+}
+
+/// Takes `id` out of its parent, then walks up: subtracts, refreshes "newest modified", and sorts again (the child
+/// on the path shrank).
+priv fn detach(mut t: storage.SpaceTree, id: u32, parent: u32, size: u64, files: u32, dirs: u32) {
+    if parent.to_u64() < t.nodes.len() { t.nodes[parent.to_u64()].children.retain { c => c != id } }
+    let cur = parent
+    let hops: u64 = 0
+    while cur.to_u64() < t.nodes.len() && hops <= t.nodes.len() {
+        let i = cur.to_u64()
+        t.nodes[i].size = t.nodes[i].size.saturating_sub(size)
+        t.nodes[i].files = t.nodes[i].files.saturating_sub(files)
+        t.nodes[i].dirs = t.nodes[i].dirs.saturating_sub(dirs)
+        let kids = std.mem.take(mut t.nodes[i].children)
+        // Nearly sorted: the stable merge sort finishes this in about one pass.
+        if hops > 0 { kids.sort_by { a, b => t.nodes[b.to_u64()].size.cmp(t.nodes[a.to_u64()].size) } }
+        let newest: Option<u64> = .None
+        for c in kids { newest = .Some(std.num.max(newest ?? 0, t.nodes[c.to_u64()].modified)) }
+        t.nodes[i].children = kids
+        if newest is .Some(m) { t.nodes[i].modified = m }
+        hops += 1
+        cur = t.nodes[i].parent
+    }
+}
+
+/// Small files whose category split isn't known (a tree that isn't from the latest scan): spreads their bytes and
+/// counts over the categories in proportion to what those categories still hold once the exactly known part of the
+/// removal (`split`) is taken out. Never takes more than a category has, keeps the totals equal to the tree's, and
+/// is exact whenever the removed folder's small files are all of one remaining kind.
+priv fn spread_unknown(categories: [storage.CategoryTotal], bytes: u64, files: u64, mut split: Split) {
+    let left = Split {}
+    for c in categories {
+        let k = c.category.index()
+        left.bytes[k] = c.bytes.saturating_sub(split.bytes[k])
+        left.files[k] = c.files.saturating_sub(split.files[k])
+    }
+    count_all(mut split, Split { bytes: share_out(left.bytes, bytes), files: share_out(left.files, files) })
+}
+
+/// Splits `amount` in proportion to `weights`; the rounding remainder goes to the heaviest slot, everything to
+/// Other when there is no weight at all.
+priv fn share_out(weights: [u64; 12], amount: u64) -> [u64; 12] {
+    let out: [u64; 12] = [0; 12]
+    let total: u64 = 0
+    let heaviest: u64 = 0
+    for k in 0..NCAT {
+        total += weights[k]
+        if weights[k] >= weights[heaviest] { heaviest = k }
+    }
+    if total == 0 {
+        out[OTHER] = amount
+        return out
+    }
+    let given: u64 = 0
+    for k in 0..NCAT {
+        out[k] = std.sys.telemetry_mul_div(amount, weights[k], total)
+        given += out[k]
+    }
+    out[heaviest] += amount.saturating_sub(given)
+    out
+}

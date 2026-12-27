@@ -1,0 +1,201 @@
+/// Points, sizes and rectangles, in logical points. A port of the parts of egui's `emath` that the app
+/// uses, with the same arithmetic, so everything lands on the same pixels.
+///
+/// The whole `gui` folder is a port of egui 0.33.3 (MIT, see THIRD-PARTY.md), cut down to what this app
+/// needs.
+namespace gui
+
+@derive(Copy, Eq, Show, Default)
+@repr(C)
+pub struct Pos2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+/// A size or a distance.
+@derive(Copy, Eq, Show, Default)
+@repr(C)
+pub struct Vec2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn pos2(x: f32, y: f32) -> Pos2 { Pos2 { x, y } }
+pub fn vec2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+/// `p` moved by (`dx`, `dy`): egui's `p + vec2(dx, dy)`.
+@inline
+pub fn Pos2.add(p: Pos2, dx: f32, dy: f32) -> Pos2 { Pos2 { x: p.x + dx, y: p.y + dy } }
+/// `p + v`
+@inline
+pub fn Pos2.plus(p: Pos2, v: Vec2) -> Pos2 { Pos2 { x: p.x + v.x, y: p.y + v.y } }
+/// `p - v`
+@inline
+pub fn Pos2.minus(p: Pos2, v: Vec2) -> Pos2 { Pos2 { x: p.x - v.x, y: p.y - v.y } }
+/// `p - from`: the way from `from` to `p`.
+@inline
+pub fn Pos2.sub(p: Pos2, from: Pos2) -> Vec2 { Vec2 { x: p.x - from.x, y: p.y - from.y } }
+pub fn Pos2.distance(a: Pos2, b: Pos2) -> f32 { a.sub(b).length() }
+pub fn Pos2.distance_sq(a: Pos2, b: Pos2) -> f32 { a.sub(b).length_sq() }
+pub fn Pos2.lerp(a: Pos2, b: Pos2, t: f32) -> Pos2 { Pos2 { x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) } }
+pub fn Pos2.is_finite(p: Pos2) -> bool { std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+
+/// The unit vector at angle `a` (radians), clockwise from the right.
+/// The way at `a` radians, with C's last bits.
+pub fn angled(a: f32) -> Vec2 needs { os.Crt } { Vec2 { x: os.Crt.cosf(a), y: os.Crt.sinf(a) } }
+
+@inline
+pub fn Vec2.plus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+@inline
+pub fn Vec2.minus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+@inline
+pub fn Vec2.times(a: Vec2, k: f32) -> Vec2 { Vec2 { x: a.x * k, y: a.y * k } }
+@inline
+pub fn Vec2.over(a: Vec2, k: f32) -> Vec2 { Vec2 { x: a.x / k, y: a.y / k } }
+@inline
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+@inline
+pub fn Vec2.length_sq(v: Vec2) -> f32 { v.x * v.x + v.y * v.y }
+@inline
+pub fn Vec2.length(v: Vec2) -> f32 { std.f32.hypot(v.x, v.y) }
+/// Length 1 in the same direction, or zero for a zero vector.
+@inline
+pub fn Vec2.normalized(v: Vec2) -> Vec2 {
+    let len = v.length()
+    if len <= 0.0 { v } else { Vec2 { x: v.x / len, y: v.y / len } }
+}
+/// A quarter turn: 90 degrees counter-clockwise on screen.
+@inline
+pub fn Vec2.rot90(v: Vec2) -> Vec2 { Vec2 { x: v.y, y: -v.x } }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+pub fn Vec2.max_elem(v: Vec2) -> f32 { std.f32.max(v.x, v.y) }
+pub fn Vec2.min_elem(v: Vec2) -> f32 { std.f32.min(v.x, v.y) }
+pub fn Vec2.is_zero(v: Vec2) -> bool { v.x == 0.0 && v.y == 0.0 }
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Rect { pub min: Pos2, pub max: Pos2 }
+
+/// Contains nothing; the start of a `union`.
+pub const NOTHING: Rect = Rect { min: Pos2 { x: std.f32.INFINITY, y: std.f32.INFINITY }, max: Pos2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY } }
+pub const EVERYTHING: Rect = Rect { min: Pos2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }, max: Pos2 { x: std.f32.INFINITY, y: std.f32.INFINITY } }
+pub const ZERO_RECT: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 0.0, y: 0.0 } }
+
+/// `Rect::from_min_max`
+@inline
+pub fn rect(min: Pos2, max: Pos2) -> Rect { Rect { min, max } }
+/// The rectangle from its left, top, right and bottom.
+@inline
+pub fn ltrb(left: f32, top: f32, right: f32, bottom: f32) -> Rect { Rect { min: Pos2 { x: left, y: top }, max: Pos2 { x: right, y: bottom } } }
+/// `Rect::from_min_size`
+@inline
+pub fn rect_at(min: Pos2, w: f32, h: f32) -> Rect { Rect { min, max: Pos2 { x: min.x + w, y: min.y + h } } }
+/// `Rect::from_center_size`
+@inline
+pub fn rect_around(center: Pos2, w: f32, h: f32) -> Rect {
+    let (dx, dy) = (w * 0.5, h * 0.5)
+    Rect { min: Pos2 { x: center.x - dx, y: center.y - dy }, max: Pos2 { x: center.x + dx, y: center.y + dy } }
+}
+
+@inline
+pub fn Rect.left(r: Rect) -> f32 { r.min.x }
+@inline
+pub fn Rect.right(r: Rect) -> f32 { r.max.x }
+@inline
+pub fn Rect.top(r: Rect) -> f32 { r.min.y }
+@inline
+pub fn Rect.bottom(r: Rect) -> f32 { r.max.y }
+@inline
+pub fn Rect.width(r: Rect) -> f32 { r.max.x - r.min.x }
+@inline
+pub fn Rect.height(r: Rect) -> f32 { r.max.y - r.min.y }
+@inline
+pub fn Rect.size(r: Rect) -> Vec2 { Vec2 { x: r.max.x - r.min.x, y: r.max.y - r.min.y } }
+@inline
+pub fn Rect.center(r: Rect) -> Pos2 { Pos2 { x: (r.min.x + r.max.x) / 2.0, y: (r.min.y + r.max.y) / 2.0 } }
+pub fn Rect.left_top(r: Rect) -> Pos2 { r.min }
+pub fn Rect.right_top(r: Rect) -> Pos2 { Pos2 { x: r.max.x, y: r.min.y } }
+pub fn Rect.left_bottom(r: Rect) -> Pos2 { Pos2 { x: r.min.x, y: r.max.y } }
+pub fn Rect.right_bottom(r: Rect) -> Pos2 { r.max }
+pub fn Rect.left_center(r: Rect) -> Pos2 { Pos2 { x: r.min.x, y: r.center().y } }
+pub fn Rect.right_center(r: Rect) -> Pos2 { Pos2 { x: r.max.x, y: r.center().y } }
+pub fn Rect.center_top(r: Rect) -> Pos2 { Pos2 { x: r.center().x, y: r.min.y } }
+pub fn Rect.center_bottom(r: Rect) -> Pos2 { Pos2 { x: r.center().x, y: r.max.y } }
+@inline
+pub fn Rect.expand(r: Rect, by: f32) -> Rect { r.expand2(by, by) }
+@inline
+pub fn Rect.expand2(r: Rect, dx: f32, dy: f32) -> Rect { Rect { min: Pos2 { x: r.min.x - dx, y: r.min.y - dy }, max: Pos2 { x: r.max.x + dx, y: r.max.y + dy } } }
+@inline
+pub fn Rect.shrink(r: Rect, by: f32) -> Rect { r.shrink2(by, by) }
+@inline
+pub fn Rect.shrink2(r: Rect, dx: f32, dy: f32) -> Rect { Rect { min: Pos2 { x: r.min.x + dx, y: r.min.y + dy }, max: Pos2 { x: r.max.x - dx, y: r.max.y - dy } } }
+/// The size stays the same to the last bit, as in emath.
+pub fn Rect.translate(r: Rect, dx: f32, dy: f32) -> Rect { rect_at(r.min.add(dx, dy), r.max.x - r.min.x, r.max.y - r.min.y) }
+@inline
+pub fn Rect.contains(r: Rect, p: Pos2) -> bool { r.min.x <= p.x && p.x <= r.max.x && r.min.y <= p.y && p.y <= r.max.y }
+pub fn Rect.contains_rect(r: Rect, o: Rect) -> bool { r.contains(o.min) && r.contains(o.max) }
+@inline
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool { a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y }
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    Rect { min: Pos2 { x: std.f32.max(a.min.x, b.min.x), y: std.f32.max(a.min.y, b.min.y) }, max: Pos2 { x: std.f32.min(a.max.x, b.max.x), y: std.f32.min(a.max.y, b.max.y) } }
+}
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    Rect { min: Pos2 { x: std.f32.min(a.min.x, b.min.x), y: std.f32.min(a.min.y, b.min.y) }, max: Pos2 { x: std.f32.max(a.max.x, b.max.x), y: std.f32.max(a.max.y, b.max.y) } }
+}
+/// The smallest rectangle around `points`.
+pub fn bounds(points: [Pos2]) -> Rect {
+    let r = NOTHING
+    for p in points { r = r.union(Rect { min: p, max: p }) }
+    r
+}
+@inline
+pub fn Rect.is_positive(r: Rect) -> bool { r.min.x < r.max.x && r.min.y < r.max.y }
+pub fn Rect.is_negative(r: Rect) -> bool { r.max.x < r.min.x || r.max.y < r.min.y }
+/// The point of the rectangle nearest to `p`.
+pub fn Rect.clamp(r: Rect, p: Pos2) -> Pos2 { Pos2 { x: std.f32.min(std.f32.max(p.x, r.min.x), r.max.x), y: std.f32.min(std.f32.max(p.y, r.min.y), r.max.y) } }
+/// Squared distance from `p` to the rectangle, 0 inside. Infinite for an inside-out rectangle.
+pub fn Rect.distance_sq_to_pos(r: Rect, p: Pos2) -> f32 {
+    if r.is_negative() { return std.f32.INFINITY }
+    let dx: f32 = if r.min.x > p.x { r.min.x - p.x } else if p.x > r.max.x { p.x - r.max.x } else { 0.0 }
+    let dy: f32 = if r.min.y > p.y { r.min.y - p.y } else if p.y > r.max.y { p.y - r.max.y } else { 0.0 }
+    dx * dx + dy * dy
+}
+pub fn Rect.with_min_x(r: Rect, x: f32) -> Rect { ltrb(x, r.min.y, r.max.x, r.max.y) }
+pub fn Rect.with_max_x(r: Rect, x: f32) -> Rect { ltrb(r.min.x, r.min.y, x, r.max.y) }
+pub fn Rect.with_min_y(r: Rect, y: f32) -> Rect { ltrb(r.min.x, y, r.max.x, r.max.y) }
+pub fn Rect.with_max_y(r: Rect, y: f32) -> Rect { ltrb(r.min.x, r.min.y, r.max.x, y) }
+
+// Rounding. Sizes and positions snap to 1/32 point (`round_ui`), painting to whole pixels.
+
+@inline
+pub fn round_ui(v: f32) -> f32 { std.f32.round(v * 32.0) * 0.03125 }
+@inline
+pub fn floor_ui(v: f32) -> f32 { std.f32.floor(v * 32.0) * 0.03125 }
+@inline
+pub fn round_to_pixels(v: f32, ppp: f32) -> f32 { std.f32.round(v * ppp) / ppp }
+@inline
+pub fn round_to_pixel_center(v: f32, ppp: f32) -> f32 { (std.f32.round(v * ppp - 0.5) + 0.5) / ppp }
+pub fn Pos2.round_ui(p: Pos2) -> Pos2 { Pos2 { x: round_ui(p.x), y: round_ui(p.y) } }
+pub fn Pos2.round_to_pixels(p: Pos2, ppp: f32) -> Pos2 { Pos2 { x: round_to_pixels(p.x, ppp), y: round_to_pixels(p.y, ppp) } }
+pub fn Vec2.round_ui(v: Vec2) -> Vec2 { Vec2 { x: round_ui(v.x), y: round_ui(v.y) } }
+pub fn Rect.round_ui(r: Rect) -> Rect { Rect { min: r.min.round_ui(), max: r.max.round_ui() } }
+pub fn Rect.round_to_pixels(r: Rect, ppp: f32) -> Rect { Rect { min: r.min.round_to_pixels(ppp), max: r.max.round_to_pixels(ppp) } }
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { (1.0 - t) * a + t * b }
+
+/// Where `x` sits in `a..=b`, moved to `c..=d`, never outside it.
+pub fn remap_clamp(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    if b < a { return remap_clamp(x, b, a, d, c) }
+    if x <= a { c } else if b <= x { d } else {
+        let t = (x - a) / (b - a)
+        if 1.0 <= t { d } else { lerp(c, d, t) }
+    }
+}
+
+/// How a thing is placed at an anchor point. `.LeftCenter` puts the middle of its left edge there.
+@derive(Copy, Eq, Show)
+pub enum Align2 { LeftTop, CenterTop, RightTop, LeftCenter, Center, RightCenter, LeftBottom, CenterBottom, RightBottom }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Align { Min, Center, Max }
+
+/// The rectangle of size `w` x `h` placed at `at`.
+pub fn Align2.anchor(a: Align2, at: Pos2, w: f32, h: f32) -> Rect {
+    let x = match a { .LeftTop | .LeftCenter | .LeftBottom => at.x, .CenterTop | .Center | .CenterBottom => at.x - 0.5 * w, .RightTop | .RightCenter | .RightBottom => at.x - w }
+    let y = match a { .LeftTop | .CenterTop | .RightTop => at.y, .LeftCenter | .Center | .RightCenter => at.y - 0.5 * h, .LeftBottom | .CenterBottom | .RightBottom => at.y - h }
+    rect_at(Pos2 { x, y }, w, h)
+}

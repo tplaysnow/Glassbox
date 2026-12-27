@@ -1,0 +1,15 @@
+namespace demand
+
+test "wanted for a while and never shortened" {
+    let t0 = os.Instant { ns: 1_000 }
+    let d = Demand.new(2)
+    assert !d.any(t0) && d.next_end(t0) is .None
+    d.want(1, 60.0, t0)
+    assert d.any(t0) && d.wants(1, t0) && !d.wants(0, t0)
+    let end = d.next_end(t0)
+    d.want(1, 0.001, t0)
+    assert d.next_end(t0) == end
+    assert d.wants(1, t0.plus(59.9)) && !d.wants(1, t0.plus(60.0)) && !d.any(t0.plus(61.0))
+    d.want(0, 5.0, t0)
+    assert d.next_end(t0) == .Some(t0.plus(5.0)) && d.next_end(t0.plus(6.0)) == end
+}

@@ -1,0 +1,81 @@
+/// Every account Windows knows: the local ones, and those with a logon session we may read. Port of what
+/// sysinfo's `windows/users.rs` lists. Its two DLLs are loaded for the listing and let go again.
+namespace collector
+
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800
+priv const FILTER_NORMAL_ACCOUNT: u64 = 2
+priv const LOGON_NETWORK: u32 = 3
+
+/// SID string -> account name.
+priv fn list_accounts() -> Map<str, str> needs { os.Host } {
+    let out: Map<str, str> = Map.new()
+    let net = os.Kernel.load_library(os.wide("netapi32.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if net != 0 {
+        local_accounts(net, mut out)
+        let _ = os.Kernel.free_library(net)
+    }
+    let secur = os.Kernel.load_library(os.wide("secur32.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if secur != 0 {
+        logged_on_accounts(secur, mut out)
+        let _ = os.Kernel.free_library(secur)
+    }
+    out
+}
+
+/// Adds the account behind `sid` under the name Windows has for it, or `fallback`.
+priv fn add_account(mut out: Map<str, str>, sid: u64, fallback: str) needs { os.Host } {
+    if sid == 0 { return }
+    let .Some(text) = sid_text(sid) else { return }
+    if out.contains(text) { return }
+    out.insert(text.clone(), account_name(sid) ?? fallback.clone())
+}
+
+priv fn local_accounts(dll: u64, mut out: Map<str, str>) needs { os.Host } {
+    let list = os.addr(os.Kernel.proc_address(dll, c"NetUserEnum"))
+    let info = os.addr(os.Kernel.proc_address(dll, c"NetUserGetInfo"))
+    let release = os.addr(os.Kernel.proc_address(dll, c"NetApiBufferFree"))
+    if list == 0 || info == 0 || release == 0 { return }
+    // What the call answers: the buffer's address, how many are in it, how many there are, where to go on.
+    let answer = os.alloc(24)
+    defer os.free(answer)
+    while true {
+        os.store_u64(answer, 0)
+        os.store_u32(answer + 8, 0)
+        let status = os.Call.c8(list, 0, 0, FILTER_NORMAL_ACCOUNT, answer, 0xFFFF_FFFF, answer + 8, answer + 12, answer + 16).to_u32()
+        let names = os.load_u64(answer)
+        if status == 0 || status == os.ERROR_MORE_DATA {
+            for i in 0..os.load_u32(answer + 8).to_u64() {
+                let name = os.load_u64(names + i * 8)
+                if name == 0 { continue }
+                let one = os.alloc(8)
+                // USER_INFO_23: three texts, flags, then the SID.
+                if os.Call.c4(info, 0, name, 23, one).to_u32() == 0 { add_account(mut out, os.load_u64(os.load_u64(one) + 32), os.wide_at(name)) }
+                if os.load_u64(one) != 0 { let _ = os.Call.c1(release, os.load_u64(one)) }
+                os.free(one)
+            }
+        }
+        if names != 0 { let _ = os.Call.c1(release, names) }
+        if status != os.ERROR_MORE_DATA { return }
+    }
+}
+
+priv fn logged_on_accounts(dll: u64, mut out: Map<str, str>) needs { os.Host } {
+    let list = os.addr(os.Kernel.proc_address(dll, c"LsaEnumerateLogonSessions"))
+    let data = os.addr(os.Kernel.proc_address(dll, c"LsaGetLogonSessionData"))
+    let release = os.addr(os.Kernel.proc_address(dll, c"LsaFreeReturnBuffer"))
+    if list == 0 || data == 0 || release == 0 { return }
+    let answer = os.alloc(24)
+    defer os.free(answer)
+    if os.Call.c2(list, answer, answer + 8).to_i32() < 0 { return }
+    let ids = os.load_u64(answer + 8)
+    for i in 0..os.load_u32(answer).to_u64() {
+        os.store_u64(answer + 16, 0)
+        let ok = os.Call.c2(data, ids + i * 8, answer + 16).to_i32() >= 0
+        // SECURITY_LOGON_SESSION_DATA: the user's name (a UNICODE_STRING) at 16, how they logged on at 64, their SID at 72.
+        let at = os.load_u64(answer + 16)
+        if at == 0 { continue }
+        if ok && os.load_u32(at + 64) != LOGON_NETWORK { add_account(mut out, os.load_u64(at + 72), text_at(os.load_u64(at + 24), os.load_u16(at + 16).to_u64() / 2)) }
+        let _ = os.Call.c1(release, at)
+    }
+    if ids != 0 { let _ = os.Call.c1(release, ids) }
+}

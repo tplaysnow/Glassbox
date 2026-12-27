@@ -1,0 +1,48 @@
+namespace net
+
+fn ip(a: u8, b: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([a, b, 1, 1]) }
+
+fn named(f: (mut Device) -> () from {}) -> Device {
+    let d = Device { ip: std.sys.Ipv4Addr.from_octets([192, 168, 1, 20]) }
+    f(mut d)
+    d
+}
+
+test "a device takes the best name it has" {
+    assert named({ mut _d => () }).display_name() == "192.168.1.20"
+    let d = Device { vendor: .Some("Acme") }
+    assert d.display_name() == "Acme device"
+    d.remembered = .Some("Old name")
+    assert d.display_name() == "Old name"
+    d.hostname = .Some("printer.lan")
+    assert d.display_name() == "printer"
+    d.hostname = .Some("10.0.0.7")
+    assert d.discovered_name() is .None
+    d.netbios = .Some("DESK")
+    d.upnp = .Some(UpnpInfo { friendly_name: .Some(" Living Room TV ") })
+    assert d.display_name() == "Living Room TV"
+    d.mdns = .Some("Office-Mac.local.")
+    assert d.display_name() == "Office-Mac"
+    d.is_self = true
+    assert d.display_name() == "DESK"
+    d.custom_name = .Some("Mine")
+    assert d.display_name() == "Mine"
+    d.custom_name = .Some("  .local")
+    assert d.display_name() == "DESK"
+    // White space of other scripts is no name either.
+    d.custom_name = .Some("\u{3000}")
+    assert d.display_name() == "DESK"
+    d.custom_name = .Some("\u{a0}Mine.local.\u{2003}")
+    assert d.display_name() == "Mine"
+}
+
+test "addresses and histories" {
+    assert is_private(ip(10, 0)) && is_private(ip(172, 16)) && is_private(ip(172, 31)) && is_private(ip(192, 168))
+    assert !is_private(ip(172, 32)) && !is_private(ip(8, 8)) && is_link_local(ip(169, 254)) && is_loopback(ip(127, 0))
+    assert mac_str([0xAA, 0, 1, 0x0B, 0xCC, 0xFF]) == "AA:00:01:0B:CC:FF" && mac_is_random([2, 0, 0, 0, 0, 0]) && !mac_is_random([1, 0, 0, 0, 0, 0])
+    let h: Vec<f32> = []
+    for i in 0..100u64 { push_hist(mut h, i.to_f32()) }
+    assert h.len() == NET_HIST && h[0] == 10.0 && h[89] == 99.0
+    let a = Adapter { ipv4: [(ip(169, 254), 16), (ip(10, 1), 8)], gateways: [.V4(std.sys.Ipv4Addr.UNSPECIFIED), .V4(ip(10, 0))] }
+    assert a.first_ipv4() == .Some((ip(10, 1), 8)) && a.gateway_v4() == .Some(ip(10, 0))
+}

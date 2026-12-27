@@ -1,0 +1,308 @@
+/// `Ui`: everything that draws gets this one object. It is egui's `Context`, `Ui`, `Painter`, `Memory` and
+/// `InputState` in one. Port of egui's context.rs, and of memory/mod.rs where it isn't in a file of its own.
+///
+/// A frame is `begin_frame`, then the app draws, then `end_frame`. Everything the app sees of the mouse is
+/// worked out in `begin_frame` from where the widgets were in the frame before.
+namespace gui
+
+/// When the next frame is due. In whole nanoseconds, like Rust's `Duration`, because small differences
+/// decide between "in two frames" and "right away".
+priv struct Repaint {
+    /// Until the next frame; `NEVER` if nothing asks for one.
+    delay: u64 = NEVER
+    /// Frames that will certainly follow. One at the start: egui draws a second frame to settle.
+    more: u32 = 1
+    /// This frame was asked for right after the one before, so time went on normally between them.
+    was_immediate: bool = false
+}
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The paint of one layer in one frame.
+/// `lent`: the last frame was given its buffers (`Ui.take_back`).
+priv struct Layer { id: LayerId, mesh: Mesh = Mesh {}, calls: Vec<DrawCall> = [], used: bool = true, lent: bool = false }
+
+/// Where painting and widgets go: what a region changes and its end puts back.
+@derive(Copy)
+priv struct Saved { clip: Rect, fade: f32, spacing: Vec2, enabled: bool, hidden: bool, at: u64, place: Place }
+
+pub struct Ui {
+    // ---- The window and the clock.
+    /// Seconds since the program started, at the beginning of this frame. The only clock for drawing.
+    pub time: f64 = 0.0
+    /// Seconds since the last frame, or the usual time between frames after a pause (`stable_dt`).
+    pub dt: f32 = 0.016666668
+    /// Counts the frames. Remember it to do something once per frame (`cumulative_pass_nr`).
+    pub frame_nr: u64 = 0
+    /// The expected time between frames (`predicted_dt`).
+    pub frame_dt: f32 = 0.016666668
+    /// The window's inside, from (0, 0) (`content_rect`, `screen_rect`).
+    pub screen: Rect = ZERO_RECT
+    /// Physical pixels per point.
+    pub ppp: f32 = 1.0
+    /// Ctrl + and Ctrl - change it. The window backend multiplies the screen's own scale with it.
+    pub zoom: f32 = 1.0
+    /// Just zoomed: how much larger or smaller the window is now, in points.
+    priv rescale: Option<f32> = .None
+    pub mods: Mods = Mods {}
+    pub focused: bool = true
+    pub minimized: bool = false
+    pub maximized: bool = false
+
+    // ---- What the user did.
+    pub pointer: Pointer = Pointer {}
+    /// This frame's events. `consume_key` takes keys out.
+    pub events: Vec<Event> = []
+    /// How far the wheel turned, in points.
+    pub raw_scroll: Vec2 = Vec2 {}
+    /// The same, spread over several frames. A scroll area that uses it sets it to zero.
+    pub scroll: Vec2 = Vec2 {}
+
+    // ---- Where painting goes. Change these, and put them back.
+    pub clip: Rect = ZERO_RECT
+    /// Opacity of everything that is painted: 1 is solid.
+    pub fade: f32 = 1.0
+    /// Space between things that `allocate` places (`item_spacing`).
+    pub spacing: Vec2 = Vec2 { x: 8.0, y: 3.0 }
+
+    /// How strong glows and lights are: the user's Glow and Lighting settings.
+    pub glow: f32 = 1.0
+    pub shine: f32 = 1.0
+
+    pub fonts: Fonts
+    /// Scratch space, so that shapes and texts don't allocate every frame.
+    priv points: Vec<Pos2> = []
+    priv words: Job = Job { sections: [Section { from: 0, to: 0, font: TIP_FONT, color: CLEAR }] }
+    priv tess: Tess = Tess {}
+    priv layers: Vec<Layer> = []
+    /// The current layer.
+    priv at: u64 = 0
+    priv enabled: bool = true
+    /// Nothing is painted: the first frame of an area only measures.
+    priv hidden: bool = false
+    priv place: Place = Place {}
+    priv saved: Vec<Saved> = []
+    priv mesh_start: MeshStart = MeshStart {}
+
+    // ---- Memory from frame to frame.
+    priv widgets: Widgets = Widgets {}
+    priv before: Widgets = Widgets {}
+    priv hits: Hits = Hits {}
+    priv act: Interaction = Interaction {}
+    priv pressed: Pressed = Pressed {}
+    priv focus: Focus = Focus {}
+    priv keys_down: Vec<Key> = []
+    priv wheel: Wheel = Wheel {}
+    priv areas: Areas = Areas {}
+    priv open_areas: Vec<OpenArea> = []
+    priv scrolls: std.Map<Id, ScrollState> = std.Map.new()
+    priv open_scrolls: Vec<OpenScroll> = []
+    priv scroll_to: [Option<ScrollTarget>; 2] = [.None; 2]
+    priv tips: Tips = Tips {}
+    priv switches: std.Map<Id, SwitchAnim> = std.Map.new()
+    priv values: std.Map<Id, ValueAnim> = std.Map.new()
+    priv numbers: std.Map<Id, f64> = std.Map.new()
+    priv pairs: std.Map<Id, (f32, f32)> = std.Map.new()
+    priv fields: std.Map<Id, FieldState> = std.Map.new()
+
+    // ---- What the window has to do.
+    priv repaint: Repaint = Repaint {}
+    priv cursor: Cursor = .Default
+    priv copied: Option<str> = .None
+    priv commands: Vec<WindowCommand> = []
+    priv screenshots: Vec<u64> = []
+    priv pictures: Vec<TextureUpdate> = []
+    priv picture_count: u32 = 0
+    /// Begins without their end, or the other way round. Tests check that this stays 0.
+    pub unbalanced: u64 = 0
+}
+
+pub fn Ui.new() -> Ui needs { os.Host } { Ui { fonts: Fonts.new() } }
+
+/// The same for a graphics card that takes textures of up to `side` pixels a side (`Window.max_texture_side`).
+pub fn Ui.for_textures(side: u32) -> Ui needs { os.Host } { Ui { fonts: Fonts.with_atlas(std.num.min(side.to_u64(), ATLAS_WIDTH)) } }
+
+/// Starts a frame. Takes the events out of `input` and leaves an empty list, so its buffer is used again.
+pub fn Ui.begin_frame(mut ui: Ui, mut input: Input) {
+    // As if the `Waker` had called `request_repaint` before this frame: it gets a second one too, in which hovers catch up.
+    if input.woken { ui.request_repaint() }
+    ui.frame_nr += 1
+    ui.repaint.was_immediate = ui.repaint.delay == 0
+    ui.repaint.delay = NEVER
+    if ui.repaint.more > 0 { ui.repaint.delay = 0; ui.repaint.more -= 1 }
+
+    focus_begin(mut ui.focus, input.events)
+    read_input(mut ui, mut input)
+    std.mem.swap(mut ui.before, mut ui.widgets)
+    widgets_clear(mut ui.widgets)
+    if ui.pointer.interact_pos is .Some(pos) { hit_test(mut ui.hits, ui.before, ui.areas, pos) } else { ui.hits = Hits {} }
+    let escape = ui.key_pressed(.Escape)
+    interact_with(mut ui.act, mut ui.pressed, ui.before, ui.hits, ui.pointer, escape)
+    areas_set(mut ui.areas, background(), AreaState { at: .Some(ui.screen.min), size: .Some(ui.screen.size()) })
+    ui.fonts.begin_frame(ui.ppp)
+    ui.tess.begin_frame(ui.ppp)
+    if input_wants_repaint(ui) { ui.request_repaint() }
+
+    // The window itself (egui's `CentralPanel` without a frame).
+    ui.at = layer_index(mut ui.layers, background())
+    let inside = ui.screen.round_ui()
+    ui.place = placed(id("window"), id("window").with("contents"), inside, false)
+    ui.clip = inside
+    ui.fade = 1.0
+    ui.spacing = SPACING
+    ui.enabled = true
+    ui.hidden = false
+    ui.scroll_to = [.None; 2]
+    tips_begin(mut ui.tips)
+    ui.expand_to(inside)
+}
+
+/// Ends the frame: `frame` gets the triangles, `out` what the window has to do. Both keep their buffers.
+pub fn Ui.end_frame(mut ui: Ui, mut frame: Frame, mut out: Output) {
+    while ui.saved.len() > 0 { ui.unbalanced += 1; ui.end_region() }
+    ui.open_areas.clear()
+    ui.open_scrolls.clear()
+    remember_region(mut ui)
+    zoom_with_keys(mut ui)
+    areas_end(mut ui.areas)
+    focus_end(mut ui.focus, ui.widgets, ui.before)
+    collect(mut ui, mut frame)
+
+    out.cursor = ui.cursor
+    ui.cursor = .Default
+    out.copied = ui.copied.clone()
+    ui.copied = .None
+    std.mem.swap(mut out.commands, mut ui.commands)
+    ui.commands.clear()
+    std.mem.swap(mut out.screenshots, mut ui.screenshots)
+    ui.screenshots.clear()
+    std.mem.swap(mut out.textures, mut ui.pictures)
+    ui.pictures.clear()
+    ui.fonts.take_updates(mut out.textures)
+    out.repaint_after = if ui.repaint.delay == NEVER { std.f64.INFINITY } else { ui.repaint.delay.to_f64() / 1.0e9 }
+}
+
+// ------------------------------------------------------------------ layers
+
+/// The place of layer `id` in `layers`. A new one takes over the buffers of one that isn't used any more.
+priv fn layer_index(mut layers: Vec<Layer>, id: LayerId) -> u64 {
+    let free: Option<u64> = .None
+    for i in 0..layers.len() {
+        if layers[i].id == id {
+            if !layers[i].used { layer_open(mut layers[i], id) }
+            return i
+        }
+        if !layers[i].used && free is .None { free = .Some(i) }
+    }
+    if free is .Some(i) { layer_open(mut layers[i], id); return i }
+    layers.push(Layer { id })
+    layers.len() - 1
+}
+
+priv fn layer_open(mut l: Layer, id: LayerId) {
+    l.id = id
+    l.used = true
+    l.mesh.clear()
+    l.calls.clear()
+}
+
+/// Joins the layers from the back to the front.
+priv fn collect(mut ui: Ui, mut frame: Frame) {
+    frame.vertices.clear()
+    frame.indices.clear()
+    frame.calls.clear()
+    for order in [Order.Background, .Middle, .Foreground, .Tooltip] {
+        for id in ui.areas.order {
+            if id.order != order { continue }
+            for i in 0..ui.layers.len() { if ui.layers[i].used && ui.layers[i].id == id { collect_layer(mut ui.layers[i], mut frame) } }
+        }
+        // Layers that are only painted on have no area.
+        for i in 0..ui.layers.len() { if ui.layers[i].used && ui.layers[i].id.order == order { collect_layer(mut ui.layers[i], mut frame) } }
+    }
+    frame.calls.retain { c => c.count > 0 }
+}
+
+priv fn collect_layer(mut l: Layer, mut frame: Frame) {
+    l.used = false
+    let end = l.mesh.indices.len().to_u32()
+    let first = frame.indices.len().to_u32()
+    for i in 0..l.calls.len() {
+        let c = l.calls[i]
+        let next = if i + 1 < l.calls.len() { l.calls[i + 1].first } else { end }
+        let count = next - c.first
+        let n = frame.calls.len()
+        if n > 0 && frame.calls[n - 1].clip == c.clip && frame.calls[n - 1].texture == c.texture { frame.calls[n - 1].count += count } else {
+            frame.calls.push(DrawCall { clip: c.clip, texture: c.texture, first: first + c.first, count })
+        }
+    }
+    if frame.vertices.len() == 0 {
+        // The first layer is nearly everything: hand over its buffers instead of copying.
+        std.mem.swap(mut frame.vertices, mut l.mesh.vertices)
+        std.mem.swap(mut frame.indices, mut l.mesh.indices)
+        l.lent = true
+        return
+    }
+    let shift = frame.vertices.len().to_u32()
+    frame.vertices.append_copy(l.mesh.vertices)
+    frame.indices.reserve(l.mesh.indices.len())
+    for i in l.mesh.indices { frame.indices.push(i + shift) }
+}
+
+/// Takes back the buffers of a frame that has been shown: the layer that lent them goes on with them. Otherwise two sets
+/// would take turns, and both would grow to a frame's size.
+pub fn Ui.take_back(mut ui: Ui, mut frame: Frame) {
+    for l in mut ui.layers {
+        if !l.lent { continue }
+        l.lent = false
+        std.mem.swap(mut frame.vertices, mut l.mesh.vertices)
+        std.mem.swap(mut frame.indices, mut l.mesh.indices)
+        return
+    }
+}
+
+/// Something was painted on this layer in this frame.
+pub fn Ui.paints_on(ui: Ui, order: Order, id: Id) -> bool { ui.layers.any { l => l.used && l.id == (LayerId { order, id }) && l.mesh.indices.len() > 0 } }
+
+// ------------------------------------------------------------------ the next frame
+
+priv fn ask_after(mut r: Repaint, frame_dt: f32, ns: u64) {
+    // egui's rule: a request for right now also gets a second frame, to show what the first one changed.
+    if ns == 0 { r.more = 1 }
+    // The frame itself takes time too, so begin a frame early.
+    let wait = ns.saturating_sub(nanos(frame_dt))
+    if wait < r.delay { r.delay = wait }
+}
+
+priv fn nanos(secs: f32) -> u64 { std.f64.round(secs.to_f64() * 1.0e9).to_u64() }
+
+/// Draw again right after this frame. Without this and with no input nothing is drawn any more.
+pub fn Ui.request_repaint(mut ui: Ui) { ask_after(mut ui.repaint, ui.frame_dt, 0) }
+
+/// Draw again in `secs` seconds at the latest.
+pub fn Ui.request_repaint_after(mut ui: Ui, secs: f64) {
+    if secs >= 0.0 && secs < 1.0e9 { ask_after(mut ui.repaint, ui.frame_dt, std.f64.round(secs * 1.0e9).to_u64()) }
+}
+
+// ------------------------------------------------------------------ the window
+
+/// The mouse pointer for this frame. The last one wins.
+pub fn Ui.set_cursor(mut ui: Ui, c: Cursor) { ui.cursor = c }
+/// Puts `text` on the clipboard.
+pub fn Ui.copy_text(mut ui: Ui, text: str) { ui.copied = .Some(text.clone()) }
+/// Asks the window to do something after this frame (`send_viewport_cmd`).
+pub fn Ui.command(mut ui: Ui, c: WindowCommand) { ui.commands.push(c) }
+/// Asks for a picture of this frame. The window backend hands it over with the same `tag`.
+pub fn Ui.request_screenshot(mut ui: Ui, tag: u64) { ui.screenshots.push(tag) }
+
+/// Ctrl + and Ctrl - make everything larger and smaller, Ctrl 0 puts it back.
+priv fn zoom_with_keys(mut ui: Ui) {
+    let ctrl = Mods { ctrl: true }
+    let zoom = ui.zoom
+    if ui.consume_key(ctrl, .Char('0')) { zoom = 1.0 } else {
+        let plus = ui.consume_key(ctrl, .Char('+'))
+        if plus || ui.consume_key(ctrl, .Char('=')) { zoom = zoom_step(zoom, 0.1) }
+        if ui.consume_key(ctrl, .Char('-')) { zoom = zoom_step(zoom, -0.1) }
+    }
+    if zoom != ui.zoom { ui.rescale = .Some(ui.zoom / zoom); ui.zoom = zoom; ui.request_repaint() }
+}
+
+priv fn zoom_step(zoom: f32, by: f32) -> f32 { std.f32.round(std.f32.clamp(zoom + by, 0.2, 5.0) * 10.0) / 10.0 }

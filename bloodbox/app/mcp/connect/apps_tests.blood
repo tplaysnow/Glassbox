@@ -1,0 +1,342 @@
+/// Port of the tests of `src/mcp/connect/apps.rs`.
+namespace mcp.connect.apps
+
+/// Paths of a Bloodbox.exe that are easy to get wrong.
+pub const ODD_PATHS: [str; 9] = [
+    r"C:\Users\alex\Desktop\Bloodbox.exe"
+    r"C:\Program Files (x86)\Glass & Box\Bloodbox.exe"
+    r"D:\it's 100% [new] {x}\Bloodbox.exe"
+    r"C:\Users\Zoë\Überblick\日本語 😀\Bloodbox.exe"
+    r"C:\a%PATH%b\%1\bang!x!\caret^\Bloodbox.exe"
+    r"C:\new\table\xray\u0041\Bloodbox.exe"
+    r"C:\semi;colon, comma=equals+plus~tick`$at@hash#\Bloodbox.exe"
+    r"\\nas\apps\Bloodbox (2).exe"
+    r"C:\'''\''\Bloodbox.exe"
+]
+
+priv fn app(id: str) -> App { APPS[index_of(id) ?? 99] }
+priv fn tree(t: str) -> mcp.json.Json {
+    let r: Option<mcp.json.Json> = try mcp.connect.jsonc.tree(t)
+    assert r is .Some(_)
+    r ?? .Null
+}
+priv fn does(t: str) -> Seen { Seen.of(tree(t)) }
+
+test "what entries do" {
+    assert does(r#"{"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]}"#) == .Program(r"C:\Apps\Bloodbox.exe")
+    assert does(r#"{"type": "local", "command": ["C:/Apps/bloodbox (1).exe", "--mcp"], "enabled": false}"#) == .Program("C:/Apps/bloodbox (1).exe")
+    // Renamed, started by another program, all in one string, without its argument.
+    assert does(r#"{"command": "D:\\tools\\tm.exe", "args": ["--mcp"]}"#) == .Program(r"D:\tools\tm.exe")
+    assert does(r#"{"command": "cmd", "args": ["/c", "C:\\Bloodbox.exe", "--mcp"]}"#) == .Program(r"C:\Bloodbox.exe")
+    assert does(r#"{"command": "C:\\Bloodbox.exe --mcp"}"#) == .Program(r"C:\Bloodbox.exe --mcp")
+    assert does(r#"{"command": "bloodbox"}"#) == .Program("bloodbox")
+    // By address.
+    for (url, port) in [("http://127.0.0.1:4527/mcp", 4527u16), ("http://localhost:4527", 4527u16), ("http://[::1]:80/mcp?x", 80u16), ("http://127.0.0.1/mcp", 80u16)] {
+        assert does("{\"type\": \"http\", \"url\": \"$url\"}") == .Port(port)
+    }
+    assert does(r#"{"httpUrl": "http://127.0.0.1:4528/mcp"}"#) == .Port(4528)
+    // Somebody else's.
+    for t in [r#"{"command": "npx", "args": ["-y", "some-bloodbox-server"]}"#, r#"{"url": "https://bloodbox.example.com/mcp"}"#, r#"{"url": "http://127.0.0.1.example.com:4527/"}"#, r#"{"command": ["docker", "run", "x"]}"#] {
+        assert does(t) == .Other
+    }
+    for t in ["{}", "null", "1", "[]", r#"{"enabled": false}"#, r#"{"command": 1}"#, r#"{"command": []}"#] { assert does(t) == .Nothing }
+}
+
+/// What `mend` changes, as `key=value`; "-" if it can't be mended.
+priv fn mended(old: mcp.json.Json, new: mcp.json.Json) -> str {
+    let .Some(changes) = mend(old, new) else { return "-" }
+    std.text.join(["${c.key}=${c.value.text()}" for c in changes], " ")
+}
+
+test "mending keeps what the user added" {
+    let new = usual_entry(r"C:\New\Bloodbox.exe")
+    let exe = r#"command="C:\\New\\Bloodbox.exe""#
+    assert mended(tree(r#"{"command": "C:\\New\\Bloodbox.exe", "args": ["--mcp"], "timeout": 5}"#), new) == ""
+    assert mended(tree(r#"{"command": "C:\\Old\\Bloodbox.exe", "args": ["--mcp", "-v"], "timeout": 5}"#), new) == exe
+    assert mended(tree(r#"{"type": "stdio", "command": "C:\\Old\\Bloodbox.exe --mcp"}"#), new) == "$exe args=[\"--mcp\"]"
+    for t in [r#"{"url": "http://127.0.0.1:1/mcp"}"#, r#"{"type": "http", "command": "x"}"#, r#"{"command": "cmd", "args": ["/c", "Bloodbox.exe", "--mcp"]}"#, r#"{"command": ["Bloodbox.exe", "--mcp"]}"#, "{}", "null", r#"{"type": 1, "command": "x"}"#] {
+        assert mended(tree(t), new) == "-"
+    }
+    let list = tree(r#"{"command": ["C:\\New\\Bloodbox.exe", "--mcp"]}"#)
+    assert mended(tree(r#"{"command": ["old", "--mcp", "-v"]}"#), list) == r#"command=["C:\\New\\Bloodbox.exe","--mcp","-v"]"#
+    assert mended(tree(r#"{"command": ["old"]}"#), list) == r#"command=["C:\\New\\Bloodbox.exe","--mcp"]"#
+    assert mended(tree(r#"{"command": ["C:\\New\\Bloodbox.exe", "--mcp"]}"#), list) == ""
+    assert mended(tree(r#"{"command": []}"#), list) == "-"
+    assert mended(tree(r#"{"command": "old"}"#), list) == "-"
+}
+
+/// Paths as people have them, in every language a path has to be written in.
+test "odd paths survive" {
+    for path in ODD_PATHS {
+        for app in APPS {
+            let spot = match app.id {
+                "codex" => Spot { file: "config.toml", lists: .Codex }
+                "opencode" => Spot { file: "opencode.json", lists: .OpenCode }
+                _ => Spot { file: "mcp.json" }
+            }
+            let text = spot.with("", app, path)? ?? "-"
+            assert (spot.seen(text)?) == .Program(path.clone())
+            // The second time there is nothing to do.
+            assert (spot.with(text, app, path)?) == .None
+            // From one odd path to the next, in place.
+            let moved = spot.with(text, app, r"C:\Bloodbox.exe")? ?? "-"
+            assert (spot.seen(moved)?) == .Program(r"C:\Bloodbox.exe")
+            let back = spot.with(moved, app, path)? ?? "-"
+            assert (spot.seen(back)?) == .Program(path.clone())
+        }
+        let link = install_link(path)
+        for i in 0..link.len() {
+            let b = link.byte(i)
+            assert b < 0x80 && b != ' ' && b != '"' && b != '\\' && b != '&'
+        }
+    }
+    assert install_link(r"C:\path\to\Bloodbox.exe") ==
+        "vscode:mcp/install?%7B%22name%22%3A%22bloodbox%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22C%3A%5C%5Cpath%5C%5Cto%5C%5CBloodbox.exe%22%2C%22args%22%3A%5B%22--mcp%22%5D%7D"
+    assert usual(r"\\?\C:\Apps\Bloodbox.exe") == r"C:\Apps\Bloodbox.exe"
+    assert usual(r"\\?\UNC\nas\apps\Bloodbox.exe") == r"\\nas\apps\Bloodbox.exe"
+    assert usual(r"\\?\Volume{1}\Bloodbox.exe") == r"\\?\Volume{1}\Bloodbox.exe"
+    assert usual(r"C:\é.exe") == r"C:\é.exe"
+}
+
+test "opencode has two forms" {
+    let spot = Spot { file: "opencode.jsonc", lists: .OpenCode }
+    let app = app("opencode")
+    let exe = r"C:\Apps\Bloodbox.exe"
+    let entry = r#"{"type":"local","command":["C:\\Apps\\Bloodbox.exe","--mcp"]}"#
+    for (text, list) in [
+        (r#"{"mcp": {"servers": {}}}"#, "mcp.servers")
+        (r#"{"mcp": {"timeout": 5, "servers": {"a": {"type": "local", "command": ["a"]}}}}"#, "mcp.servers")
+        (r#"{"$schema": "https://opencode.ai/config.json"}"#, "mcp")
+        (r#"{"mcp": {}}"#, "mcp")
+        (r#"{"mcp": null}"#, "mcp")
+        (r#"{"mcp": {"a": {"type": "local", "command": ["a"]}}}"#, "mcp")
+        // A version 1 server that is called "servers".
+        (r#"{"mcp": {"servers": {"type": "local", "command": ["a"]}}}"#, "mcp")
+    ] {
+        let new = spot.with(text, app, exe)? ?? "-"
+        assert (spot.seen(new)?) == .Program(exe.clone())
+        let gone = spot.without(new)? ?? "bloodbox"
+        assert !gone.contains("bloodbox")
+        let is_in = "-"
+        for l in ["mcp.servers", "mcp"] {
+            let path = std.text.split(l, ".")
+            path.push("bloodbox")
+            if is_in == "-" && mcp.connect.jsonc.get(new, path)? is .Some(e) && e.text() == entry { is_in = l.clone() }
+        }
+        assert is_in == list
+    }
+    // It moved while in the old form: mended where it is. Taken out of both.
+    let both = r#"{"mcp": {"bloodbox": {"type": "local", "command": ["C:\\Old\\Bloodbox.exe", "--mcp"]}, "servers": {}}}"#
+    assert (spot.with(both, app, exe)?) == .Some(std.text.replace(both, "Old", "Apps"))
+    let both = r#"{"mcp": {"bloodbox": {"command": ["bloodbox"]}, "servers": {"bloodbox": {"command": ["bloodbox"]}, "b": 1}}}"#
+    assert (spot.without(both)?) == .Some(r#"{"mcp": {"servers": {"b": 1}}}"#)
+    assert (try spot.with(r#"{"mcp": []}"#, app, exe)) == .Err(.Shape)
+}
+
+test "leaves other peoples entries alone" {
+    for (file, lists, text) in [
+        ("mcp.json", Lists.Usual, r#"{"mcpServers": {"bloodbox": {"command": "npx", "args": ["bloodbox-photos"]}}}"#)
+        ("config.toml", Lists.Codex, "[mcp_servers.bloodbox]\ncommand = \"npx\"\n")
+    ] {
+        let spot = Spot { file: file.clone(), lists }
+        assert (try spot.with(text, app("codex"), r"C:\Bloodbox.exe")) == .Err(.Taken)
+        assert (spot.without(text)?) == .None
+    }
+}
+
+/// Bloodbox and Glassbox are two programs: setting up one, or removing it, leaves the other's entry as it is.
+/// (Not in the Rust tests.)
+test "glassbox and bloodbox side by side" {
+    let exe = r"C:\Apps\Bloodbox.exe"
+    let theirs = r"C:\Apps\Glassbox.exe"
+    for app in APPS {
+        for (lists, text) in [
+            (Lists.Usual, "// é\r\n{\r\n\t\"mcpServers\": {\r\n\t\t\"glassbox\": { \"command\": \"C:\\\\Apps\\\\Glassbox.exe\", \"args\": [\"--mcp\"] }, // x\r\n\t},\r\n}\r\n")
+            (Lists.VsCode, "{\n  \"servers\": {\n    \"glassbox\": {\"type\": \"stdio\", \"command\": \"glassbox\", \"args\": [\"--mcp\"]}\n  }\n}")
+            (Lists.OpenCode, "{\n  \"mcp\": {\n    \"glassbox\": {\"type\": \"local\", \"command\": [\"C:\\\\Apps\\\\Glassbox.exe\", \"--mcp\"]}\n  }\n}\n")
+            (Lists.OpenCode, "{\n  \"mcp\": {\n    \"servers\": {\n      \"glassbox\": {\"command\": [\"glassbox.exe\"]}\n    }\n  }\n}\n")
+            (Lists.Codex, "[mcp_servers.glassbox] # theirs\ncommand = 'C:\\Apps\\Glassbox.exe'\nargs = [\"--mcp\"]\n[mcp_servers.glassbox.env]\nA = \"b\"\n")
+            (Lists.Codex, "mcp_servers.glassbox = { command = \"glassbox\" }\n")
+        ] {
+            let spot = Spot { file: "x", lists }
+            // Theirs isn't ours: there is nothing to see, and nothing to take away.
+            assert (spot.seen(text)?) == .Nothing && !(spot.has(text)?)
+            assert (spot.without(text)?) == .None
+            let r = try spot.with(text, app, exe)
+            let .Ok(.Some(new)) = r else { assert r == .Err(.Shape); continue }
+            assert (spot.seen(new)?) == .Program(exe.clone())
+            for part in std.text.split(text, "\n") { assert new.contains(part.trim()) }
+            assert (spot.without(new)?) == .Some(text.clone())
+        }
+    }
+    assert !is_ours(theirs) && !is_ours("glassbox") && !is_ours("glassbox (2).exe") && is_ours(exe)
+    for word in claude_add(exe) { assert !word.contains("glassbox") }
+    for word in claude_remove() { assert !word.contains("glassbox") }
+    // A Bloodbox.exe under Glassbox's name is Glassbox's business.
+    let odd = r#"{"mcpServers": {"glassbox": {"command": "C:\\Bloodbox.exe", "args": ["--mcp"]}}}"#
+    assert (Spot { file: "x" }.without(odd)?) == .None
+}
+
+test "replaces entries of another kind" {
+    let app = app("codex")
+    let spot = Spot { file: "config.toml", lists: .Codex }
+    // Codex doesn't start with an address and a program in one entry, so nothing of the old one may stay.
+    let text = "a = 1\n\n[mcp_servers.bloodbox]\nurl = \"http://127.0.0.1:1/mcp\"\n\n[mcp_servers.bloodbox.http_headers]\nAuthorization = \"Bearer x\"\n"
+    assert (spot.with(text, app, r"C:\Bloodbox.exe")?) == .Some("a = 1\n\n[mcp_servers.bloodbox]\ncommand = 'C:\\Bloodbox.exe'\nargs = [\"--mcp\"]\n")
+    // Moved: only the path changes.
+    let text = "[mcp_servers.bloodbox] # x\ncommand = 'C:\\Old\\Bloodbox.exe'\nargs = [\"--mcp\"]\ntool_timeout_sec = 90\n[mcp_servers.bloodbox.tools.end_process]\napproval_mode = \"approve\"\n"
+    assert (spot.with(text, app, r"C:\Bloodbox.exe")?) == .Some(std.text.replace(text, r"C:\Old\", r"C:\"))
+}
+
+/// The settings files of an app, from `home` on, with / and a blank between them. "-" if the app isn't here.
+priv fn files(p: Places, id: str) -> str needs { os.Host } {
+    let .Some(all) = spots(app(id), p) { n => p.program(n) } else { return "-" }
+    std.text.join([std.text.replace(util.after(s.file, "${p.home}\\") ?? "elsewhere", "\\", "/") for s in all], " ")
+}
+
+test "finds the apps that are here" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = mcp.connect.scratch("connect-here")
+        let p = Places.inside(home)
+        for app in APPS { assert files(p, app.id) == "-" }
+        mcp.connect.write("$home\\bin\\claude.cmd", "")
+        for d in [r"AppData\Roaming\Claude", ".codex", r".config\opencode", ".lmstudio", ".cursor", r"AppData\Roaming\Code\User", r"AppData\Roaming\devin", ".gemini"] { mcp.connect.mkdir("$home\\$d") }
+        for (id, want) in [
+            ("claude-code", ".claude.json")
+            ("claude-desktop", "AppData/Roaming/Claude/claude_desktop_config.json")
+            ("codex", ".codex/config.toml")
+            ("opencode", ".config/opencode/opencode.json")
+            ("lm-studio", ".lmstudio/mcp.json")
+            ("cursor", ".cursor/mcp.json")
+            ("vscode", ".copilot/mcp-config.json AppData/Roaming/Code/User/mcp.json")
+            ("devin", "AppData/Roaming/devin/mcp_config.json")
+            ("gemini", ".gemini/settings.json")
+        ] { assert files(p, id) == want }
+        mcp.connect.clean(home)
+    } }
+}
+
+test "finds the file in use" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = mcp.connect.scratch("connect-files")
+        let p = Places.inside(home)
+        let hours = 3600.0
+
+        // Claude: an empty new folder doesn't win over the one of the Store version.
+        mcp.connect.mkdir("$home/AppData/Local/Claude-Data")
+        assert files(p, "claude-desktop") == "AppData/Local/Claude-Data/claude_desktop_config.json"
+        mcp.connect.mkdir("$home/AppData/Local/Packages/Claude_abc/LocalCache/Roaming/Claude")
+        mcp.connect.mkdir("$home/AppData/Local/Packages/ClaudeOther")
+        let (roaming, store, data) = ("AppData/Roaming/Claude/claude_desktop_config.json", "AppData/Local/Packages/Claude_abc/LocalCache/Roaming/Claude/claude_desktop_config.json", "AppData/Local/Claude-Data/claude_x/claude_desktop_config.json")
+        assert files(p, "claude-desktop") == store
+        // A file wins over folders, and the newest file over the others.
+        mcp.connect.write("$home/$roaming", "{}")
+        mcp.connect.file.set_age("$home/$roaming", 3.0 * hours)
+        assert files(p, "claude-desktop") == roaming
+        mcp.connect.write("$home/$store", "{}")
+        mcp.connect.file.set_age("$home/$store", 2.0 * hours)
+        assert files(p, "claude-desktop") == store
+        mcp.connect.mkdir("$home/AppData/Local/Claude-Data/logs")
+        mcp.connect.write("$home/$data", "{}")
+        assert files(p, "claude-desktop") == data
+        mcp.connect.file.set_age("$home/$data", 9.0 * hours)
+        assert files(p, "claude-desktop") == store
+
+        // OpenCode: here if its program is. Of two files, the one with comments goes first.
+        assert files(p, "opencode") == "-"
+        mcp.connect.write("$home/bin/opencode.exe", "")
+        assert files(p, "opencode") == ".config/opencode/opencode.json"
+        mcp.connect.write("$home/.config/opencode/opencode.jsonc", "{}")
+        assert files(p, "opencode") == ".config/opencode/opencode.jsonc"
+        mcp.connect.write("$home/.config/opencode/opencode.json", "{}")
+        assert files(p, "opencode") == ".config/opencode/opencode.jsonc .config/opencode/opencode.json"
+        mcp.connect.mkdir("$home/elsewhere/opencode")
+        p.opencode = .Some("$home\\elsewhere\\opencode")
+        assert files(p, "opencode") == "elsewhere/opencode/opencode.json"
+
+        // LM Studio: where its note says, if that makes sense.
+        mcp.connect.mkdir("$home/.lmstudio")
+        mcp.connect.mkdir("$home/.cache/lm-studio")
+        for (note, dir) in [("$home\\.cache\\lm-studio", ".cache/lm-studio"), (r"C:\no\such\folder", ".lmstudio"), ("lm-studio", ".lmstudio"), ("", ".lmstudio"), ("\u{a0}$home\\.cache\\lm-studio\u{3000}", ".cache/lm-studio")] {
+            mcp.connect.write("$home/.lmstudio-home-pointer", "$note\n")
+            assert files(p, "lm-studio") == "$dir/mcp.json"
+        }
+
+        // Codex and Claude Code: where the user keeps their settings.
+        mcp.connect.mkdir("$home/.codex")
+        p.codex = .Some("$home\\gone")
+        assert files(p, "codex") == ".codex/config.toml"
+        mcp.connect.mkdir("$home/codex home")
+        p.codex = .Some("$home\\codex home")
+        assert files(p, "codex") == "codex home/config.toml"
+        assert files(p, "claude-code") == "-"
+        mcp.connect.write("$home/bin/claude.exe", "")
+        mcp.connect.write("$home/.claude/.config.json", "{}")
+        assert files(p, "claude-code") == ".claude/.config.json"
+        p.claude = .Some("$home\\cc")
+        assert files(p, "claude-code") == "cc/.claude.json"
+
+        // VS Code: every profile has servers of its own.
+        mcp.connect.mkdir("$home/AppData/Roaming/Code/User/profiles/1a2b")
+        assert files(p, "vscode") == ".copilot/mcp-config.json AppData/Roaming/Code/User/mcp.json AppData/Roaming/Code/User/profiles/1a2b/mcp.json"
+        mcp.connect.clean(home)
+    } }
+}
+
+/// `described_by` with these variables: `NAME=value`.
+priv fn places(vars: [str]) -> Option<Places> needs { os.Host } {
+    described_by() { name =>
+        for v in vars { if util.after(v, "$name=") is .Some(value) { return .Some(value) } }
+        .None
+    }
+}
+
+test "reads the environment" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some(p) = places([r"USERPROFILE=C:\Users\alex", r"PATH=C:\Windows;C:\Users\alex\AppData\Local\Microsoft\WindowsApps;tools;.;;D:\npm;C:\Users\alex\AppData\Local\Microsoft\WinGet\Links"]) else { assert false; return }
+        assert p.home == r"C:\Users\alex" && p.roaming == r"C:\Users\alex\AppData\Roaming" && p.local == r"C:\Users\alex\AppData\Local"
+        // No folders that depend on where this was started, and no stand-ins for Store apps.
+        assert p.path == [r"C:\Windows", r"D:\npm", r"C:\Users\alex\AppData\Local\Microsoft\WinGet\Links", r"C:\Users\alex\.local\bin"]
+        assert p.claude == .None && p.codex == .None && p.opencode == .None
+        let .Some(p) = places([r"USERPROFILE=C:\Users\alex", r"APPDATA=D:\r", r"LOCALAPPDATA=D:\l", r"CLAUDE_CONFIG_DIR=D:\cc", "CODEX_HOME=here", r"XDG_CONFIG_HOME=D:\x"]) else { assert false; return }
+        assert p.roaming == r"D:\r" && p.local == r"D:\l" && p.claude == .Some(r"D:\cc") && p.codex == .None && p.opencode == .Some(r"D:\x\opencode")
+        assert places([]) is .None && places(["USERPROFILE=alex"]) is .None
+        // The made-up folder, written in any way, and never the real one.
+        let here = mcp.connect.file.absolute(".") ?? "?"
+        for (home, want) in [(r"E:\t\home", r"E:\t\home"), (r"t\home", "$here\\t\\home"), ("", "-")] {
+            let p = places(["GLASSBOX_MCP_HOME=$home", r"USERPROFILE=C:\Users\alex", r"PATH=C:\Windows", r"CODEX_HOME=C:\codex"])
+            if p is .Some(p) {
+                assert p.home == want && p.claude == .Some(want.clone()) && p.codex == .None && p.path == [join(want, "bin"), join(want, r".local\bin")]
+                assert p.opener is .Notes(_)
+            } else {
+                assert want == "-"
+            }
+        }
+    } }
+}
+
+test "finds programs" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = mcp.connect.scratch("connect-path")
+        let p = Places.inside(home)
+        p.path = ["$home\\nowhere", "$home\\a", "$home\\b"]
+        assert p.program("claude") == .None
+        mcp.connect.write("$home\\b\\claude.exe", "")
+        mcp.connect.write("$home\\a\\claude", "for another shell")
+        mcp.connect.write("$home\\a\\claude.ps1", "")
+        assert p.program("claude") == .Some("$home\\b\\claude.exe")
+        mcp.connect.write("$home\\a\\claude.cmd", "")
+        assert p.program("claude") == .Some("$home\\a\\claude.cmd")
+        assert p.program("claude.exe") == .Some("$home\\b\\claude.exe")
+        mcp.connect.clean(home)
+    } }
+}
+
+/// What counts as a full path, and how paths are put together, is as in Rust's library. (Not in the Rust tests.)
+test "paths" {
+    for p in [r"C:\", r"C:\a", "C:/a", r"\\nas\apps\x.exe", "//nas/apps", r"\\?\C:\a", r"\\.\NUL"] { assert is_full(p) }
+    for p in ["", "a", r"\a", "/a", "C:", "C:a", r".\a", "bloodbox"] { assert !is_full(p) }
+    assert join(r"C:\a", "b") == r"C:\a\b" && join(r"C:\", "b") == r"C:\b" && join("C:/a/", "b") == "C:/a/b"
+    assert has_extension(r"C:\a.b\claude.CMD", "cmd") && !has_extension(r"C:\a.cmd\claude", "cmd") && !has_extension(r"C:\.cmd", "cmd")
+    assert !is_usable(r"C:\x\windowsapps\") && is_usable(r"C:\WindowsApps\x")
+}

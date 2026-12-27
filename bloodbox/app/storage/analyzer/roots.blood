@@ -1,0 +1,190 @@
+/// The folder to scan: its real path, whether it can be read, and how many threads its drive likes. Port of the
+/// paths and drives part of `src/storage/analyzer.rs`.
+namespace storage.analyzer
+
+priv const ERROR_FILE_NOT_FOUND: u32 = 2
+priv const ERROR_PATH_NOT_FOUND: u32 = 3
+priv const ERROR_NO_MORE_FILES: u32 = 18
+priv const ERROR_NOT_READY: u32 = 21
+priv const ERROR_BAD_NETPATH: u32 = 53
+priv const ERROR_NETNAME_DELETED: u32 = 64
+priv const ERROR_BAD_NET_NAME: u32 = 67
+priv const ERROR_INVALID_NAME: u32 = 123
+priv const ERROR_DIRECTORY: u32 = 267
+priv const ERROR_NETWORK_UNREACHABLE: u32 = 1231
+/// Reparse tags with this bit are name surrogates: they point somewhere else (links, mount points).
+priv const NAME_SURROGATE: u32 = 0x2000_0000
+
+/// The path people read, and the long path without a slash at its end. Display keeps "C:\" for drive roots.
+@derive(Eq, Show)
+priv struct Root { display: str, long: str }
+
+/// "\\?\C:\x" -> "C:\x", "\\?\UNC\srv\share" -> "\\srv\share", "\\?\C:" -> "C:\".
+priv fn display_of(s: str) -> str {
+    if s.starts_with("\\\\?\\Volume{") {
+        // A volume with no drive letter: the GUID path is the only name it has.
+        return if s[4..].contains("\\") { s.clone() } else { "$s\\" }
+    }
+    let out = if util.after(s, "\\\\?\\UNC\\") is .Some(rest) { "\\\\$rest" } else { util.after(s, "\\\\?\\") ?? s.clone() }
+    if out.len() == 2 && out.ends_with(":") { "$out\\" } else { out }
+}
+
+/// Root node name: "C:\" for a drive, the last component for a folder.
+priv fn root_name(display: str) -> str {
+    let t = util.trim_end_matches(display, "\\")
+    if t.len() == 2 && t.ends_with(":") { return "$t\\" }
+    let .Some(cut) = (try std.text.rfind(t, "\\")).ok() else { return display.clone() }
+    if cut + 1 == t.len() || cut == 0 || t[0..cut] == "\\" { display.clone() } else { t[cut + 1..].clone() }
+}
+
+priv fn normalize_root(root: str) -> Result<Root, str> needs { os.Host } {
+    let r = util.trim_end_matches(storage.actions.trimmed(root), "\"")
+    while r.starts_with("\"") { r = r[1..].clone() }
+    r = r.replace("/", "\\")
+    if r.is_empty() { return .Err("Choose a drive or folder to analyze") }
+    // "C:" alone means "current folder on C:"; the user means the drive.
+    if r.len() == 2 && r.ends_with(":") { r.push("\\") }
+    let full = if is_long(r) { r } else {
+        let .Some(f) = storage.actions.full_path(r) else { return .Err("“$r” isn't a valid path") }
+        f
+    }
+    if full.len() > 3 { full = util.trim_end_matches(full, "\\") }
+    let bare = util.trim_end_matches(full, "\\")
+    let long = if is_long(full) { bare } else if util.after(full, "\\\\") is .Some(unc) { "\\\\?\\UNC\\${util.trim_end_matches(unc, "\\")}" } else { "\\\\?\\$bare" }
+    .Ok(Root { display: display_of(long), long })
+}
+
+priv fn is_long(path: str) -> bool { path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\") }
+
+/// The folder a local root really is: a root that is a junction, symlink or SUBST drive (or lies beneath one) is
+/// replaced by its target, so every path in the tree is the real one and the protection checks (which compare
+/// paths) see e.g. "C:\Users\alice\Documents", not "D:\Links\Me\Documents". Network roots are kept as they are
+/// (links on a share resolve on the server). A local root that is a link Windows can't resolve is refused.
+priv fn resolve_root(r: Root) -> Result<Root, str> needs { os.Host } {
+    let network = r.display.starts_with("\\\\") && !r.display.starts_with("\\\\?\\Volume{")
+    if network || is_remote_drive(r.display) { return .Ok(r.clone()) }
+    if final_path(r.long) is .Some(real) { return normalize_root(real) }
+    if is_link(r.long) { return .Err("“${r.display}” is a link to a folder that can't be opened") }
+    .Ok(r.clone())
+}
+
+/// The folder at `long` with every link followed: "\\?\C:\Users\alice", or "\\?\Volume{…}\x" on a volume without
+/// a drive letter. None if it can't be opened.
+priv fn final_path(long: str) -> Option<str> needs { os.Host } {
+    // With the slash first: "\\?\C:" alone names the volume device, "\\?\C:\" its root folder.
+    for path in ["$long\\", long.clone()] {
+        let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+        let h = os.Kernel.create_file(os.wide(path), 0, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+        if h == os.INVALID_HANDLE || h == 0 { continue }
+        defer { let _ = os.Kernel.close(h) }
+        // Normalized, with a drive letter; or, when it has none, with the volume's GUID.
+        for flags in [0u32, 1u32] {
+            if storage.actions.path_of_handle(h, flags) is .Some(p) { return .Some(p) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// What a folder's listing says about the entry at `long` itself.
+priv fn entry_of(long: str) -> Option<os.FindData> needs { os.Host } {
+    let fd = os.FindData {}
+    let h = os.Kernel.find_first(os.wide(long), os.FIND_BASIC, mut fd, 0, .None, 0)
+    if h == os.INVALID_HANDLE || h == 0 { return .None }
+    let _ = os.Kernel.find_close(h)
+    .Some(fd)
+}
+
+@inline
+priv fn is_surrogate(attributes: u32, tag: u32) -> bool {
+    (attributes & os.FILE_ATTRIBUTE_REPARSE_POINT) != 0 && (tag == 0 || (tag & NAME_SURROGATE) != 0)
+}
+
+/// The folder at `long` is itself a junction, symlink or mount point.
+priv fn is_link(long: str) -> bool needs { os.Host } {
+    if entry_of(long) is .Some(e) { is_surrogate(e.attributes, e.reparse_tag) } else { false }
+}
+
+@inline
+priv fn unix_time(ticks: u64) -> u64 { (ticks / 10_000_000).saturating_sub(11_644_473_600) }
+
+/// Checks that the root exists and is a folder; returns its modification time.
+priv fn root_modified(r: Root) -> Result<u64, str> needs { os.Host } {
+    let error: u32 = 0
+    // With the slash first: "\\?\C:" alone names the volume device, "\\?\C:\" its root folder.
+    for path in ["${r.long}\\", r.long.clone()] {
+        let a = os.FileAttributes {}
+        if os.Files.attributes_ex(os.wide(path), 0, mut a) != 0 { return folder_time(r, a.attributes, a.written) }
+        error = os.Kernel.last_error()
+    }
+    // Files Windows holds open exclusively (pagefile.sys) refuse even attribute queries; their directory entry
+    // still says what they are.
+    if entry_of(r.long) is .Some(e) { return folder_time(r, e.attributes, e.written) }
+    .Err(open_error(error, r.display, false))
+}
+
+priv fn folder_time(r: Root, attributes: u32, written: os.FileTime) -> Result<u64, str> {
+    if (attributes & os.FILE_ATTRIBUTE_DIRECTORY) == 0 { .Err("“${r.display}” is a file, not a folder") } else { .Ok(unix_time(written.ticks().to_u64())) }
+}
+
+priv fn open_error(code: u32, display: str, listing: bool) -> str {
+    match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_NAME | ERROR_DIRECTORY => "“$display” doesn't exist"
+        os.ERROR_ACCESS_DENIED => {
+            if listing { "Access to “$display” was denied. Run ${brand.NAME} as administrator to analyze it." } else { "Access to “$display” was denied" }
+        }
+        ERROR_NOT_READY => "$display isn't ready (is there a disk in the drive?)"
+        ERROR_BAD_NETPATH | ERROR_BAD_NET_NAME | ERROR_NETNAME_DELETED | ERROR_NETWORK_UNREACHABLE => "Can't reach “$display” on the network"
+        c => "Can't open “$display” (Windows error $c)"
+    }
+}
+
+/// Worker count, from the original's measurements on a 24-thread PC with SATA HDDs, a SATA SSD and NVMe drives:
+/// - Spinning disk, cold cache: seek-bound, and more readers didn't help (2 -> 681, 4 -> 602, 8 -> 560, 16 -> 573
+///   folders/s, within noise). Warm re-scans are CPU-bound and do scale. 3 keeps head movement low and re-scans
+///   quick.
+/// - SSD / NVMe: listing a folder costs ~20–50 µs of kernel time (opening it, filter drivers), so the walk is
+///   CPU-bound and scales almost linearly. Half the logical CPUs, capped at 12, leaves the rest of the PC free;
+///   the workers also run at below-normal priority.
+/// - Network shares (no seek-penalty answer): latency-bound, 8 requests in flight.
+///
+/// GLASSBOX_SPACE_THREADS=N overrides (tuning / tests).
+priv fn pick_threads(display: str) -> u64 needs { os.Host } {
+    if os.env("GLASSBOX_SPACE_THREADS") is .Some(v) {
+        if (try std.text.parse_u64(storage.actions.trimmed(v))).ok() is .Some(n) { return std.num.clamp(n, 1, 64) }
+    }
+    let half = os.Files.processors(os.ALL_PROCESSOR_GROUPS).to_u64() / 2
+    match seek_penalty(display) {
+        .Some(true) => 3
+        .Some(false) => std.num.clamp(half, 2, 12)
+        .None => if display.starts_with("\\\\") || is_remote_drive(display) { 8 } else { std.num.clamp(half, 2, 8) }
+    }
+}
+
+/// A mapped network drive ("Z:\…"). Doesn't touch the network.
+pub fn is_remote_drive(display: str) -> bool needs { os.Host } {
+    if display.len() < 2 || display.byte(1) != ':' { return false }
+    os.Kernel.drive_type(os.wide("${display[0..2]}\\")) == os.DRIVE_REMOTE
+}
+
+priv const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x2D_1400
+
+/// Whether the volume holding `path` is on a spinning disk. None for network paths, spanned volumes, errors.
+priv fn seek_penalty(path: str) -> Option<bool> needs { os.Host } {
+    let mount: [u16; 1024] = [0; 1024]
+    if os.Kernel.volume_path_name(os.wide(path), mut mount, 1024) == 0 { return .None }
+    let guid: [u16; 64] = [0; 64]
+    if os.Kernel.volume_name_for_mount_point(mount, mut guid, 64) == 0 { return .None }
+    // "\\?\Volume{…}\" names the root folder; without the slash it's the volume device. Asking needs no access
+    // rights, so this works without elevation.
+    let .Ok(h) = os.open_device(util.before(os.from_wide(guid), "\\") ?? os.from_wide(guid), 0) else { return .None }
+    defer { let _ = os.Kernel.close(h) }
+    // STORAGE_PROPERTY_QUERY { StorageDeviceSeekPenaltyProperty, PropertyStandardQuery }
+    let question: [u8; 12] = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let none: [u8; 1] = [0]
+    // DEVICE_SEEK_PENALTY_DESCRIPTOR: version, size, and the yes or no at byte 8.
+    match os.ioctl(h, IOCTL_STORAGE_QUERY_PROPERTY, question, 12, mut none) {
+        .Ok(d) if d.len() >= 9 => .Some(d[8] != 0)
+        _ => .None
+    }
+}

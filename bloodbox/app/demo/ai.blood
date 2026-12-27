@@ -1,0 +1,20 @@
+/// AI apps in `app.lab`. In `mcp`'s namespace, to look into the hub.
+namespace mcp
+
+/// The hub of a lab run: made-up apps and requests, in the situation that GLASSBOX_MCP_DEMO names, or a quiet one. Call it
+/// under the lab's clock. It serves nothing, and the hubs behind it do nothing: no tool ever runs.
+pub fn McpHub.for_lab(hwnd: u64) -> McpHub needs { os.Host } {
+    let w = os.Waker.none()
+    let back = Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor: storage.StorHub.new(w), gpu: gpu.GpuHub.new(w), hwnd }
+    McpHub.demo_at(w, back, os.env("GLASSBOX_MCP_DEMO") ?? "quiet", os.now(), os.unix_now())
+}
+
+/// Waits until everything the user allowed is done: the reference does it at once in its lab, and the next frame shows it.
+pub fn McpHub.finish(h: McpHub) needs { os.Host } {
+    let wake: Option<os.Signal> = .None
+    for _ in 0..2000 {
+        if (h.with() { mut s => !s.asks.any({ a => a.state is .Running }) }) { return }
+        if wake is .None { wake = .Some(os.Signal.new()) }
+        if wake is .Some(w) { let _ = w.wait(0.001) }
+    }
+}

@@ -1,0 +1,48 @@
+namespace os
+
+struct Tally { hits: u64 = 0, log: Vec<str> = [] }
+@derive(Copy)
+struct Job { tally: Global, wake: Signal, n: u64 }
+
+fn Job.with<R>(j: Job, body: (mut Tally) -> R from { body }) -> R needs { Host } { j.tally.with<Tally, R>(body) }
+
+fn work(j: Job) needs { Host } {
+    for _i in 0..1000u64 { j.with { mut t => t.hits += 1 } }
+    j.with { mut t => t.log.push("worker ${j.n}") }
+    j.wake.set()
+}
+
+test "threads share one state and wake each other" {
+    provide { std.Unsafe } { provide { Host } {
+        let job = Job { tally: Global.new(Tally {}), wake: Signal.new(), n: 0 }
+        for n in 0..4u64 { assert launched(std.sys.Thread.spawn(Job { n, ..job }, named("tally")) { move j => work(j) }) }
+        let start = now()
+        while job.with({ mut t => t.log.len() }) < 4 && start.elapsed() < 5.0 { let _ = job.wake.wait(0.2) }
+        assert job.with({ mut t => t.hits }) == 4000
+        assert job.with({ mut t => t.log.clone() }).len() == 4
+        // Nothing set: the wait runs out.
+        let w = Signal.new()
+        assert !w.wait(0.01)
+        w.set()
+        assert w.wait(5.0) && !w.wait(0.0)
+    } }
+}
+fn wait_for(f: Flag) -> u64 needs { Host } {
+    let turns: u64 = 0
+    while !f.is_set() && turns < 5000 { sleep_ms(1); turns += 1 }
+    turns
+}
+
+test "a flag set on one thread is seen by another" {
+    provide { std.Unsafe } { provide { Host } {
+        let stop = Flag.new()
+        assert !stop.is_set()
+        let made = std.sys.Thread.spawn(stop, named("flag")) { move f => wait_for(f) }
+        match move made {
+            .Ok(t) => { stop.set(true); assert std.sys.Thread.join(move t) < 5000 }
+            .Err(_) => { assert false }
+        }
+        stop.set(false)
+        assert !stop.is_set()
+    } }
+}

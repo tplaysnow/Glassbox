@@ -1,0 +1,318 @@
+/// Tests of the space analyzer. The trees are made up; what is really scanned is a small folder these tests make.
+/// The tests that share the split of the last scan each make a scan of their own first, and run in processes of
+/// their own.
+namespace storage.analyzer
+
+priv fn node(name: str, kind: storage.NodeKind, size: u64, files: u32, parent: u32) -> storage.Node {
+    storage.Node { name: name.clone(), kind, size, files, parent, modified: 1000 + size }
+}
+
+/// A split with `bytes` in `files` files of each category listed.
+priv fn split_of(parts: [(storage.Category, u64, u64)]) -> Split {
+    let s = Split {}
+    for (c, bytes, files) in parts { count_in(mut s, c.index(), bytes, files) }
+    s
+}
+
+priv fn finished(move nodes: Vec<storage.Node>, move small: SmallKinds, totals: Split) -> storage.SpaceTree needs { os.Host } {
+    let len = nodes.len()
+    let chunks: Vec<Vec<storage.Node>> = []
+    chunks.push(move nodes)
+    match move finish(Builder { chunks, len, small, totals }, "R:\\", 0, 0, os.now(), os.Flag.new()) {
+        .Ok(t) => t
+        .Err(_) => { assert false; storage.SpaceTree { root_path: "", nodes: [] } }
+    }
+}
+
+/// root(0): a(1): movie.mp4(3) 900, notes.pdf(4) 50, small(5) 3 files, 30
+///          b(2): c(6): big.iso(7) 500
+///                song.mp3(8) 200
+priv fn synthetic() -> storage.SpaceTree needs { os.Host } {
+    let nodes: Vec<storage.Node> = [
+        node("R:\\", .Dir, 0, 0, storage.NO_NODE)
+        node("a", .Dir, 0, 0, 0)
+        node("b", .Dir, 0, 0, 0)
+        node("movie.mp4", .File, 900, 1, 1)
+        node("notes.pdf", .File, 50, 1, 1)
+        node("3 small files", .SmallFiles, 30, 3, 1)
+        node("c", .Dir, 0, 0, 2)
+        node("big.iso", .File, 500, 1, 6)
+        node("song.mp3", .File, 200, 1, 2)
+    ]
+    nodes[0].children = [1, 2]
+    nodes[1].children = [3, 4, 5]
+    nodes[2].children = [6, 8]
+    nodes[6].children = [7]
+    let small = SmallKinds {}
+    push_split(mut small, 5, split_of([(.Document, 30, 3)]))
+    finished(move nodes, move small, split_of([(.Video, 900, 1), (.Document, 80, 4), (.DiskImage, 500, 1), (.Audio, 200, 1)]))
+}
+
+/// Bytes and files of `c`; None when it isn't listed.
+priv fn held(t: storage.SpaceTree, c: storage.Category) -> Option<(u64, u64)> {
+    for e in t.categories { if e.category == c { return .Some((e.bytes, e.files)) } }
+    .None
+}
+
+priv fn held_in_all(t: storage.SpaceTree) -> (u64, u64) {
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for e in t.categories { bytes += e.bytes; files += e.files }
+    (bytes, files)
+}
+
+test "rollup and sort" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = synthetic()
+        assert t.nodes[0].size == 1680 && t.nodes[0].files == 7 && t.nodes[0].dirs == 3
+        assert t.nodes[0].children == [1, 2] // a 980, b 700
+        assert t.nodes[2].children == [6, 8] // c 500, song 200
+        assert t.largest == [3, 7, 8, 4]
+        assert t.categories[0].category == .Video && t.categories[0].bytes == 900 && t.categories[0].files == 1
+        assert t.path(7) == "R:\\b\\c\\big.iso"
+    } }
+}
+
+test "remove file updates everything" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = synthetic()
+        remove(mut t, 7) // big.iso
+        assert t.nodes[7].removed
+        assert t.nodes[6].size == 0 && t.nodes[6].files == 0
+        assert t.nodes[2].size == 200
+        assert t.nodes[2].children == [8, 6] // sorted again: song 200 > c 0
+        assert t.nodes[0].size == 1180 && t.nodes[0].files == 6 && t.nodes[0].dirs == 3
+        assert !t.largest.contains(7)
+        assert held(t, .DiskImage) is .None
+        // Removing again changes nothing.
+        remove(mut t, 7)
+        assert t.nodes[0].size == 1180
+    } }
+}
+
+test "remove folder subtracts subtree" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = synthetic()
+        remove(mut t, 1) // a: movie + notes + 3 small files
+        assert t.nodes[1].removed && t.nodes[3].removed && t.nodes[5].removed
+        assert t.nodes[0].children == [2]
+        assert t.nodes[0].size == 700 && t.nodes[0].files == 2 && t.nodes[0].dirs == 2
+        assert t.largest == [7, 8]
+        assert held(t, .Video) is .None
+        assert held_in_all(t).0 == 700
+        // Root and bad ids are ignored.
+        remove(mut t, 0)
+        remove(mut t, 999)
+        assert t.nodes[0].size == 700
+    } }
+}
+
+test "remove without side table spreads small files" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = synthetic()
+        t.scanned_at += 1 // no longer the latest scan: the split of the small files is unknown
+        remove(mut t, 1)
+        assert t.nodes[0].size == 700
+        assert held_in_all(t) == (700, 2)
+    } }
+}
+
+test "remove small files node" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let t = synthetic()
+        remove(mut t, 5)
+        assert t.nodes[1].size == 950 && t.nodes[1].files == 2
+        assert t.nodes[0].files == 4
+        assert held(t, .Document) == .Some((50, 1))
+    } }
+}
+
+test "largest refills after remove" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let n = LARGEST + 5
+        let nodes: Vec<storage.Node> = [node("R:\\", .Dir, 0, 0, storage.NO_NODE)]
+        let total: u64 = 0
+        for i in 0..n {
+            nodes.push(node("f$i.iso", .File, BIG_FILE + i, 1, 0))
+            total += BIG_FILE + i
+        }
+        nodes[0].children = [i.to_u32() for i in 1..n + 1]
+        let t = finished(move nodes, SmallKinds {}, split_of([(.DiskImage, total, n)]))
+        assert t.largest.len() == LARGEST
+        assert t.nodes[t.largest[LARGEST - 1].to_u64()].size == BIG_FILE + 5
+        let top = t.largest[0]
+        remove(mut t, top)
+        assert t.largest.len() == LARGEST
+        assert !t.largest.contains(top)
+        assert t.nodes[t.largest[LARGEST - 1].to_u64()].size == BIG_FILE + 4
+        assert t.categories[0].files == n - 1
+    } }
+}
+
+test "small chunks lookup" {
+    let s = SmallKinds {}
+    let split = Split {}
+    for k in 0..NCAT { count_in(mut split, k, k + 1, 1) }
+    let nodes = (SMALL_CHUNK / NCAT * 3).to_u32() // spans several chunks
+    for id in 0..nodes { push_split(mut s, id * 2, split) }
+    assert s.chunks.len() >= 3
+    for id in [0u32, 1, (nodes / 2) * 2, (nodes - 1) * 2] {
+        let there = find_split(s, id)
+        if id % 2 == 1 { assert there is .None; continue }
+        let .Some((c, from, to)) = there else { assert false; continue }
+        assert to - from == NCAT
+        for i in from..to { assert s.chunks[c][i].node == id }
+        assert s.chunks[c][from + 3].bytes == 4
+    }
+    assert find_split(s, nodes * 2 + 10) is .None
+}
+
+/// (display, long) of a root as it is typed.
+priv fn normal(root: str) -> (str, str) needs { os.Host } {
+    match normalize_root(root) { .Ok(r) => (r.display.clone(), r.long.clone()), .Err(_) => ("refused", "") }
+}
+
+test "roots" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert normal("C:") == ("C:\\", "\\\\?\\C:")
+        assert normal("c:/Users/") == ("c:\\Users", "\\\\?\\c:\\Users")
+        assert normal("\\\\srv\\share\\x\\") == ("\\\\srv\\share\\x", "\\\\?\\UNC\\srv\\share\\x")
+        assert normal("\\\\?\\D:\\data\\").0 == "D:\\data"
+        let g = "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}"
+        assert normal("$g\\") == ("$g\\", g.clone())
+        assert display_of("$g\\x") == "$g\\x"
+        assert normalize_root("  ") is .Err(_)
+    } }
+}
+
+priv fn resolved(root: str) -> (str, str) needs { os.Host } {
+    let .Ok(r) = normalize_root(root) else { return ("refused", "") }
+    match resolve_root(r) { .Ok(r) => (r.display.clone(), r.long.clone()), .Err(why) => (why.clone(), "") }
+}
+
+/// `mklink /J`: a link to a folder.
+priv fn junction(link: str, to: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd")
+    cmd.args = ["/d", "/c", "mklink", "/J", link.clone(), to.clone()]
+    match (try std.sys.run_batch([cmd], 1)) { .Ok(out) => out[0].status is .Code { code: 0 }, .Err(_) => false }
+}
+
+priv fn scanned(root: str) -> Result<storage.SpaceTree, str> needs { os.Host } { scan(root, 0, { move _ => }, os.Flag.new()) }
+
+test "link roots resolve to their target" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Windows' own compatibility junction: only resolved here, never listed or changed.
+        let sys = os.env("SystemDrive") ?? "C:"
+        let old = "$sys\\Documents and Settings"
+        if storage.actions.exists(old) {
+            let (d, l) = resolved(old)
+            assert std.text.eq_ignore_ascii_case(d, "$sys\\Users")
+            assert std.text.eq_ignore_ascii_case(l, "\\\\?\\$sys\\Users")
+        }
+        // Drive roots and plain folders stay as they are.
+        let (d, l) = resolved(sys)
+        assert std.text.eq_ignore_ascii_case(d, "$sys\\") && std.text.eq_ignore_ascii_case(l, "\\\\?\\$sys")
+
+        // Junctions of our own, in a fresh folder.
+        let base = os.env("GLASSBOX_TEST_SCRATCH") ?? os.env("TEMP") ?? "."
+        let case = "$base\\glassbox-linkroot-${os.Kernel.current_process_id()}"
+        let target = "$case\\target"
+        std.sys.Fs.make_dir_all("$target\\Documents")?
+        let zeros: Vec<u8> = Vec.filled(2 << 20, 0u8)
+        std.sys.Fs.write("$target\\Documents\\big.bin", zeros)?
+        let (link, dangling) = ("$case\\link", "$case\\dangling")
+        assert junction(link, target) && junction(dangling, "$case\\missing")
+        match move scanned(link) {
+            .Ok(t) => {
+                assert std.text.eq_ignore_ascii_case(t.root_path, target)
+                assert t.path(t.largest[0]).starts_with(t.root_path)
+                assert t.nodes[0].size == 2 << 20
+            }
+            .Err(_) => { assert false }
+        }
+        assert scanned(dangling) is .Err(_)
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.remove(dangling)?
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// The first look comes before the workers start and already names what is in the root; a scan stopped there says so,
+/// and leaves no thread behind.
+test "progress and cancel" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let base = os.env("GLASSBOX_TEST_SCRATCH") ?? os.env("TEMP") ?? "."
+        let case = "$base\\glassbox-progress-${os.Kernel.current_process_id()}"
+        for i in 0..40u32 { std.sys.Fs.make_dir_all("$case\\d$i\\in\\deep")? }
+        std.sys.Fs.write_atomic("$case\\d7\\in\\a.txt", "12345")?
+        std.sys.Fs.write_atomic("$case\\top.txt", "123")?
+        let looks: Vec<storage.SpaceProgress> = []
+        match move scan(case, 77, { move p => looks.push(move p) }, os.Flag.new()) {
+            .Ok(t) => { assert t.nodes[0].size == 8 && t.nodes[0].files == 2 && t.nodes[0].dirs == 120 && t.nodes.len() == 123 }
+            .Err(_) => { assert false }
+        }
+        assert looks.len() >= 1
+        assert looks[0].files == 1 && looks[0].bytes == 3 && looks[0].dirs == 40 && looks[0].expected_bytes == 77
+        assert looks[0].current == case && looks[0].top.len() == 41 && looks[0].top[0].0 == "1 small file" && looks[0].top[0].1 == 3
+        let stop = os.Flag.new()
+        for _ in 0..20 {
+            stop.set(false)
+            assert scan(case, 0, { move _ => stop.set(true) }, stop) is .Err("Cancelled")
+        }
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+test "blobs" {
+    let hex = std.text.repeat("0123456789abcdef", 4)
+    assert is_blob_name(hex) && is_blob_name("sha256-$hex") && is_blob_name("SHA256_$hex")
+    assert !is_blob_name("sha256-$hex-partial")
+    assert !is_blob_name("model")
+    assert kind_of_units(units_of("sha256-$hex"), 1 << 30) == MODEL
+}
+
+/// The UTF-16 of plain letters.
+priv fn units_of(s: str) -> Vec<u16> { [s.byte(i).to_u16() for i in 0..s.len()] }
+
+test "categories" {
+    assert category_of("mkv") == .Video
+    assert category_of(".JPG") == .Image
+    assert category_of("ts") == .Code
+    assert category_of_name("capture.ts", 2 << 30) == .Video
+    assert category_of_name("index.d.ts", 4000) == .Code
+    assert category_of_name("00012.MTS", 300 << 20) == .Video
+    assert category_of("mts") == .Code
+    assert category_of_name("llama3.gguf", 5 << 30) == .Model
+    assert category_of_name("pagefile.sys", 8 << 30) == .System
+    let blob = "sha256-${std.text.repeat("ab", 32)}"
+    assert category_of_name(blob, 4 << 30) == .Model
+    assert category_of_name(blob, 1000) == .Other
+    assert category_of_name("README", 10) == .Other
+    assert category_of("bin") == .Other
+}
+
+/// Every extension of the word lists is found again, as the kind of the list it is in; and nothing else is.
+test "the tables hold every extension once" {
+    assert TABLES.count == 654
+    let seen: Vec<str> = []
+    for w in WORDS {
+        for ext in std.text.split(w.exts, " ") {
+            assert !seen.contains(ext)
+            assert kind_of(ext_of(ext)) == w.kind
+            assert kind_of_units(units_of("x.${std.text.ascii_upper_str(ext)}"), 1) == w.kind
+            seen.push(ext.clone())
+        }
+    }
+    assert seen.len() == 654
+    for ext in seen { if !seen.contains("${ext}q") { assert category_of("${ext}q") == .Other } }
+    for none in ["", ".", "a-far-too-long-extension", "mp4 ", "é"] { assert category_of(none) == .Other }
+}
+
+test "names and paths" {
+    assert small_name(1) == "1 small file"
+    assert small_name(1_234_567) == "1,234,567 small files"
+    assert root_name("C:\\") == "C:\\"
+    assert root_name("C:\\Users\\me") == "me"
+    assert display_of("\\\\?\\C:") == "C:\\"
+    assert display_of("\\\\?\\UNC\\srv\\share\\x") == "\\\\srv\\share\\x"
+}

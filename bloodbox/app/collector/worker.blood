@@ -1,0 +1,265 @@
+/// The sampler's thread. Port of `run` in `src/collector.rs`.
+namespace collector
+
+/// Counters remembered from the previous tick, for deltas.
+@derive(Copy)
+priv struct Prev { cpu: i64 = 0, read: u64 = 0, write: u64 = 0 }
+
+/// What the thread keeps between samples.
+priv struct Work {
+    table: Table = Table {}
+    raws: Vec<Raw> = []
+    /// The processes of this sample and of the one before.
+    keys: Vec<Key> = []
+    old_keys: Vec<Key> = []
+    from: Vec<u32> = []
+    prev: Vec<Prev> = []
+    /// Of the processes that are new in this sample, in order.
+    fresh: Vec<Identity> = []
+    ids: Identities = Identities {}
+    cores: Cores = Cores {}
+    nets: Networks = Networks {}
+    sampled: os.Instant = os.Instant { ns: 0 }
+    net_at: os.Instant = os.Instant { ns: 0 }
+    net_slow: bool = false
+    net_rx_ps: f64 = 0.0
+    net_tx_ps: f64 = 0.0
+    ticks: u64 = 0
+    /// GLASSBOX_PROFILE and GLASSBOX_DUMP: files to write timings and the busiest processes to.
+    profile: Option<str> = .None
+    dump: Option<str> = .None
+}
+
+priv fn ms_text(secs: f64) -> str { "${fmt.fixed(secs * 1000.0, 2)}ms" }
+
+/// Reads the process table into `w.raws` and finds out which processes are new; asks about those.
+/// True if there are none and none ended.
+priv fn sample(mut w: Work) -> bool needs { os.Host } {
+    if !take_sample(mut w.table, mut w.raws) && w.profile is .Some(path) {
+        os.append_line(path, "NtQuerySystemInformation unusable; falling back to one process at a time")
+    }
+    w.keys.clear()
+    for r in w.raws { w.keys.push(Key { pid: r.pid, create: r.create }) }
+    trace(w.old_keys, w.keys, mut w.from)
+}
+
+priv fn identify_new(mut w: Work) needs { os.Host } {
+    for i in 0..w.from.len() { if w.from[i] == NEW { w.fresh.push(identify(mut w.ids, w.raws[i])) } }
+}
+
+/// The counters of this sample, for the next one. True `same`: the processes are the ones from before.
+priv fn keep_counters(mut w: Work, same: bool) {
+    w.prev.clear()
+    for r in w.raws { w.prev.push(Prev { cpu: r.cpu, read: r.read, write: r.write }) }
+    if !same { std.mem.swap(mut w.keys, mut w.old_keys) }
+}
+
+/// Baseline sample: counters for the first deltas, identity for everything running.
+priv fn warm_up(h: Sampler) -> Work needs { os.Host } {
+    let started = os.now()
+    let w = Work { profile: os.env("GLASSBOX_PROFILE"), dump: os.env("GLASSBOX_DUMP") }
+    refresh_cores(mut w.cores)
+    refresh_networks(mut w.nets)
+    w.net_at = os.now()
+    let (brand, physical) = (cpu_brand(), physical_cores())
+    let _ = sample(mut w)
+    w.sampled = os.now()
+    identify_new(mut w)
+    with(h) { mut s =>
+        s.latest.cpu_brand = brand.clone()
+        s.latest.physical = physical
+        // `latest` has no number yet: nobody sees the names before their first numbers.
+        for id in mut w.fresh { s.latest.procs.push(named_proc(mut id)) }
+        for k in w.keys { s.keys.push(k); s.pasts.push(Past {}) }
+    }
+    if w.profile is .Some(path) { os.append_line(path, "warmup=${ms_text(started.elapsed())} procs=${w.raws.len()} nt=${w.table.whole}") }
+    if w.dump is .Some(path) { dump_identities(h, path) }
+    w.fresh.clear()
+    keep_counters(mut w, false)
+    // CPU deltas need a short baseline; the identity warm-up above counts toward it.
+    let rest = 0.35 - started.elapsed()
+    if rest > 0.0 { os.sleep_ms((rest * 1000.0).to_u64()) }
+    w
+}
+
+/// A process that has its texts and no numbers yet.
+priv fn named_proc(mut id: Identity) -> ProcInfo {
+    ProcInfo { name: std.mem.take(mut id.name), exe: std.mem.take(mut id.exe), cmd: std.mem.take(mut id.cmd), user: std.mem.take(mut id.user) }
+}
+
+/// Traffic per second. Finding out which interfaces count walks every one of them (filters, virtual adapters);
+/// when that takes long, every other tick has to do, and the rate holds in between. Rates use the real time
+/// between looks.
+priv fn sample_networks(mut w: Work) -> Option<f64> needs { os.Host } {
+    let due = !w.net_slow || w.ticks % 2 == 0
+    w.ticks += 1
+    if !due { return .None }
+    let began = os.now()
+    refresh_networks(mut w.nets)
+    let done = os.now()
+    let cost = done.since(began)
+    w.net_slow = cost > 0.005
+    let secs = std.f64.max(done.since(w.net_at), 0.05)
+    w.net_at = done
+    w.net_rx_ps = w.nets.received.to_f64() / secs
+    w.net_tx_ps = w.nets.sent.to_f64() / secs
+    .Some(cost)
+}
+
+/// Writes the numbers of `w` into `s.latest`. `wall`: seconds since the sample before.
+priv fn apply(mut s: State, mut w: Work, same: bool, wall: f64, memory: (u64, u64), up: u64) {
+    if !same {
+        regroup(mut s.latest.procs, w.from, ProcInfo {})
+        let next: u64 = 0
+        for i in 0..w.from.len() {
+            if w.from[i] == NEW {
+                s.latest.procs[i] = named_proc(mut w.fresh[next])
+                next += 1
+            }
+        }
+        w.fresh.clear()
+    }
+    let logical = std.num.max(w.cores.each.len(), 1)
+    let cpus = logical.to_f64()
+    let wall_ticks = wall * TICKS_PER_SEC.to_f64()
+    let (io_r, io_w): (f64, f64) = (0.0, 0.0)
+    for i in 0..w.raws.len() {
+        let r = w.raws[i]
+        // A new process has no delta on first sight.
+        let was = if same { i.to_u32() } else { w.from[i] }
+        let p = if was == NEW { Prev { cpu: r.cpu, read: r.read, write: r.write } } else { w.prev[was.to_u64()] }
+        let cores = std.f64.min(std.num.max(r.cpu - p.cpu, 0).to_f64() / wall_ticks, cpus)
+        let read_ps = r.read.saturating_sub(p.read).to_f64() / wall
+        let write_ps = r.write.saturating_sub(p.write).to_f64() / wall
+        io_r += read_ps
+        io_w += write_ps
+        // Everything but the texts, which only a new process brings.
+        s.latest.procs[i].pid = r.pid
+        s.latest.procs[i].create = r.create
+        copy_numbers(mut s.latest.procs[i], ProcInfo {
+            ppid: if r.ppid != 0 { .Some(r.ppid) } else { .None }
+            cpu: (cores / cpus * 100.0).to_f32()
+            cores: cores.to_f32()
+            mem: r.mem
+            read_ps, write_ps
+            start_time: unix_secs(r.create)
+            cpu_time_ms: (std.num.max(r.cpu, 0) / 10_000).to_u64()
+        })
+    }
+    s.latest.cpu_total = w.cores.total
+    s.latest.per_core.clear()
+    s.latest.per_core.append_copy(w.cores.each)
+    s.latest.logical = logical
+    s.latest.mem_used = memory.0
+    s.latest.mem_total = memory.1
+    s.latest.net_rx_ps = w.net_rx_ps
+    s.latest.net_tx_ps = w.net_tx_ps
+    s.latest.io_read_ps = io_r
+    s.latest.io_write_ps = io_w
+    s.latest.uptime = up
+}
+
+/// One sample, from Windows to the UI.
+priv fn tick(h: Sampler, mut w: Work) needs { os.Host } {
+    let started = os.now()
+    refresh_cores(mut w.cores)
+    let t_cpu = started.elapsed()
+    let memory = memory_use()
+    let t_mem = started.elapsed()
+    let same = sample(mut w)
+    let at = os.now()
+    let t_nt = started.elapsed()
+    let wall = std.f64.max(at.since(w.sampled), 0.01)
+    w.sampled = at
+    // Identity only for processes that appeared since the last tick (or reused a PID).
+    if !same { identify_new(mut w) }
+    let (fresh, t_ids) = (w.fresh.len(), started.elapsed())
+    let net_cost = sample_networks(mut w)
+    let (t_net, up) = (started.elapsed(), uptime())
+    with(h) { mut s =>
+        apply(mut s, mut w, same, wall, memory, up)
+        remember(mut s, w.keys, w.from, same, at)
+    }
+    keep_counters(mut w, same)
+    if w.profile is .Some(path) {
+        let build = started.elapsed() - t_net
+        os.append_line(path, "cpu=${ms_text(t_cpu)} mem=${ms_text(t_mem - t_cpu)} nt=${ms_text(t_nt - t_mem)} ids=${ms_text(t_ids - t_nt)}($fresh new) build=${ms_text(build)} nets=${if net_cost is .Some(c) { ms_text(c) } else { "skip" }} total=${ms_text(started.elapsed())} procs=${w.raws.len()}")
+    }
+    if w.dump is .Some(path) { dump_busiest(h, path) }
+    h.waker.wake()
+}
+
+/// Icons for executables seen for the first time (after the snapshot, so the list shows instantly).
+priv fn send_icons(h: Sampler, mut w: Work) needs { os.Host } {
+    if w.ids.fresh_icons.is_empty() { return }
+    let paths = std.mem.take(mut w.ids.fresh_icons)
+    for path in move paths {
+        let .Some(picture) = win.file_icon(path) else { continue }
+        let one: Vec<Icon> = [Icon { path, picture }]
+        with(h) { mut s => s.icons.append_move(std.mem.take(mut one)) }
+    }
+    h.waker.wake()
+}
+
+/// Waits for the next tick, which `set_interval_ms` and `refresh_now` can bring forward. Never within 50 ms of
+/// the last one.
+priv fn rest(h: Sampler, started: os.Instant) needs { os.Host } {
+    let soonest = os.now().plus(0.05)
+    while true {
+        let now = os.now()
+        let (asked, ms) = with(h) { mut s => (s.refresh_now, s.interval_ms) }
+        if !asked && ms == 0 { h.wake.wait_forever(); continue }
+        let due = started.plus(ms.to_f64() / 1000.0)
+        if asked || due < soonest { due = soonest }
+        if now >= due {
+            if asked { with(h) { mut s => { s.refresh_now = false } } }
+            return
+        }
+        let _ = h.wake.wait(due.since(now))
+    }
+}
+
+priv fn run_sampler(h: Sampler) needs { os.Host } {
+    win.com_init()
+    let w = warm_up(h)
+    while true {
+        let started = os.now()
+        tick(h, mut w)
+        send_icons(h, mut w)
+        rest(h, started)
+    }
+}
+
+/// GLASSBOX_DUMP: who everything is.
+priv fn dump_identities(h: Sampler, path: str) needs { os.Host } {
+    let lines = with(h) { mut s =>
+        let procs = s.latest.procs
+        let order = [i for i in 0..procs.len()]
+        order.sort_by { a, b => s.keys[a].pid.cmp(s.keys[b].pid) }
+        let exe = procs.count { p => p.exe.is_some() }
+        let cmd = procs.count { p => !p.cmd.is_empty() }
+        let user = procs.count { p => p.user.is_some() }
+        let out: Vec<str> = ["identity: procs=${procs.len()} with exe=$exe cmd=$cmd user=$user"]
+        for i in order {
+            let p = procs[i]
+            let cut = p.cmd.len()
+            let n: u64 = 0
+            for at in 0..p.cmd.len() { if p.cmd.is_char_boundary(at) { if n == 90 { cut = at; break }; n += 1 } }
+            out.push("  ${s.keys[i].pid} ${p.name} | user=${p.user ?? "-"} | exe=${p.exe ?? "-"} | cmd=${p.cmd[0..cut]}")
+        }
+        out
+    }
+    for l in lines { os.append_line(path, l) }
+}
+
+/// GLASSBOX_DUMP: every process above 0.3 % of the machine, busiest first.
+priv fn dump_busiest(h: Sampler, path: str) needs { os.Host } {
+    let line = with(h) { mut s =>
+        let procs = s.latest.procs
+        let top = [i for i in 0..procs.len() if procs[i].cpu >= 0.3]
+        top.sort_by { a, b => util.total_cmp_f32(procs[b].cpu, procs[a].cpu) }
+        let names = ["${procs[i].name}:${procs[i].pid}:${fmt.f2(procs[i].cpu)}" for i in top]
+        "total=${fmt.f2(s.latest.cpu_total)} ${std.text.join(names, " | ")}"
+    }
+    os.append_line(path, "ts=${os.unix_ms()} $line")
+}

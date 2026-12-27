@@ -1,0 +1,446 @@
+namespace storui.space
+
+priv fn folder(name: str, size: u64, parent: u32, children: Vec<u32>) -> storage.Node {
+    storage.Node { name: name.clone(), kind: .Dir, size, files: 1, parent, children: children.clone(), modified: 0, denied: false }
+}
+
+/// A scan of a folder that doesn't exist, so nothing here can ever reach real files: three subfolders.
+priv fn small_tree() -> storage.SpaceTree needs { os.Host } {
+    let root = "${os.env("TEMP") ?? "C:"}\\bloodbox-test-no-such-folder"
+    assert (try std.sys.Fs.exists(root)).ok() == .Some(false)
+    storage.SpaceTree {
+        root_path: root
+        nodes: [folder("root", 600, storage.NO_NODE, [1, 2, 3]), folder("alpha", 300, 0, []), folder("beta", 200, 0, []), folder("gamma", 100, 0, [])]
+        elapsed: 1.0, scanned_at: 1
+    }
+}
+
+/// `small_tree` once alpha is gone.
+priv fn after_alpha() -> storage.SpaceTree needs { os.Host } {
+    let t = small_tree()
+    t.nodes[1].removed = true
+    t.nodes[0].children = [2, 3]
+    t.nodes[0].size = 300
+    t
+}
+
+/// The page in a window for tests.
+priv struct Rig {
+    ui: gui.Ui
+    input: gui.Input
+    frame: gui.Frame = gui.Frame {}
+    out: gui.Output = gui.Output {}
+    st: State
+    cx: pages.Cx = pages.Cx {}
+    acts: Vec<Act> = []
+}
+
+priv fn rig(w: f32, h: f32) -> Rig needs { os.Host } { Rig { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h), time: 1.0 }, st: State.new() } }
+
+priv fn Rig.begin(mut r: Rig, dt: f64) {
+    r.input.time += dt
+    r.ui.begin_frame(mut r.input)
+}
+priv fn Rig.end(mut r: Rig) {
+    r.ui.end_frame(mut r.frame, mut r.out)
+    r.input.events.clear()
+}
+priv fn Rig.keys(mut r: Rig, dt: f64, t: storage.SpaceTree, rows: [u32]) needs { os.Host, desk.All } {
+    r.begin(dt)
+    keys(mut r.ui, mut r.st, t, mut r.cx, rows, mut r.acts)
+    r.end()
+}
+priv fn Rig.key(mut r: Rig, key: gui.Key, pressed: bool) { r.input.events.push(.Key { key, pressed, repeat: false, mods: gui.Mods {} }) }
+priv fn Rig.age(mut r: Rig, secs: f64) { if r.st.confirm is .Some(c) { r.st.confirm = .Some(Armed { node: c.node, at: r.input.time - secs }) } }
+priv fn Rig.armed_node(r: Rig) -> Option<u32> { if r.st.confirm is .Some(c) { .Some(c.node) } else { .None } }
+
+/// The toolbar and the page.
+priv fn Rig.show(mut r: Rig, v: storage.StorView) needs { os.Host, desk.All } {
+    r.begin(1.0 / 60.0)
+    let screen = r.input.screen
+    let at = pages.places(gui.ltrb(16.0, 54.0, screen.max.x - 16.0, screen.max.y - 16.0), 320.0)
+    toolbar(mut r.ui, at.right, mut r.st, v, mut r.cx)
+    body(mut r.ui, at.body, mut r.st, v, mut r.cx)
+    r.end()
+}
+
+/// Only the result, of a tree that no scan would give.
+priv fn Rig.show_tree(mut r: Rig, v: storage.StorView, t: storage.SpaceTree, version: u64) needs { os.Host, desk.All } {
+    r.begin(1.0 / 60.0)
+    let screen = r.input.screen
+    result_view(mut r.ui, gui.ltrb(16.0, 100.0, screen.max.x - 16.0, screen.max.y - 16.0), mut r.st, v, t, version, mut r.cx)
+    r.end()
+}
+
+test "the confirmation waits after arming" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.PcLabDesk(w) } {
+        assert confirm_step(.None) == .Arm
+        assert confirm_step(.Some(0)) == .Wait
+        assert confirm_step(.Some(confirm_min() - 1_000_000)) == .Wait
+        assert confirm_step(.Some(confirm_min())) == .Go
+    }
+} } }
+
+/// Holding Delete: the first press arms; repeats neither confirm nor arm again; a separate press too soon is ignored; a
+/// separate press later recycles; and the neighbour that takes over starts unarmed while the key is still held.
+test "holding Delete never recycles" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+        let r = rig(800.0, 600.0)
+        let t = small_tree()
+        // The test folder can be recycled.
+        assert recycle_block(t, 1, t.path(1)) is .None
+        r.begin(0.1)
+        sync_tree(mut r.ui, mut r.st, t, 7)
+        r.end()
+        r.st.selected = .Some(1)
+        let rows: [u32; 3] = [1, 2, 3]
+
+        r.key(.Delete, true)
+        r.keys(0.1, t, rows)
+        assert r.armed_node() == .Some(1)
+        assert r.cx.actions.len() == 1
+
+        // Held for 2 s: a repeat every 33 ms, with the arm looking old enough to confirm.
+        for _ in 0..60 {
+            r.age(0.9)
+            r.key(.Delete, true)
+            r.keys(0.033, t, rows)
+        }
+        assert r.armed_node() == .Some(1)
+        assert r.st.reselect is .None && r.st.recycling is .None
+        assert r.cx.actions.len() == 1
+
+        // A separate press 200 ms after arming: ignored, and not armed again.
+        r.key(.Delete, false)
+        r.keys(0.1, t, rows)
+        r.age(0.2)
+        let at = if r.st.confirm is .Some(c) { c.at } else { 0.0 }
+        r.key(.Delete, true)
+        r.keys(0.2, t, rows)
+        assert if r.st.confirm is .Some(c) { c.at == at } else { false }
+        assert r.st.reselect is .None && r.st.recycling is .None
+        assert r.cx.actions.len() == 1
+
+        // A separate press 600 ms after arming recycles.
+        r.key(.Delete, false)
+        r.keys(0.1, t, rows)
+        r.age(0.6)
+        r.key(.Delete, true)
+        r.keys(0.2, t, rows)
+        assert r.st.confirm is .None
+        assert r.st.recycling == .Some(1)
+        assert r.st.reselect == .Some((1, 2))
+
+        // Still holding Delete when the move lands: beta is selected, unarmed, and stays unarmed.
+        let after = after_alpha()
+        r.begin(0.033)
+        sync_tree(mut r.ui, mut r.st, after, 8)
+        r.end()
+        for _ in 0..60 {
+            r.key(.Delete, true)
+            r.keys(0.033, after, [2, 3])
+        }
+        assert r.st.selected == .Some(2)
+        assert r.st.confirm is .None
+        assert r.cx.actions.len() == 1
+    }
+} } }
+
+priv fn Rig.press(mut r: Rig, dt: f64, mut gone: u32) needs { desk.Pc } {
+    r.begin(dt)
+    let resp = r.ui.interact(gui.ltrb(50.0, 50.0, 250.0, 84.0), gui.id("space-recycle"), .Click)
+    if deliberate(r.ui, resp) && confirm_press(r.ui, mut r.st, 1) is .Go {
+        r.st.confirm = .None
+        gone += 1
+    }
+    r.end()
+}
+priv fn Rig.click(mut r: Rig, dt: f64, mut gone: u32) needs { desk.Pc } {
+    let pos = gui.pos2(150.0, 67.0)
+    r.input.events.push(.PointerMoved(pos))
+    r.input.events.push(.PointerButton { pos, button: .Primary, pressed: true, mods: gui.Mods {} })
+    r.press(dt, mut gone)
+    r.input.events.push(.PointerButton { pos, button: .Primary, pressed: false, mods: gui.Mods {} })
+    r.press(0.05, mut gone)
+}
+
+/// The recycle button by mouse: a double-click arms but never confirms; a click within 450 ms of arming is ignored
+/// without arming again; a later single click recycles.
+test "the recycle button needs two separate clicks" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.PcLabDesk(w) } {
+        let r = rig(800.0, 600.0)
+        let gone: u32 = 0
+        r.press(0.0, mut gone)
+        r.click(1.0, mut gone)
+        assert r.st.confirm is .Some(_)
+        // Even with the arm old enough, the second click of a double-click is not a confirmation.
+        r.age(0.9)
+        let at = if r.st.confirm is .Some(c) { c.at } else { 0.0 }
+        r.click(0.1, mut gone)
+        assert gone == 0
+        assert if r.st.confirm is .Some(c) { c.at == at } else { false }
+        // An early click doesn't arm again. The next click is a second later, so this one is dated ahead.
+        r.age(-0.8)
+        let at = if r.st.confirm is .Some(c) { c.at } else { 0.0 }
+        r.click(1.0, mut gone)
+        assert gone == 0
+        assert if r.st.confirm is .Some(c) { c.at == at } else { false }
+        r.age(-0.3)
+        r.click(1.0, mut gone)
+        assert gone == 1
+    }
+} } }
+
+/// Space held down on the button repeats clicks: only the first counts.
+test "a held Space never confirms" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.PcLabDesk(w) } {
+        let r = rig(800.0, 600.0)
+        let gone: u32 = 0
+        r.press(0.0, mut gone)
+        r.key(.Tab, true)
+        r.press(0.1, mut gone)
+        r.key(.Tab, false)
+        r.press(0.1, mut gone)
+        for _ in 0..90 {
+            r.key(.Space, true)
+            r.press(0.033, mut gone)
+        }
+        assert gone == 0 && r.st.confirm is .Some(_)
+        r.key(.Space, false)
+        r.press(0.1, mut gone)
+        r.key(.Space, true)
+        r.press(0.1, mut gone)
+        assert gone == 1
+    }
+} } }
+
+/// Why an item can't be recycled is worked out once per tree and item, not in every frame.
+test "the reason is remembered per tree and item" { provide { std.Unsafe } { provide { os.Host } {
+    let t = small_tree()
+    let st = State.new()
+    let p1 = t.path(1)
+    st.version = 1
+    check_block(mut st, t, 1, p1)
+    assert blocked(st) is .None && recycle_block(t, 1, p1) is .None
+    // A planted answer for the same tree and item comes back: nothing was asked again.
+    st.block = .Some(Block { version: 1, node: 1, why: .Some("cached") })
+    check_block(mut st, t, 1, p1)
+    check_block(mut st, t, 1, p1)
+    assert (blocked(st) ?? "").to_owned() == "cached"
+    // Another item: asked.
+    check_block(mut st, t, 0, t.path(0))
+    assert (blocked(st) ?? "").to_owned() == "This is the folder you analyzed"
+    // The tree after a recycle: asked, and it sees the removal.
+    st.block = .Some(Block { version: 1, node: 1, why: .None })
+    st.version = 2
+    check_block(mut st, after_alpha(), 1, p1)
+    assert (blocked(st) ?? "").to_owned() == "Already moved to the Recycle Bin"
+} } }
+
+/// What can never be recycled, by button or key, whatever is armed.
+test "guards" { provide { std.Unsafe } { provide { os.Host } {
+    let t = small_tree()
+    let st = State.new()
+    t.nodes[2].kind = .SmallFiles
+    for id in [0u32, 2, 4, 4_000_000_000] {
+        st.confirm = .Some(Armed { node: id, at: 0.0 })
+        recycle(mut st, t, id)
+        assert (st.recycling is .None || id >= 4) && st.confirm is .None && st.reselect is .None
+        st.recycling = .None
+    }
+    t.root_path = "Q:\\"
+    assert recycle_block(t, 0, "Q:\\") == .Some("Drive roots can't be recycled")
+    let windows = os.env("SystemRoot") ?? "C:\\Windows"
+    assert recycle_block(t, 1, windows) is .Some(_) && recycle_block(t, 1, "$windows\\System32") is .Some(_)
+    assert recycle_block(t, 1, os.env("USERPROFILE") ?? "C:\\Users") is .Some(_)
+} } }
+
+/// Escape that closes the "+N" drive menu is not also seen by the page (which would clear the selection).
+test "Escape closing the drive menu keeps the selection" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+        let r = rig(800.0, 600.0)
+        let t = small_tree()
+        r.begin(0.1)
+        sync_tree(mut r.ui, mut r.st, t, 1)
+        r.end()
+        r.st.selected = .Some(1)
+        r.st.overflow_open = true
+        r.st.overflow_btn = gui.rect_at(gui.pos2(300.0, 10.0), 46.0, 30.0)
+        r.st.vols = [0]
+        let d = storage.Drives { volumes: [storage.Volume { root: "Y:\\", letter: .Some('Y'), total: 100, free: 50 }] }
+        for step in 0..4u64 {
+            if step > 0 { r.key(.Escape, step != 2) }
+            r.begin(0.1)
+            if r.st.overflow_open { let _ = overflow_menu(mut r.ui, mut r.st, d, 0, .None) }
+            keys(mut r.ui, mut r.st, t, mut r.cx, [1, 2, 3], mut r.acts)
+            r.end()
+            assert r.st.overflow_open == (step == 0)
+            assert r.st.selected == (if step < 3 { .Some(1u32) } else { .None })
+        }
+    }
+} } }
+
+test "every state at every size" { provide { std.Unsafe } { provide { os.Host } {
+    for data in ["", "fresh", "empty", "error", "admin"] {
+        let w = demo.World.new(data)
+        provide { demo.LabClock } { provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+            for (x, y) in [(780.0f32, 520.0f32), (1200.0, 780.0), (2200.0, 1200.0), (500.0, 1400.0), (300.0, 200.0), (60.0, 60.0)] {
+                let r = rig(x, y)
+                let v = storage.StorView {}
+                for tab in [Tab.Folders, .Largest, .Types] {
+                    r.st.tab = tab
+                    for i in 0..6u64 {
+                        w.begin_frame(r.input.time - 1.0)
+                        desk.Stor.sync(mut v)
+                        r.show(v)
+                        assert r.ui.unbalanced == 0
+                    }
+                }
+            }
+        } }
+    }
+} } }
+
+/// The pointer goes over everything and presses it, and every key is tried.
+test "poking everything" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+        let r = rig(900.0, 620.0)
+        let v = storage.StorView {}
+        let all: [gui.Key; 9] = [.ArrowDown, .ArrowDown, .Enter, .End, .Delete, .ArrowUp, .Home, .Backspace, .Escape]
+        for i in 0..1200u64 {
+            let pos = gui.pos2((i * 97 % 900).to_f32(), (i * 61 % 620).to_f32())
+            r.input.events.push(.PointerMoved(pos))
+            if i % 3 == 1 { r.input.events.push(.PointerButton { pos, button: if i % 5 == 0 { .Secondary } else { .Primary }, pressed: true, mods: gui.Mods {} }) }
+            if i % 3 == 2 { r.input.events.push(.PointerButton { pos, button: if (i - 1) % 5 == 0 { .Secondary } else { .Primary }, pressed: false, mods: gui.Mods {} }) }
+            r.key(all[i / 2 % 9], i % 2 == 0)
+            w.begin_frame(r.input.time - 1.0)
+            desk.Stor.sync(mut v)
+            r.show(v)
+            r.cx.actions.clear()
+            assert r.ui.unbalanced == 0
+        }
+    } }
+} } }
+
+test "a page at rest asks for nothing and allocates nothing" { provide { std.Unsafe } { provide { os.Host } {
+    for data in ["", "fresh"] {
+        let w = demo.World.new(data)
+        provide { demo.LabClock } { provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+            w.begin_frame(0.0)
+            let v = storage.StorView {}
+            desk.Stor.sync(mut v)
+            for d in mut v.drives.volumes { d.label = "A long label for a drive, as people write them" }
+            for tab in [Tab.Folders, .Largest, .Types] {
+                for chosen in [false, true] {
+                    let r = rig(1200.0, 780.0)
+                    r.st.tab = tab
+                    r.show(v)
+                    if chosen { r.st.selected = .Some(1) }
+                    // And one frame in the middle of everything that can move, with the pointer on a ring.
+                    if chosen { r.input.events.push(.PointerMoved(gui.pos2(430.0, 470.0))) }
+                    for _ in 0..240 { r.show(v) }
+                    assert r.out.repaint_after == std.f64.INFINITY
+                    let before = std.perf.heap_allocs()
+                    for _ in 0..20 { r.show(v) }
+                    let made = std.perf.heap_allocs() - before
+                    assert (r.st.tab, chosen, data.clone(), made) == (r.st.tab, chosen, data.clone(), 0u64)
+                    assert r.out.repaint_after == std.f64.INFINITY
+                }
+            }
+        } }
+    }
+} } }
+
+/// Trees that no scan gives: the page paints something and goes on.
+test "impossible trees" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+        w.begin_frame(0.0)
+        let huge = std.u64.MAX
+        let v = storage.StorView {}
+        desk.Stor.sync(mut v)
+        // Nothing in it.
+        let none = storage.SpaceTree { root_path: "", nodes: [] }
+        // Nodes that are their own parents and children, ids that lead nowhere, sizes that can't be added up.
+        let loops = storage.SpaceTree {
+            root_path: "Q:\\Ünïcode\\", elapsed: std.f64.NAN, scanned_at: huge, denied_dirs: std.u32.MAX
+            nodes: [
+                folder("root", huge, 0, [0, 1, 2, 3, 4, 5, 6, 7, 77, 4_000_000_000]), folder("", huge, 0, [1, 2]), folder("x.", huge, 1, [1, 0])
+                folder("日本語のとても長い名前のフォルダーです", 0, 0, []), folder("a.verylongextension", huge, 77, [3]), folder("é", 5, 4_000_000_000, [])
+                folder("few", huge, 0, []), folder("gone", 9, 0, [])
+            ]
+            categories: [storage.CategoryTotal { category: .Video, bytes: huge, files: huge }, storage.CategoryTotal { category: .Other, bytes: huge, files: 0 }]
+            largest: [3, 4, 5, 99, 4_000_000_000, 7]
+        }
+        for i in 1..8u64 { loops.nodes[i].files = std.u32.MAX; loops.nodes[i].dirs = std.u32.MAX; loops.nodes[i].modified = huge }
+        for i in 3..6u64 { loops.nodes[i].kind = .File }
+        loops.nodes[6].kind = .SmallFiles
+        loops.nodes[7].removed = true
+        loops.nodes[2].denied = true
+        let version: u64 = 100
+        for (x, y) in [(900.0f32, 620.0f32), (2200.0, 1200.0), (420.0, 900.0), (80.0, 130.0)] {
+            for which in 0..2u64 {
+                for tab in [Tab.Folders, .Largest, .Types] {
+                    let r = rig(x, y)
+                    version += 1
+                    for i in 0..60u64 {
+                        r.st.tab = tab
+                        if i % 7 == 3 { r.st.selected = .Some((i % 9).to_u32()) }
+                        if i % 11 == 5 { r.st.current = (i % 9).to_u32() }
+                        if i == 30 { r.st.open_at = .Some("Q:\\Ünïcode\\é") }
+                        if i == 40 { r.st.open_at = .Some("Q:\\Ü") }
+                        r.input.events.push(.PointerMoved(gui.pos2((i * 83 % 900).to_f32(), (i * 47 % 620).to_f32())))
+                        r.key(if i % 4 < 2 { .ArrowDown } else { .Enter }, i % 2 == 0)
+                        if which == 0 { r.show_tree(v, none, version) } else { r.show_tree(v, loops, version) }
+                        assert r.ui.unbalanced == 0
+                    }
+                }
+            }
+        }
+        // Names cut at a byte that is not the start of a letter.
+        assert !inside("Q:\\é", "Q:\\e") && !inside("Q:", "Q:\\é") && inside("q:\\É", "Q:\\")
+        assert ext_of("é.ß") == "ß" && ext_of(".") == "" && ext_of("") == ""
+        assert compact(huge).len() > 0 && pct(huge, 0).len() > 0 && pct(huge, 1).len() > 0
+    } }
+} } }
+
+/// Three hundred thousand files in one folder: made up once, then a frame costs what a frame of any tree costs.
+test "a big tree is not copied" { provide { std.Unsafe } { provide { os.Host } {
+    let w = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(w), demo.StorLabDesk(w), demo.ProcsLabDesk(w), demo.PcLabDesk(w), demo.GpuLabDesk(w, "", false) } {
+        w.begin_frame(0.0)
+        let v = storage.StorView {}
+        desk.Stor.sync(mut v)
+        let n: u64 = 300_000
+        let kids: Vec<u32> = []
+        let nodes: Vec<storage.Node> = [folder("root", 0, storage.NO_NODE, [])]
+        let total: u64 = 0
+        for i in 1..n + 1 {
+            kids.push(i.to_u32())
+            let size = (n - i) * 1000 + 1
+            total += size
+            nodes.push(storage.Node { name: "f$i.bin", kind: .File, size, files: 1, parent: 0, modified: i })
+        }
+        nodes[0].children = kids.clone()
+        nodes[0].size = total
+        nodes[0].files = n.to_u32()
+        let t = storage.SpaceTree { root_path: "Q:\\big", nodes, elapsed: 3.0, scanned_at: 5, largest: kids[0..200].to_vec() }
+        let r = rig(1200.0, 780.0)
+        for _ in 0..240 { r.show_tree(v, t, 9) }
+        assert r.st.rows.len() == n
+        let before = std.perf.heap_allocs()
+        for _ in 0..20 { r.show_tree(v, t, 9) }
+        assert std.perf.heap_allocs() == before && r.out.repaint_after == std.f64.INFINITY
+        // To the very last row, and there it stays.
+        r.key(.End, true)
+        r.show_tree(v, t, 9)
+        for _ in 0..120 { r.show_tree(v, t, 9) }
+        assert r.st.selected == .Some(n.to_u32()) && r.st.scrolled > 34.0 * (n - 60).to_f32()
+    } }
+} } }

@@ -1,0 +1,199 @@
+/// The hub's cleanup: finding what can go, measuring it, and running it. Port of that part of
+/// `src/storage/mod.rs`; what there is to clean is in `cleanup.blood`.
+namespace storage
+
+/// Items measured at the same time.
+priv const MEASURERS: u64 = 4
+
+/// Find cleanup opportunities and measure them.
+pub fn StorHub.scan_cleanup(h: StorHub) needs { os.Host } {
+    let go = with(h) { mut s =>
+        let go = !s.cleanup.scanning
+        if go {
+            s.cleanup_scanned = true
+            s.cleanup.scanning = true
+            cleanup_changed(mut s)
+        }
+        go
+    }
+    if !go { return }
+    h.waker.wake()
+    start(h, "cleanup", .FindCleanup)
+}
+
+priv fn find_cleanup(h: StorHub) needs { os.Host } {
+    let items = storage.cleanup.discover()
+    let count = with(h) { mut s =>
+        carry_running(s.cleanup.items, mut items)
+        s.unmeasured = items.clone()
+        s.unmeasured.reverse()
+        s.cleanup.items = std.mem.take(mut items)
+        cleanup_changed(mut s)
+        s.unmeasured.len()
+    }
+    h.waker.wake()
+    // A few items at a time, so one huge folder (a 140k-file %TEMP%) doesn't hold up the small ones.
+    let helpers: Vec<std.sys.Thread<()>> = []
+    for _i in 1..std.num.max(std.num.min(count, MEASURERS), 1) {
+        let made = std.sys.Thread.spawn(h, os.named("${brand.ID}-cleanup")) { move h => measure_items(h) }
+        match move made {
+            .Ok(t) => { helpers.push(t) }
+            .Err(_) => {}
+        }
+    }
+    measure_items(h)
+    for t in move helpers { std.sys.Thread.join(move t) }
+    let now = os.now()
+    with(h) { mut s =>
+        s.cleanup.scanning = false
+        s.cleanup.updated = .Some(now)
+        cleanup_changed(mut s)
+    }
+    h.waker.wake()
+}
+
+/// Measures items until there are none left.
+priv fn measure_items(h: StorHub) needs { os.Host } {
+    while with(h, { mut s => next_unmeasured(mut s) }) is .Some(item) {
+        let (size, files) = storage.cleanup.measure(item, h.never)
+        with(h) { mut s => if idle_at(s, item.id) is .Some(i) { measured(mut s, i, size, files) } }
+        h.waker.wake()
+    }
+}
+
+priv fn next_unmeasured(mut s: State) -> Option<CleanItem> {
+    while (try s.unmeasured.pop()).ok() is .Some(item) {
+        // Being cleaned: the run measures it when it finishes.
+        if !s.cleanup.items.any({ x => x.id == item.id && x.busy }) { return .Some(item) }
+    }
+    .None
+}
+
+priv fn item_at(s: State, id: str) -> Option<u64> { s.cleanup.items.find_index { x => x.id == id } }
+
+/// The item, unless an action is running on it.
+priv fn idle_at(s: State, id: str) -> Option<u64> { s.cleanup.items.find_index { x => x.id == id && !x.busy } }
+
+priv fn measured(mut s: State, i: u64, size: u64, files: u64) {
+    s.cleanup.items[i].size = .Some(size)
+    s.cleanup.items[i].files = files
+    cleanup_changed(mut s)
+}
+
+/// The Recycle Bin just grew: until it is measured again its cleanup item has no size, so neither the item nor
+/// "Clean safe items" offers to empty it at the old (smaller) size.
+pub fn StorHub.remeasure_bin(h: StorHub) needs { os.Host } {
+    let started = with(h) { mut s =>
+        // Not scanned yet, or being emptied (that run measures it when done)?
+        if s.cleanup.items.find_index({ x => x.action is .EmptyRecycleBin && !x.busy }) is .Some(i) {
+            s.cleanup.items[i].size = .None
+            cleanup_changed(mut s)
+            // Overlapping recycles each re-measure; only the newest measurement may install its size.
+            s.bin_epoch += 1
+            Option.Some((s.cleanup.items[i].clone(), s.bin_epoch))
+        } else { Option<(CleanItem, u64)>.None }
+    }
+    let .Some((item, epoch)) = started else { return }
+    h.waker.wake()
+    let (size, files) = storage.cleanup.measure(item, h.never)
+    with(h) { mut s =>
+        if s.bin_epoch == epoch && idle_at(s, item.id) is .Some(i) { measured(mut s, i, size, files) }
+    }
+    h.waker.wake()
+}
+
+/// Perform a cleanup item's action (the UI confirms first).
+pub fn StorHub.run_cleanup(h: StorHub, id: str) needs { os.Host } { h.run_cleanup_of(id, .None) }
+
+/// The same for something the user said yes to a while ago, when it was `shown` bytes.
+pub fn StorHub.run_cleanup_of(h: StorHub, id: str, shown: Option<u64>) needs { os.Host } {
+    let picked = with(h) { mut s =>
+        if idle_at(s, id) is .Some(i) {
+            s.cleanup.items[i].busy = true
+            cleanup_changed(mut s)
+            let item = s.cleanup.items[i].clone()
+            if shown is .Some(_) { item.size = shown }
+            Option.Some(item)
+        } else { Option<CleanItem>.None }
+    }
+    let .Some(item) = picked else { return }
+    h.waker.wake()
+    start(h, "clean", .Clean(item))
+}
+
+priv fn clean(h: StorHub, item: CleanItem) needs { os.Host } {
+    let res = match item.action {
+        .EmptyRecycleBin => {
+            h.bin.write()
+            defer h.bin.end_write()
+            // Emptying is permanent: only what the user was shown. Anything recycled since (here or in Explorer)
+            // gets a fresh look first.
+            let now = storage.actions.recycle_bin_size()
+            if bin_grew(item.size, if now is .Some(n) { .Some(n.0) } else { .None }) { refuse_emptying(h, item.id, now); return }
+            clean_now(h, item)
+        }
+        .Recycle => {
+            h.bin.read()
+            defer h.bin.end_read()
+            clean_now(h, item)
+        }
+        _ => clean_now(h, item)
+    }
+    if res && item.action is .Recycle { h.remeasure_bin() }
+}
+
+priv fn refuse_emptying(h: StorHub, id: str, now: Option<(u64, u64)>) needs { os.Host } {
+    let msg = if now is .Some(_) { "The Recycle Bin changed — review it and try again" } else { "${brand.NAME} couldn't check what's in the Recycle Bin, so it wasn't emptied." }
+    with(h) { mut s =>
+        if item_at(s, id) is .Some(i) {
+            s.cleanup.items[i].busy = false
+            if now is .Some(n) { measured(mut s, i, n.0, n.1) }
+            s.cleanup.items[i].result = .Some(msg.clone())
+            s.cleanup.items[i].result_ok = false
+            cleanup_changed(mut s)
+        }
+        s.notices.push(Notice { text: msg.clone(), error: true })
+    }
+    h.waker.wake()
+}
+
+/// Runs the item's action, measures it again and shows how it went. True if it worked.
+priv fn clean_now(h: StorHub, item: CleanItem) -> bool needs { os.Host } {
+    let res = storage.cleanup.run(item)
+    let (size, files) = storage.cleanup.measure(item, h.never)
+    let ok = res is .Ok(_)
+    let (freed, text): (u64, str) = match move res { .Ok(done) => done, .Err(e) => (0, e) }
+    with(h) { mut s =>
+        if item_at(s, item.id) is .Some(i) {
+            measured(mut s, i, size, files)
+            s.cleanup.items[i].busy = false
+            s.cleanup.items[i].result = .Some(text.clone())
+            s.cleanup.items[i].result_ok = ok
+        }
+        // Moving to the Recycle Bin frees nothing yet; emptying it later counts.
+        if !(item.action is .Recycle) { s.cleanup.freed += freed }
+        cleanup_changed(mut s)
+        s.notices.push(Notice { text: text.clone(), error: !ok })
+    }
+    h.waker.wake()
+    ok
+}
+
+/// A rescan replaces the item list, but cleanups already running go on: they keep their state (busy, and the
+/// size they showed) until the run finishes and re-measures; one the rescan no longer finds stays listed until
+/// the next rescan. Without this a rescan made a running item look idle, so it could be started again.
+priv fn carry_running(old: [CleanItem], mut new: Vec<CleanItem>) {
+    for o in old {
+        if !o.busy { continue }
+        if new.find_index({ n => n.id == o.id }) is .Some(i) { new[i] = o.clone() } else { new.push(o.clone()) }
+    }
+}
+
+/// True unless the Recycle Bin holds no more than the user was shown (`shown`) when they chose to empty it.
+/// Growth over 1 MB or over 1% of what was shown is something they haven't seen; unknown sizes count too.
+priv fn bin_grew(shown: Option<u64>, now: Option<u64>) -> bool {
+    let .Some(before) = shown else { return true }
+    let .Some(after) = now else { return true }
+    let grew = after.saturating_sub(before)
+    grew > 1 << 20 || grew > before / 100
+}

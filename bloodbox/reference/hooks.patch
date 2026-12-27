@@ -1,0 +1,1091 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 89207ea..0258f14 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -25,2 +25,9 @@ strip = true
+ [build-dependencies]
+ winresource = "0.1"
++
++# Quicker builds while working on the lab; the same code and the same pictures.
++[profile.lab]
++inherits = "release"
++lto = false
++codegen-units = 16
++incremental = true
+diff --git a/src/app.rs b/src/app.rs
+index 37ac01f..a4cc304 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -4,5 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ use std::sync::mpsc::{self, Receiver};
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::{
+@@ -203,4 +204,7 @@ impl Settings {
+     fn load() -> Self {
+         let mut s = Self::default();
++        if crate::lab::on() {
++            return s;
++        }
+         let Some(text) = Self::path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+             return s;
+@@ -225,4 +229,7 @@ impl Settings {
+ 
+     fn save(&self) {
++        if crate::lab::on() {
++            return;
++        }
+         let Some(path) = Self::path() else {
+             return;
+@@ -591,9 +598,14 @@ impl GlassApp {
+             live: Default::default(),
+         });
+-        collector::spawn(cc.egui_ctx.clone(), tx, ctl.clone());
++        if crate::lab::on() {
++            crate::lab::start(&cc.egui_ctx);
++            crate::lab::sys::spawn(tx, ctl.clone());
++        } else {
++            collector::spawn(cc.egui_ctx.clone(), tx, ctl.clone());
++        }
+         let is_admin = win::is_admin();
+         let (net, stor, gpu) = (NetHub::new(&cc.egui_ctx), StorHub::new(&cc.egui_ctx), GpuHub::new(&cc.egui_ctx));
+         let back = mcp::Backend { ctl: ctl.clone(), net: net.clone(), stor: stor.clone(), gpu: gpu.clone(), hwnd, admin: is_admin };
+-        let demo = std::env::var_os("GLASSBOX_MCP_DEMO").is_some();
++        let demo = std::env::var_os("GLASSBOX_MCP_DEMO").is_some() || crate::lab::on();
+         let mcp = if demo { McpHub::demo(&cc.egui_ctx, back) } else { McpHub::new(&cc.egui_ctx, back) };
+         Self {
+@@ -625,5 +637,5 @@ impl GlassApp {
+             scroll_to_pid: None,
+             scroll_state: (0.0, 0.0),
+-            my_pid: std::process::id(),
++            my_pid: if crate::lab::on() { crate::lab::sys::MY_PID } else { std::process::id() },
+             frame_log: std::env::var("GLASSBOX_FRAMELOG").ok().map(|f| (f, Instant::now(), 0)),
+             pending_select: std::env::var("GLASSBOX_SELECT").ok(),
+@@ -648,5 +660,5 @@ impl GlassApp {
+             snapper: crate::snap::Snapper::from_env(),
+             fps_log: std::env::var("GLASSBOX_FPSLOG").ok().map(|p| (p, Instant::now(), 0)),
+-            pointer_script: PointerScript::from_env(),
++            pointer_script: if crate::lab::on() { None } else { PointerScript::from_env() },
+             nav_guard: None,
+             nav_guard_held: false,
+@@ -2370,5 +2382,6 @@ impl eframe::App for GlassApp {
+     }
+ 
+-    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
++    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
++        crate::lab::begin_frame(ctx, raw_input);
+         if let Some(script) = &mut self.pointer_script {
+             script.feed(raw_input);
+@@ -2385,4 +2398,8 @@ impl eframe::App for GlassApp {
+ 
+     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
++        if crate::lab::sheet(ctx) {
++            crate::lab::next_frame(self.hwnd);
++            return;
++        }
+         glass::set_intensity(self.settings.glow, self.settings.shine);
+         self.pump(ctx);
+@@ -2476,4 +2493,5 @@ impl eframe::App for GlassApp {
+             self.settings_dirty = false;
+         }
++        crate::lab::next_frame(self.hwnd);
+     }
+ }
+diff --git a/src/collector.rs b/src/collector.rs
+index 3619cae..de86149 100644
+--- a/src/collector.rs
++++ b/src/collector.rs
+@@ -14,5 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ use std::sync::mpsc::Sender;
+ use std::sync::{Arc, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, Users};
+@@ -880,4 +881,7 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
+ /// us either.)
+ pub fn is_critical(pid: u32) -> bool {
++    if crate::lab::on() {
++        return false;
++    }
+     // SAFETY: a handle we own, and a flag to write to.
+     unsafe {
+diff --git a/src/demand.rs b/src/demand.rs
+index 136f83d..8feea4e 100644
+--- a/src/demand.rs
++++ b/src/demand.rs
+@@ -3,5 +3,6 @@
+ 
+ use std::sync::atomic::{AtomicU64, Ordering};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ /// "Wanted until" for each of a hub's `N` pages.
+diff --git a/src/fmt.rs b/src/fmt.rs
+index 85b99de..b44ef38 100644
+--- a/src/fmt.rs
++++ b/src/fmt.rs
+@@ -99,5 +99,5 @@ pub fn ms(v: Option<f32>) -> String {
+ /// "just now", "4 min ago", "3 h ago", "2 days ago" for a unix timestamp.
+ pub fn ago(unix: u64) -> String {
+-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
++    let now = crate::win::now_unix();
+     let s = now.saturating_sub(unix);
+     match s {
+diff --git a/src/gpu/mod.rs b/src/gpu/mod.rs
+index e3d056e..c0f910a 100644
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -19,5 +19,6 @@ pub use model::{Engine, GPage, Gpu, GpuKind, GpuProc, GpuView, Sensors, Vendor,
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use crate::demand::Demand;
+@@ -113,5 +114,5 @@ impl GpuHub {
+     /// Starts the worker thread (it sleeps until something is visible).
+     pub fn new(ctx: &egui::Context) -> Self {
+-        let sh = Arc::new(Shared::new(std::env::var_os("GLASSBOX_GPU_DEMO").is_some()));
++        let sh = Arc::new(Shared::new(std::env::var_os("GLASSBOX_GPU_DEMO").is_some() || crate::lab::on()));
+         if !sh.demo {
+             let (sh, ctx) = (sh.clone(), ctx.clone());
+@@ -124,4 +125,7 @@ impl GpuHub {
+     pub fn view(&self) -> GpuView {
+         let sh = &self.inner.sh;
++        if crate::lab::on() {
++            return GpuView::demo(crate::lab::now() as f32);
++        }
+         if sh.demo {
+             // Animates with the frames the app's refresh draws anyway (no frames of its own).
+diff --git a/src/gpu/model.rs b/src/gpu/model.rs
+index baa17b1..1b3ae29 100644
+--- a/src/gpu/model.rs
++++ b/src/gpu/model.rs
+@@ -5,5 +5,5 @@
+ 
+ use std::sync::Arc;
+-use std::time::Instant;
++use crate::lab::Instant;
+ 
+ /// Samples kept per history (one per refresh tick, oldest first), the same length as the Processes cards.
+diff --git a/src/gpu/procs.rs b/src/gpu/procs.rs
+index a785337..711528e 100644
+--- a/src/gpu/procs.rs
++++ b/src/gpu/procs.rs
+@@ -6,5 +6,6 @@
+ use std::collections::HashMap;
+ use std::ptr::null;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::HANDLE;
+diff --git a/src/main.rs b/src/main.rs
+index c35189d..fcc24b6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -9,4 +9,5 @@ mod glass;
+ mod gpu;
+ mod gpuui;
++mod lab;
+ mod mcp;
+ mod mcpui;
+@@ -25,4 +26,7 @@ fn main() -> eframe::Result<()> {
+         return Ok(());
+     }
++    if lab::dump::wanted() {
++        return Ok(());
++    }
+     let icon = egui::IconData {
+         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba")).to_vec(),
+@@ -44,7 +48,8 @@ fn main() -> eframe::Result<()> {
+         .map(|s| s.split(',').filter_map(|v| v.trim().parse::<f32>().ok()).collect::<Vec<_>>())
+         .filter(|v| v.len() == 2)
+-        .map_or([1200.0, 780.0], |v| [v[0].max(780.0), v[1].max(520.0)]);
++        .map_or([1200.0, 780.0], |v| [v[0].max(780.0), v[1].max(520.0)])
++        .map(|v| v * lab::scale());
+     let options = eframe::NativeOptions {
+-        viewport: viewport
++        viewport: lab::window(viewport)
+             .with_title("Glassbox")
+             .with_app_id("glassbox")
+@@ -56,6 +61,6 @@ fn main() -> eframe::Result<()> {
+             .with_icon(icon),
+         renderer: eframe::Renderer::Glow,
+-        vsync: true,
+-        centered: !offscreen,
++        vsync: !lab::on(),
++        centered: !offscreen && !lab::on(),
+         ..Default::default()
+     };
+diff --git a/src/mcp/bridge.rs b/src/mcp/bridge.rs
+index 3c5af39..ca9f5ad 100644
+--- a/src/mcp/bridge.rs
++++ b/src/mcp/bridge.rs
+@@ -10,5 +10,6 @@ use std::io::{BufRead, Read, Write};
+ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+ use std::sync::{Arc, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::http::{Conn, Fail, MAX_BODY};
+diff --git a/src/mcp/connect/mod.rs b/src/mcp/connect/mod.rs
+index 1e65356..acfe940 100644
+--- a/src/mcp/connect/mod.rs
++++ b/src/mcp/connect/mod.rs
+@@ -19,5 +19,6 @@ mod work;
+ use std::collections::VecDeque;
+ use std::sync::{Arc, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::json::{json, Json};
+@@ -158,4 +159,6 @@ struct Inner {
+ }
+ 
++static LAB_JOBS: Mutex<VecDeque<(Instant, Job)>> = Mutex::new(VecDeque::new());
++
+ #[derive(Clone)]
+ pub struct Connector {
+@@ -173,5 +176,5 @@ impl Connector {
+         }
+         let set = |k: &str| std::env::var_os(k).is_some();
+-        if set("GLASSBOX_MCP_DEMO") {
++        if set("GLASSBOX_MCP_DEMO") || crate::lab::on() {
+             return Self::with(ctx, None, demo(), true);
+         }
+@@ -190,4 +193,5 @@ impl Connector {
+     /// The AI apps on this PC. Empty while they are being looked for, and when there are none.
+     pub fn view(&self) -> Arc<Vec<AiApp>> {
++        self.lab_tick();
+         lock(&self.inner.st).view.clone()
+     }
+@@ -241,4 +245,11 @@ impl Connector {
+     /// Adds a job, and starts the worker if it isn't at work already.
+     fn start(&self, mut s: MutexGuard<'_, State>, job: Job) {
++        if crate::lab::on() {
++            // One after the other, a second each, on the lab's clock.
++            let mut due = lock(&LAB_JOBS);
++            let from = due.back().map_or(Instant::now(), |d| d.0.max(Instant::now()));
++            due.push_back((from + Duration::from_secs(1), job));
++            return;
++        }
+         s.jobs.push_back(job);
+         if std::mem::replace(&mut s.busy, true) {
+@@ -264,4 +275,16 @@ impl Connector {
+     }
+ 
++    fn lab_tick(&self) {
++        while crate::lab::on() {
++            let mut due = lock(&LAB_JOBS);
++            if due.front().is_none_or(|d| Instant::now() < d.0) {
++                return;
++            }
++            let Some((_, job)) = due.pop_front() else { return };
++            drop(due);
++            self.pretend(job);
++        }
++    }
++
+     fn next(&self) -> Option<Job> {
+         let mut s = lock(&self.inner.st);
+@@ -305,5 +328,7 @@ impl Connector {
+     fn pretend(&self, job: Job) {
+         if let Job::Set { id, on } = job {
+-            std::thread::sleep(Duration::from_secs(1));
++            if !crate::lab::on() {
++                std::thread::sleep(Duration::from_secs(1));
++            }
+             self.edit(|s| {
+                 if let Some((app, link)) = s.real.iter_mut().find(|(a, _)| a.id == id) {
+diff --git a/src/mcp/connect/work.rs b/src/mcp/connect/work.rs
+index cb356ae..4584a47 100644
+--- a/src/mcp/connect/work.rs
++++ b/src/mcp/connect/work.rs
+@@ -7,5 +7,6 @@ use std::os::windows::process::CommandExt;
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Stdio};
+-use std::time::{Duration, Instant, SystemTime};
++use std::time::{Duration, SystemTime};
++use crate::lab::Instant;
+ 
+ use super::apps::{self, claude_add, App, By, Places, Seen, Spot, APPS, CLAUDE_REMOVE};
+diff --git a/src/mcp/http.rs b/src/mcp/http.rs
+index 0f8211f..ede4f69 100644
+--- a/src/mcp/http.rs
++++ b/src/mcp/http.rs
+@@ -6,5 +6,6 @@
+ use std::io::{ErrorKind, Read, Write};
+ use std::net::TcpStream;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ const MAX_HEAD: usize = 32 * 1024;
+diff --git a/src/mcp/mod.rs b/src/mcp/mod.rs
+index d3ce657..819647d 100644
+--- a/src/mcp/mod.rs
++++ b/src/mcp/mod.rs
+@@ -26,5 +26,6 @@ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use crate::collector::Control;
+@@ -363,4 +364,7 @@ unsafe extern "system" {
+ /// `n` random bytes as hex.
+ fn random_hex(n: usize) -> String {
++    if crate::lab::on() {
++        return "5e".repeat(n);
++    }
+     let mut b = vec![0u8; n];
+     // SAFETY: the buffer is `n` writable bytes.
+@@ -669,4 +673,7 @@ impl McpHub {
+             hub.inner.cv.notify_all();
+         };
++        if crate::lab::on() {
++            return run();
++        }
+         if std::thread::Builder::new().name("glassbox-mcp-act".into()).spawn(run).is_err() {
+             let why = "Windows is too busy to start this. Try again in a minute.";
+@@ -1052,5 +1059,5 @@ impl McpHub {
+         //   off, starting, elsewhere, failed   the server's other states
+         //   look, full, admin   the other access levels; admin = full access while running as administrator
+-        let kind = std::env::var("GLASSBOX_MCP_DEMO").unwrap_or_default().to_ascii_lowercase();
++        let kind = std::env::var("GLASSBOX_MCP_DEMO").unwrap_or_else(|_| if crate::lab::on() { "quiet".into() } else { String::new() }).to_ascii_lowercase();
+         let is = |w: &str| kind.split(',').any(|k| k.trim() == w);
+         hub.edit(false, |s| {
+diff --git a/src/mcp/tools/gpu.rs b/src/mcp/tools/gpu.rs
+index 53649c7..ae3e887 100644
+--- a/src/mcp/tools/gpu.rs
++++ b/src/mcp/tools/gpu.rs
+@@ -1,5 +1,6 @@
+ //! GPUs and the apps that use them.
+ 
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::{gb, mb, more, note_age, pct, sample};
+diff --git a/src/mcp/tools/network.rs b/src/mcp/tools/network.rs
+index bd4547a..72780b5 100644
+--- a/src/mcp/tools/network.rs
++++ b/src/mcp/tools/network.rs
+@@ -3,5 +3,6 @@
+ use std::collections::{BTreeSet, HashMap};
+ use std::net::{IpAddr, SocketAddr};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::{drive_letter, mb_per_s, more, sample};
+diff --git a/src/mcp/tools/storage.rs b/src/mcp/tools/storage.rs
+index aad1f00..4a5d431 100644
+--- a/src/mcp/tools/storage.rs
++++ b/src/mcp/tools/storage.rs
+@@ -2,5 +2,6 @@
+ 
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::{drive_letter, gb, local_path, mb, mb_per_s, more, moves, pct};
+diff --git a/src/mcp/tools/system.rs b/src/mcp/tools/system.rs
+index 5fe99b2..cfa74eb 100644
+--- a/src/mcp/tools/system.rs
++++ b/src/mcp/tools/system.rs
+@@ -4,5 +4,6 @@ use std::collections::HashMap;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::{gb, local_path, mb, mb_per_s, more, moves, note_age, pct, sample};
+diff --git a/src/mcpui/activity.rs b/src/mcpui/activity.rs
+index 0674912..422ae4b 100644
+--- a/src/mcpui/activity.rs
++++ b/src/mcpui/activity.rs
+@@ -266,5 +266,5 @@ mod tests {
+     #[test]
+     fn requests_find_their_lines() {
+-        let ago = |secs| std::time::Instant::now() - std::time::Duration::from_secs(secs);
++        let ago = |secs| crate::lab::Instant::now() - std::time::Duration::from_secs(secs);
+         let ask = |client: &str, secs| Request {
+             id: secs,
+diff --git a/src/mcpui/card.rs b/src/mcpui/card.rs
+index f6e938c..2f28278 100644
+--- a/src/mcpui/card.rs
++++ b/src/mcpui/card.rs
+@@ -534,5 +534,5 @@ fn items(ui: &mut Ui, r: Rect, id: Id, items: &[String]) {
+ mod tests {
+     use super::*;
+-    use std::time::Instant;
++    use crate::lab::Instant;
+ 
+     use egui::{CentralPanel, Key, Modifiers, MouseWheelUnit, RawInput, Vec2, ViewportId, ViewportInfo};
+diff --git a/src/mcpui/connect.rs b/src/mcpui/connect.rs
+index cc9a47f..2f38ccf 100644
+--- a/src/mcpui/connect.rs
++++ b/src/mcpui/connect.rs
+@@ -2,5 +2,6 @@
+ 
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::{pos2, vec2, Align2, Color32, Galley, Id, Painter, Rect, ScrollArea, Sense, Ui, UiBuilder};
+diff --git a/src/mcpui/page.rs b/src/mcpui/page.rs
+index 82a4e55..a671a2b 100644
+--- a/src/mcpui/page.rs
++++ b/src/mcpui/page.rs
+@@ -352,5 +352,5 @@ mod tests {
+     use super::*;
+     use crate::mcp::Client;
+-    use std::time::Instant;
++    use crate::lab::Instant;
+     use super::widgets::headless::Window;
+ 
+diff --git a/src/net/conns.rs b/src/net/conns.rs
+index b1e7b61..0a8028f 100644
+--- a/src/net/conns.rs
++++ b/src/net/conns.rs
+@@ -5,5 +5,6 @@ use std::mem::{align_of, size_of};
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+ use std::sync::Mutex;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+diff --git a/src/net/info.rs b/src/net/info.rs
+index fd47890..5f343a5 100644
+--- a/src/net/info.rs
++++ b/src/net/info.rs
+@@ -27,5 +27,6 @@ use std::ptr::{addr_of, null, null_mut};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Condvar, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::{
+diff --git a/src/net/known.rs b/src/net/known.rs
+index 6831971..96d78b9 100644
+--- a/src/net/known.rs
++++ b/src/net/known.rs
+@@ -156,5 +156,5 @@ fn render(map: &HashMap<String, Entry>) -> String {
+ impl Store {
+     pub fn load() -> Self {
+-        let path = store_path();
++        let path = if crate::lab::on() { None } else { store_path() };
+         let map = path
+             .as_ref()
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index 0208727..66cb5f4 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -19,5 +19,6 @@ use std::net::{IpAddr, Ipv4Addr};
+ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use crate::demand::Demand;
+@@ -165,4 +166,7 @@ impl NetHub {
+ 
+     pub fn view(&self) -> NetView {
++        if crate::lab::on() {
++            return crate::lab::net::view();
++        }
+         let s = lock(&self.state);
+         NetView {
+@@ -196,4 +200,7 @@ impl NetHub {
+ 
+     fn start_worker(&self) {
++        if crate::lab::on() {
++            return ();
++        }
+         if !self.ctl.worker_started.swap(true, Ordering::AcqRel) {
+             let (state, ctl, ctx) = (self.state.clone(), self.ctl.clone(), self.ctx.clone());
+@@ -204,4 +211,7 @@ impl NetHub {
+ 
+     pub fn is_scanning(&self) -> bool {
++        if crate::lab::on() {
++            return crate::lab::net::is_scanning();
++        }
+         self.ctl.scanning.load(Ordering::Relaxed)
+     }
+@@ -209,4 +219,7 @@ impl NetHub {
+     /// Start LAN discovery. No-op while a scan is already running.
+     pub fn scan(&self) {
++        if crate::lab::on() {
++            return crate::lab::net::scan();
++        }
+         if self.ctl.scanning.swap(true, Ordering::AcqRel) {
+             return;
+@@ -238,4 +251,7 @@ impl NetHub {
+ 
+     pub fn cancel_scan(&self) {
++        if crate::lab::on() {
++            return crate::lab::net::cancel_scan();
++        }
+         self.ctl.scan_cancel.store(true, Ordering::Relaxed);
+     }
+@@ -243,4 +259,7 @@ impl NetHub {
+     /// Full TCP port scan of one device. No-op if that device is already being scanned.
+     pub fn scan_ports(&self, ip: Ipv4Addr) {
++        if crate::lab::on() {
++            return crate::lab::net::scan_ports(ip);
++        }
+         let cancel = Arc::new(AtomicBool::new(false));
+         {
+@@ -260,4 +279,7 @@ impl NetHub {
+     /// Stop every running port scan (results found so far are kept).
+     pub fn cancel_ports(&self) {
++        if crate::lab::on() {
++            return crate::lab::net::cancel_ports();
++        }
+         for cancel in lock(&self.ctl.port_jobs).values() {
+             cancel.store(true, Ordering::Relaxed);
+@@ -266,4 +288,7 @@ impl NetHub {
+ 
+     pub fn ports_scanning(&self, ip: Ipv4Addr) -> bool {
++        if crate::lab::on() {
++            return crate::lab::net::ports_scanning(ip);
++        }
+         lock(&self.ctl.port_jobs).contains_key(&ip)
+     }
+@@ -272,4 +297,7 @@ impl NetHub {
+     /// is open. Cheap to call every frame.
+     pub fn watch(&self, target: Option<(&str, Ipv4Addr)>) {
++        if crate::lab::on() {
++            return crate::lab::net::watch(target.map(|t| t.0));
++        }
+         let mut w = lock(&self.ctl.watch);
+         if w.as_ref().map(|(k, ip)| (k.as_str(), *ip)) != target {
+@@ -279,4 +307,7 @@ impl NetHub {
+ 
+     pub fn wake(&self, mac: Mac) -> Result<(), String> {
++        if crate::lab::on() {
++            return Ok(());
++        }
+         let bcast = self.view().devices.subnet.map(|(net, prefix)| {
+             let host_bits = 32 - prefix.min(32) as u32;
+@@ -289,4 +320,7 @@ impl NetHub {
+     /// Give a device a name (None clears it). Persisted in %APPDATA%\Glassbox\devices.tsv.
+     pub fn rename(&self, key: &str, name: Option<String>) {
++        if crate::lab::on() {
++            return crate::lab::net::rename(key, name);
++        }
+         let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+         lock(&self.known).set_name(key, name.clone());
+@@ -308,4 +342,7 @@ impl NetHub {
+     /// Look up the public IP (contacts an outside service; only on the user's request).
+     pub fn fetch_public_ip(&self) {
++        if crate::lab::on() {
++            return crate::lab::net::fetch_public_ip();
++        }
+         let (state, ctx) = (self.state.clone(), self.ctx.clone());
+         let set = move |v: PublicIp| {
+@@ -324,4 +361,7 @@ impl NetHub {
+     /// Scan for nearby Wi‑Fi networks.
+     pub fn wifi_scan(&self) {
++        if crate::lab::on() {
++            return crate::lab::net::wifi_scan();
++        }
+         let (state, ctx) = (self.state.clone(), self.ctx.clone());
+         let begin = || Arc::make_mut(&mut lock(&self.state).wifi).scanning = true;
+@@ -347,4 +387,7 @@ impl NetHub {
+     /// Reset a TCP connection (needs administrator).
+     pub fn close_conn(&self, c: &Conn) -> Result<(), String> {
++        if crate::lab::on() {
++            return Ok(());
++        }
+         conns::close(c)
+     }
+diff --git a/src/net/model.rs b/src/net/model.rs
+index 06cbb2e..04ae49a 100644
+--- a/src/net/model.rs
++++ b/src/net/model.rs
+@@ -6,5 +6,5 @@
+ use std::collections::VecDeque;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+-use std::time::Instant;
++use crate::lab::Instant;
+ 
+ pub type Mac = [u8; 6];
+diff --git a/src/net/probe.rs b/src/net/probe.rs
+index a601379..9000f9c 100644
+--- a/src/net/probe.rs
++++ b/src/net/probe.rs
+@@ -5,5 +5,5 @@ use std::mem::size_of_val;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+ use std::ptr::{null, null_mut};
+-use std::time::Instant;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, NO_ERROR};
+diff --git a/src/net/resolve.rs b/src/net/resolve.rs
+index f25c088..e9c5c7f 100644
+--- a/src/net/resolve.rs
++++ b/src/net/resolve.rs
+@@ -8,5 +8,6 @@ use std::net::IpAddr;
+ use std::ptr::null_mut;
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Networking::WinSock::{
+diff --git a/src/net/scan/proto.rs b/src/net/scan/proto.rs
+index bf095c2..2448528 100644
+--- a/src/net/scan/proto.rs
++++ b/src/net/scan/proto.rs
+@@ -5,5 +5,6 @@ use std::io::{Read, Write};
+ use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+ use std::os::windows::io::AsRawSocket;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_MULTICAST_IF, SIO_UDP_CONNRESET, WSAIoctl};
+diff --git a/src/net/scan.rs b/src/net/scan.rs
+index 3d3b751..d3085bd 100644
+--- a/src/net/scan.rs
++++ b/src/net/scan.rs
+@@ -20,5 +20,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use super::ScanSink;
+diff --git a/src/netui/conns.rs b/src/netui/conns.rs
+index 803d605..f3b64f5 100644
+--- a/src/netui/conns.rs
++++ b/src/netui/conns.rs
+@@ -12,5 +12,6 @@ use std::collections::{HashMap, HashSet};
+ use std::net::{IpAddr, SocketAddr};
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::{
+diff --git a/src/netui/devices.rs b/src/netui/devices.rs
+index e25a3b0..eadabb9 100644
+--- a/src/netui/devices.rs
++++ b/src/netui/devices.rs
+@@ -2043,4 +2043,7 @@ pub(crate) fn web_url(d: &Device) -> Option<String> {
+ /// Open a URL in the default browser. ShellExecute can stall on shell extensions, so it runs off the UI thread.
+ pub(crate) fn open_url(url: String) {
++    if crate::lab::on() {
++        return;
++    }
+     let _ = std::thread::Builder::new().name("glassbox-open".into()).spawn(move || {
+         use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+diff --git a/src/netui/interfaces.rs b/src/netui/interfaces.rs
+index b49901a..e2c8dd8 100644
+--- a/src/netui/interfaces.rs
++++ b/src/netui/interfaces.rs
+@@ -2,5 +2,6 @@
+ 
+ use std::collections::{HashMap, HashSet, VecDeque};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::{pos2, vec2, Align, Align2, Color32, CursorIcon, Id, Key, Mesh, Painter, Rect, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder};
+@@ -117,4 +118,7 @@ fn chip_w(p: &Painter, text: &str) -> f32 {
+ /// Open Windows Settings ▸ Privacy & security ▸ Location (off the UI thread).
+ fn open_location_settings() {
++    if crate::lab::on() {
++        return;
++    }
+     let _ = std::thread::Builder::new().name("glassbox-settings".into()).spawn(|| {
+         use windows_sys::Win32::UI::Shell::ShellExecuteW;
+diff --git a/src/snap.rs b/src/snap.rs
+index 15f8feb..d4366a2 100644
+--- a/src/snap.rs
++++ b/src/snap.rs
+@@ -7,5 +7,6 @@
+ //! The frame is composited over a dark, softly lit backdrop so translucent glass reads as it would on a desktop.
+ 
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use eframe::icon_data::IconDataExt;
+diff --git a/src/storage/actions.rs b/src/storage/actions.rs
+index 534a701..b878f6f 100644
+--- a/src/storage/actions.rs
++++ b/src/storage/actions.rs
+@@ -800,4 +800,7 @@ pub(crate) fn shell_execute(verb: &str, file: &str, params: Option<&str>) -> Res
+ 
+ fn spawn_shell(verb: &'static str, file: String, params: Option<String>) {
++    if crate::lab::on() {
++        return;
++    }
+     let _ = std::thread::Builder::new().name("glassbox-shell".into()).spawn(move || {
+         let _ = shell_execute(verb, &file, params.as_deref());
+@@ -815,4 +818,7 @@ fn is_runnable(path: &str) -> bool {
+ /// Open a folder (or drive root) in Explorer.
+ pub fn open(path: &str) {
++    if crate::lab::on() {
++        return;
++    }
+     let p = plain_path(path);
+     if p.is_empty() {
+@@ -864,4 +870,7 @@ fn thread_has_visible_window() -> bool {
+ /// Show the Windows Properties dialog for a drive, folder or file.
+ pub fn properties(hwnd: Option<isize>, path: &str) {
++    if crate::lab::on() {
++        return;
++    }
+     let p = plain_path(path);
+     if p.is_empty() {
+diff --git a/src/storage/analyzer.rs b/src/storage/analyzer.rs
+index 9ebee14..bc3b2c8 100644
+--- a/src/storage/analyzer.rs
++++ b/src/storage/analyzer.rs
+@@ -28,5 +28,6 @@ use std::ptr::{null, null_mut};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+diff --git a/src/storage/disks.rs b/src/storage/disks.rs
+index f3c397c..fdfb8e5 100644
+--- a/src/storage/disks.rs
++++ b/src/storage/disks.rs
+@@ -12,5 +12,6 @@ use std::ptr::{null, null_mut};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+diff --git a/src/storage/mod.rs b/src/storage/mod.rs
+index 6be67e8..46f593e 100644
+--- a/src/storage/mod.rs
++++ b/src/storage/mod.rs
+@@ -16,5 +16,6 @@ pub mod volumes;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use crate::demand::Demand;
+@@ -132,4 +133,7 @@ impl StorHub {
+ 
+     pub fn view(&self) -> StorView {
++        if crate::lab::on() {
++            return crate::lab::stor::view();
++        }
+         let s = lock(&self.state);
+         StorView {
+@@ -142,4 +146,7 @@ impl StorHub {
+     /// Messages produced by background actions since the last call (text, is_error).
+     pub fn take_notices(&self) -> Vec<(String, bool)> {
++        if crate::lab::on() {
++            return crate::lab::stor::take_notices();
++        }
+         std::mem::take(&mut lock(&self.state).notices)
+     }
+@@ -152,4 +159,10 @@ impl StorHub {
+     /// Call every frame: Some(page) while the Storage tab is on screen, None otherwise.
+     pub fn set_visible(&self, page: Option<SPage>) {
++        if crate::lab::on() {
++            if page == Some(SPage::Cleanup) {
++                crate::lab::stor::visit_cleanup();
++            }
++            return;
++        }
+         self.ctl.visible.store(page.map_or(0, SPage::code), Ordering::Relaxed);
+         if page.is_some() {
+@@ -205,4 +218,7 @@ impl StorHub {
+ 
+     fn start_worker(&self) {
++        if crate::lab::on() {
++            return ();
++        }
+         if !self.ctl.worker_started.swap(true, Ordering::AcqRel) {
+             let hub = self.clone();
+@@ -213,4 +229,7 @@ impl StorHub {
+     /// Re-read physical disks (model, partitions, health) now.
+     pub fn refresh_disks(&self) {
++        if crate::lab::on() {
++            return crate::lab::stor::refresh_disks();
++        }
+         self.ctl.disks_now.store(true, Ordering::Relaxed);
+     }
+@@ -219,4 +238,7 @@ impl StorHub {
+ 
+     pub fn is_analyzing(&self) -> bool {
++        if crate::lab::on() {
++            return crate::lab::stor::is_analyzing();
++        }
+         self.ctl.analyzing.load(Ordering::Relaxed)
+     }
+@@ -224,4 +246,7 @@ impl StorHub {
+     /// Analyze a folder or drive root (e.g. "C:\\"). Replaces the previous result when done.
+     pub fn analyze(&self, root: String) {
++        if crate::lab::on() {
++            return crate::lab::stor::analyze(root);
++        }
+         if self.ctl.analyzing.swap(true, Ordering::AcqRel) {
+             return;
+@@ -273,4 +298,7 @@ impl StorHub {
+ 
+     pub fn cancel_analyze(&self) {
++        if crate::lab::on() {
++            return crate::lab::stor::cancel_analyze();
++        }
+         self.ctl.analyze_cancel.store(true, Ordering::Relaxed);
+     }
+@@ -279,4 +307,7 @@ impl StorHub {
+     /// picked id from: ids belong to one scan, so the request is dropped if a newer scan replaced it.
+     pub fn recycle_node(&self, seen: &SpaceTree, id: NodeId) {
++        if crate::lab::on() {
++            return crate::lab::stor::recycle_node(seen.node(id).map_or("", |n| &n.name));
++        }
+         let (tree, scan) = {
+             let s = lock(&self.state);
+@@ -386,4 +417,7 @@ impl StorHub {
+     /// Find cleanup opportunities and measure them.
+     pub fn scan_cleanup(&self) {
++        if crate::lab::on() {
++            return crate::lab::stor::scan_cleanup();
++        }
+         if self.ctl.cleanup_scanning.swap(true, Ordering::AcqRel) {
+             return;
+@@ -441,4 +475,7 @@ impl StorHub {
+     /// Perform a cleanup item's action (the UI confirms first).
+     pub fn run_cleanup(&self, id: &str) {
++        if crate::lab::on() {
++            return crate::lab::stor::run_cleanup(id);
++        }
+         self.run_cleanup_of(id, None);
+     }
+@@ -531,4 +568,7 @@ impl StorHub {
+     /// made in Windows Settings since then are kept.
+     pub fn set_sense(&self, new: StorageSense) {
++        if crate::lab::on() {
++            return crate::lab::stor::set_sense(new);
++        }
+         let generation = self.ctl.sense_gen.fetch_add(1, Ordering::AcqRel) + 1;
+         // Show the change at once; the read-back below confirms (or corrects) it.
+@@ -607,4 +647,7 @@ impl StorHub {
+ 
+     pub fn set_label(&self, root: String, label: String) {
++        if crate::lab::on() {
++            return crate::lab::stor::set_label(&root, &label);
++        }
+         let hub = self.clone();
+         spawn_named("glassbox-label", move || match hub.rename_now(&root, &label) {
+@@ -615,4 +658,7 @@ impl StorHub {
+ 
+     pub fn eject(&self, letter: char) {
++        if crate::lab::on() {
++            return crate::lab::stor::eject(letter);
++        }
+         let hub = self.clone();
+         spawn_named("glassbox-eject", move || match hub.eject_now(letter) {
+@@ -624,4 +670,7 @@ impl StorHub {
+     /// Open Windows' own Format dialog for a drive (refused for the system drive).
+     pub fn format_dialog(&self, hwnd: Option<isize>, letter: char) {
++        if crate::lab::on() {
++            return ();
++        }
+         let hub = self.clone();
+         spawn_named("glassbox-format", move || {
+diff --git a/src/storage/model.rs b/src/storage/model.rs
+index d92c34c..d8cdfbe 100644
+--- a/src/storage/model.rs
++++ b/src/storage/model.rs
+@@ -3,5 +3,6 @@
+ 
+ use std::collections::VecDeque;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ /// History length for storage sparklines (one sample per second).
+diff --git a/src/storage/perf.rs b/src/storage/perf.rs
+index 8274950..35bc546 100644
+--- a/src/storage/perf.rs
++++ b/src/storage/perf.rs
+@@ -6,5 +6,6 @@
+ 
+ use std::ptr::null;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::System::Performance::{
+diff --git a/src/storage/volumes.rs b/src/storage/volumes.rs
+index f193bb4..4561d53 100644
+--- a/src/storage/volumes.rs
++++ b/src/storage/volumes.rs
+@@ -14,5 +14,6 @@ use std::ptr::{null, null_mut};
+ use std::sync::mpsc;
+ use std::sync::{Mutex, MutexGuard, OnceLock};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use windows_sys::Win32::Foundation::{
+diff --git a/src/storui/cleanup.rs b/src/storui/cleanup.rs
+index e1645ca..a302ce9 100644
+--- a/src/storui/cleanup.rs
++++ b/src/storui/cleanup.rs
+@@ -13,5 +13,6 @@ use std::collections::HashSet;
+ use std::f32::consts::{FRAC_PI_2, TAU};
+ use std::sync::Arc;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::text::{LayoutJob, TextFormat, TextWrapping};
+diff --git a/src/storui/disks.rs b/src/storui/disks.rs
+index cf69fb9..04499ad 100644
+--- a/src/storui/disks.rs
++++ b/src/storui/disks.rs
+@@ -6,5 +6,6 @@
+ 
+ use std::sync::atomic::{AtomicU32, Ordering};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::{pos2, vec2, Align2, Color32, CursorIcon, Id, Key, Painter, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder};
+diff --git a/src/storui/overview.rs b/src/storui/overview.rs
+index a4d9a41..2d9a63b 100644
+--- a/src/storui/overview.rs
++++ b/src/storui/overview.rs
+@@ -7,5 +7,6 @@
+ use std::sync::atomic::{AtomicU32, Ordering};
+ use std::sync::{Arc, OnceLock};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::text::{LayoutJob, TextFormat, TextWrapping};
+diff --git a/src/storui/space.rs b/src/storui/space.rs
+index 7553218..6842cc9 100644
+--- a/src/storui/space.rs
++++ b/src/storui/space.rs
+@@ -19,5 +19,6 @@ use std::collections::{HashMap, VecDeque};
+ use std::f32::consts::{PI, TAU};
+ use std::sync::{Arc, Mutex};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++use crate::lab::Instant;
+ 
+ use egui::epaint::{PathShape, PathStroke};
+@@ -702,4 +703,7 @@ mod native {
+     /// Open a document with its default app (never programs: the caller filters those).
+     pub fn open_file(path: String) {
++        if crate::lab::on() {
++            return;
++        }
+         let _ = std::thread::Builder::new().name("glassbox-open".into()).spawn(move || unsafe {
+             let hr = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+@@ -756,5 +760,5 @@ impl SpaceUi {
+ 
+     fn open_picker(&mut self, ctx: &Context, cx: &mut Cx) {
+-        if self.picker.is_some() {
++        if self.picker.is_some() || crate::lab::on() {
+             return;
+         }
+diff --git a/src/win.rs b/src/win.rs
+index 1d7d4e3..f86cb90 100644
+--- a/src/win.rs
++++ b/src/win.rs
+@@ -79,8 +79,14 @@ pub fn com_init() {
+ 
+ pub fn is_admin() -> bool {
++    if crate::lab::on() {
++        return crate::lab::data_is("admin");
++    }
+     unsafe { IsUserAnAdmin() != 0 }
+ }
+ 
+ pub fn relaunch_as_admin() -> bool {
++    if crate::lab::on() {
++        return false;
++    }
+     let Ok(exe) = std::env::current_exe() else {
+         return false;
+@@ -94,4 +100,7 @@ pub fn relaunch_as_admin() -> bool {
+ /// Brings the window up where the user can see it, without taking the keyboard from what they are typing in.
+ pub fn bring_up(hwnd: isize) {
++    if crate::lab::on() {
++        return;
++    }
+     let h = hwnd as HWND;
+     unsafe {
+@@ -107,4 +116,7 @@ pub fn bring_up(hwnd: isize) {
+ 
+ pub fn open_location(path: &str) {
++    if crate::lab::on() {
++        return;
++    }
+     use std::os::windows::process::CommandExt;
+     let _ = std::process::Command::new("explorer.exe")
+@@ -117,4 +129,7 @@ pub fn open_location(path: &str) {
+ /// quickly; the check and the kill use one handle, so the PID can't change hands in between.
+ pub fn kill(pid: u32, created: i64) -> Result<(), String> {
++    if crate::lab::on() {
++        return Ok(());
++    }
+     unsafe {
+         let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+@@ -154,4 +169,7 @@ unsafe extern "system" {
+ /// The system double-click time (Control Panel > Mouse), in seconds.
+ pub fn double_click_secs() -> f32 {
++    if crate::lab::on() {
++        return 0.5;
++    }
+     unsafe { GetDoubleClickTime() as f32 / 1000.0 }
+ }
+@@ -252,5 +270,10 @@ fn to_local(unix: u64) -> Option<SYSTEMTIME> {
+         let mut lft: FILETIME = zeroed();
+         let mut st: SYSTEMTIME = zeroed();
+-        if FileTimeToLocalFileTime(&ft, &mut lft) == 0 || FileTimeToSystemTime(&lft, &mut st) == 0 {
++        if crate::lab::on() {
++            lft = ft; // the lab is in UTC
++        } else if FileTimeToLocalFileTime(&ft, &mut lft) == 0 {
++            return None;
++        }
++        if FileTimeToSystemTime(&lft, &mut st) == 0 {
+             return None;
+         }
+@@ -260,4 +283,7 @@ fn to_local(unix: u64) -> Option<SYSTEMTIME> {
+ 
+ pub fn now_unix() -> u64 {
++    if crate::lab::on() {
++        return crate::lab::unix();
++    }
+     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+ }

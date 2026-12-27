@@ -1,0 +1,356 @@
+/// The local endpoint: http://127.0.0.1:4527/mcp (Streamable HTTP). Port of src/mcp/server.rs.
+///
+/// Only this PC can reach it, and it only listens to programs that know the user's key. Web pages can't get in: a
+/// page's requests carry its Origin, a DNS trick shows in the Host header, and neither knows the key.
+///
+/// One thread waits for connections, for the user's switch and for another window of ours to close, all at once and
+/// without looking twice. Each connection has a thread to itself while it lasts; then that thread waits for the next one.
+namespace mcp.server
+
+// All in seconds.
+/// A connection may stay open this long without a request.
+const IDLE: f64 = 120.0
+/// How often a port that Windows won't give us is tried again.
+const RETRY: f64 = 2.0
+/// On an open event stream something is sent this often.
+const PULSE: f64 = 10.0
+const MAX_CONNS: u32 = 48
+/// Of a list of messages, only this many are read.
+const MAX_BATCH: u64 = 32
+
+/// A request being worked on, by session and request id, with the flag that calls it off.
+struct Work { session: str, id: str, off: os.Flag }
+
+struct Busy {
+    conns: u32 = 0
+    work: Vec<Work> = []
+}
+
+/// What all connections share.
+@derive(Copy)
+pub struct Desk {
+    hub: mcp.McpHub, busy: os.Global, crew: os.Crew
+    /// The only port to try (tests).
+    forced: Option<u16>
+}
+
+/// What the server's thread needs. Made before it starts: while it only waits, it allocates nothing, which saves 1 MB.
+pub fn Desk.new(hub: mcp.McpHub) -> Desk needs { os.Host } { Desk { hub, busy: os.Global.new<Busy>(Busy {}), crew: os.Crew.new<Guest>(), forced: mcp.forced_port() } }
+
+priv fn Desk.with<R>(d: Desk, body: (mut Busy) -> R from { body }) -> R needs { os.Host } { d.busy.with<Busy, R>(body) }
+
+enum Bound {
+    Ours(os.Door)
+    /// Another window of ours has it.
+    Elsewhere(u16)
+    Failed(str)
+}
+
+/// The usual port, or the one used last time; if other programs have both, any free one (the bridge finds it).
+priv fn bind(last: u16, forced: Option<u16>) -> Bound needs { os.Host } {
+    if forced is .Some(p) { return only(p) }
+    for port in [last, mcp.PORT] {
+        if os.Door.open(port) is .Ok(d) { return .Ours(d) }
+        // Only this user's: another account's window (fast user switching) serves that account.
+        if mcp.who.listener(port) is .Some(pid) && pid != os.Kernel.current_process_id() && os.same_session(pid)
+            && collector.program_of(pid) is .Some(path) && mcp.who.is_ours(path) { return .Elsewhere(port) }
+    }
+    only(0)
+}
+
+priv fn only(port: u16) -> Bound needs { os.Host } {
+    match move os.Door.open(port) {
+        .Ok(d) => .Ours(d)
+        .Err(e) => .Failed(move e)
+    }
+}
+
+/// The server's thread. It lives until the program ends and sleeps whenever there is nothing to do: while AI access
+/// is switched off, while nobody knocks, and while another window of ours has the port.
+pub fn serve(desk: Desk) needs { os.Host } {
+    let hub = desk.hub
+    while true {
+        let (on, epoch) = hub.wanted()
+        if !on {
+            hub.door.wait_forever()
+            continue
+        }
+        match move bind(hub.last_port(), desk.forced) {
+            .Ours(d) => desk.open(d, epoch)
+            .Elsewhere(port) => {
+                hub.set_status(epoch, .Elsewhere)
+                await_turn(hub, port)
+            }
+            .Failed(why) => {
+                hub.set_status(epoch, .Failed(move why))
+                let _ = hub.door.wait(RETRY)
+            }
+        }
+    }
+}
+
+/// The turn to serve on `port`. Whoever listens there has it, so the others can sleep until it ends.
+priv fn turn(port: u16) -> os.Turn needs { os.Host } { os.Turn.numbered("Local\\${brand.ID}-mcp-", port.to_u32()) }
+
+/// Sleeps until the window that serves on `port` stops doing so, or our user changes their mind.
+priv fn await_turn(hub: mcp.McpHub, port: u16) needs { os.Host } {
+    let t = turn(port)
+    // Free although somebody listens: it has only just begun. Then time has to do.
+    if t.take() {
+        t.give_back()
+        let _ = hub.door.wait(RETRY)
+    } else {
+        match t.wait(hub.door) {
+            .Some(ours) => if ours {
+                t.give_back()
+                // A window that was ended loses the turn a moment before Windows frees its port.
+                for _ in 0..20u32 { if mcp.who.listener(port) is .None || hub.door.wait(0.1) { break } }
+            }
+            .None => { let _ = hub.door.wait(RETRY) }
+        }
+    }
+    t.close()
+}
+
+/// Serves on `d` for as long as the user's choices are those of `epoch`.
+pub fn Desk.open(d: Desk, door: os.Door, epoch: u64) needs { os.Host } {
+    let hub = d.hub
+    let t = turn(door.port)
+    let mine = t.take()
+    if door.report_to(hub.door) {
+        hub.set_port(door.port)
+        hub.set_status(epoch, .On { port: door.port })
+        while hub.epoch() == epoch {
+            match door.accept() {
+                .Guest(tcp, peer) => d.welcome(tcp, peer, door.port, epoch)
+                .Nobody => hub.door.wait_forever()
+                .Failed => { let _ = hub.door.wait(0.05) }
+            }
+        }
+    } else {
+        hub.set_status(epoch, .Failed("Windows closed the port again."))
+        let _ = hub.door.wait(RETRY)
+    }
+    door.close()
+    if mine { t.give_back() }
+    t.close()
+}
+
+const TEXT: str = "text/plain; charset=utf-8"
+const JSON: str = "application/json"
+
+/// A new connection on its way to a thread.
+struct Guest { session: Session, tcp: os.Tcp }
+
+/// Serves a new connection on a thread of the crew. Any program on this PC could go on connecting, with or without the key: there
+/// are at most MAX_CONNS at a time.
+priv fn Desk.welcome(d: Desk, tcp: os.Tcp, peer: std.sys.SocketAddr, port: u16, epoch: u64) needs { os.Host } {
+    let local: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let room = d.with() { mut b =>
+        let room = b.conns < MAX_CONNS
+        if room { b.conns += 1 }
+        room
+    }
+    if !room {
+        let conn = mcp.http.Conn.new(tcp)
+        let _ = try mcp.http.reply(tcp, 503, TEXT, "", "Too many connections.", false)
+        conn.close()
+        return
+    }
+    let .Some(guest) = d.crew.give(Guest { session: Session { desk: d, epoch, local, peer }, tcp }) else { return }
+    if !os.launched(std.sys.Thread.spawn(move guest, os.named("${brand.ID}-mcp-conn")) { move g => attend(move g) }) {
+        tcp.close()
+        d.with() { mut b => b.conns -= 1 }
+    }
+}
+
+/// A thread for connections: this one, and then whichever comes.
+priv fn attend(move g: Guest) needs { os.Host } {
+    let d = g.session.desk
+    while true {
+        let Guest { session, tcp } = move g
+        session.run(tcp)
+        d.with() { mut b => b.conns -= 1 }
+        g = d.crew.next<Guest>()
+    }
+}
+
+/// One connection.
+struct Session {
+    desk: Desk
+    epoch: u64
+    local: std.sys.SocketAddr
+    peer: std.sys.SocketAddr
+    /// Looked up with the first real request.
+    program: Option<Option<str>> = .None
+}
+
+/// Same time for a wrong key as for the right one.
+priv fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d = d | (a.byte(i) ^ b.byte(i)) }
+    d == 0
+}
+
+/// "localhost", "127.0.0.1" or "[::1]", with or without a port.
+priv fn local_host(host: str) -> bool {
+    if host.starts_with("[") { return mcp.before(host[1..].clone(), ']') == "::1" }
+    // Cut off what follows the last colon if it is a number (or nothing).
+    let end = host.len()
+    let i = host.len()
+    while i > 0 {
+        i -= 1
+        let c = host.byte(i)
+        if c == ':' {
+            end = i
+            break
+        }
+        if c < '0' || c > '9' { break }
+    }
+    let name = host[0..end]
+    name == "127.0.0.1" || mcp.same_fold(name, "localhost")
+}
+
+/// Requests from web pages say where the page is from. Only pages of this PC may ask (they need the key too); apps
+/// built on web technology use schemes of their own.
+priv fn good_origin(origin: str) -> bool {
+    let .Some(at) = (try origin.find("://")).ok() else { return false } // "null": a sandboxed page or a local file
+    let scheme = origin[0..at]
+    if scheme == "http" || scheme == "https" { local_host(origin[at + 3..]) } else { true }
+}
+
+/// Why a request isn't let in.
+@derive(Eq, Show)
+struct Refusal { status: u16, extra: str = "", why: str }
+
+/// What is wrong with a request before its content matters.
+priv fn door(r: mcp.http.Request, key: str) -> Option<Refusal> {
+    let me = brand.NAME
+    if r.headers.get("host") is .Some(h) && !local_host(h) { return .Some(Refusal { status: 403, why: "Only this PC can use $me." }) }
+    if r.headers.get("origin") is .Some(o) && !good_origin(o) { return .Some(Refusal { status: 403, why: "Web pages can't use $me." }) }
+    let path = util.trim_end_matches(r.path, "/")
+    if path == "" && r.method == "GET" { return .Some(Refusal { status: 200, why: "$me is open. AI apps connect to /mcp here; the AI page in $me sets them up." }) }
+    if path != "/mcp" { return .Some(Refusal { status: 404, why: "There is nothing here. AI apps connect to /mcp." }) }
+    if r.method != "POST" { return .Some(Refusal { status: 405, extra: "Allow: POST\r\n", why: "Send messages with POST." }) }
+    let known = false
+    if r.headers.get("authorization") is .Some(a) && mcp.cut(a, ' ') is .Some((scheme, sent)) && mcp.same_fold(scheme, "bearer") { known = same(mcp.trim(sent), key) }
+    if !known { return .Some(Refusal { status: 401, extra: "WWW-Authenticate: Bearer realm=\"$me\"\r\n", why: "The key is missing or out of date. Copy the setup from the AI page in $me again." }) }
+    if !mcp.same_fold(mcp.trim(mcp.before(r.headers.or_empty("content-type"), ';')), JSON) { return .Some(Refusal { status: 415, why: "Messages are application/json." }) }
+    .None
+}
+
+priv fn Session.run(move s: Session, tcp: os.Tcp) needs { os.Host } {
+    let conn = mcp.http.Conn.new(tcp)
+    loop {
+        match move try conn.read_request(IDLE) {
+            .Ok(r) => {
+                if s.desk.hub.epoch() != s.epoch || (try s.serve(mut conn, r)).is_err() || !r.keep_alive { break }
+            }
+            .Err(f) => {
+                if f is .Bad(status, why) { let _ = try mcp.http.reply(tcp, status, TEXT, "", why, false) }
+                break
+            }
+        }
+    }
+    conn.close()
+}
+
+priv fn Session.serve(mut s: Session, mut conn: mcp.http.Conn, r: mcp.http.Request) needs { os.Host } fails { mcp.http.Fail } {
+    let tcp = conn.tcp
+    if door(r, s.desk.hub.key()) is .Some(no) { return mcp.http.reply(tcp, no.status, TEXT, no.extra, no.why, r.keep_alive)? }
+    let msg = match move read(r.body) {
+        .Ok(j) => move j
+        .Err(e) => { return mcp.http.reply(tcp, 400, JSON, "", mcp.rpc.not_json(e).text(), r.keep_alive)? }
+    }
+    // One revision (2025-03-26) allowed several messages at once.
+    if msg is .Arr(list) {
+        let out: Vec<mcp.json.Json> = []
+        for i in 0..std.num.min(list.len(), MAX_BATCH) {
+            let (a, _) = s.handle(conn, r, list[i], false)
+            if a is .Message { body, .. } { out.push(body.clone()) }
+        }
+        return if out.is_empty() { mcp.http.reply(tcp, 202, "", "", "", r.keep_alive)? } else { mcp.http.reply(tcp, 200, JSON, "", mcp.json.Json.Arr(move out).text(), r.keep_alive)? }
+    }
+    let (a, streaming) = s.handle(conn, r, msg, true)
+    match move a {
+        .Accepted => mcp.http.reply(tcp, 202, "", "", "", r.keep_alive)?
+        .Cancel(_) => mcp.http.reply(tcp, 202, "", "", "", r.keep_alive)?
+        .Message { status, body, session } => {
+            if streaming {
+                mcp.http.event(tcp, body.text())?
+                mcp.http.end_events(tcp)?
+            } else {
+                let extra: str = if session is .Some(id) { "Mcp-Session-Id: $id\r\n" } else { "" }
+                mcp.http.reply(tcp, status, JSON, extra, body.text(), r.keep_alive)?
+            }
+        }
+        .Listen { ack, end } => {
+            mcp.http.start_events(tcp)?
+            mcp.http.event(tcp, ack.text())?
+            while s.desk.hub.epoch() == s.epoch {
+                stay(conn, PULSE)?
+                mcp.http.still_here(tcp)?
+            }
+            mcp.http.event(tcp, end.text())?
+            mcp.http.end_events(tcp)?
+        }
+    }
+}
+
+priv fn read(body: [u8]) -> Result<mcp.json.Json, str> {
+    let .Some(text) = (try std.text.from_utf8_slice(body)).ok() else { return .Err("not UTF-8") }
+    mcp.json.parse(text)
+}
+
+/// Holds a quiet stream open for `secs`, asleep. Fails as soon as the app hangs up.
+priv fn stay(conn: mcp.http.Conn, secs: f64) needs { os.Host } fails { mcp.http.Fail } {
+    let end = os.now().plus(secs)
+    loop {
+        let left = end.since(os.now())
+        if left <= 0.0 { return }
+        if conn.waiting() == 0 && conn.tcp.ready(left) && conn.tcp.gone() { fail mcp.http.Fail.Gone }
+        // The app has sent something nobody will read before the stream ends: the socket is never quiet again, so
+        // time has to do.
+        if conn.waiting() > 0 || conn.tcp.ready(0.0) { os.sleep_ms((std.f64.min(end.since(os.now()), 0.25) * 1000.0).to_u64() + 1) }
+    }
+}
+
+/// Answers one message; a tool runs here, on this connection's thread. `stream`: progress may be sent. Also says
+/// whether the reply has become an event stream.
+priv fn Session.handle(mut s: Session, conn: mcp.http.Conn, r: mcp.http.Request, msg: mcp.json.Json, stream: bool) -> (mcp.rpc.Answer, bool) needs { os.Host } {
+    if s.program is .None { s.program = .Some(mcp.who.program(s.peer, s.local)) }
+    let program: Option<str> = s.program.clone() ?? .None
+    let session: str = r.headers.or_empty("mcp-session-id")
+    let may_stream = stream && r.headers.or_empty("accept").contains("text/event-stream")
+    let desk = s.desk
+    let streaming = false
+    let answer = mcp.rpc.handle(msg, .Some(r.headers)) { move call =>
+        let mcp.rpc.Call { tool, args, client, id, progress } = move call
+        let id_text = id.text()
+        let off = os.Flag.new()
+        let flows = os.Flag.new()
+        desk.with() { mut b => b.start(session, id_text, off) }
+        let wire = mcp.Wire { tcp: .Some(conn.tcp), more: conn.waiting() > 0, off, streaming: flows, token: if may_stream { progress.clone() } else { .None } }
+        let reply = desk.hub.call(mcp.Caller { name: move client, program: program.clone(), wire: move wire }, move tool, args)
+        desk.with() { mut b => b.end(session, id_text) }
+        if flows.is_set() { streaming = true }
+        flows.free()
+        off.free()
+        reply
+    }
+    if answer is .Cancel(id) {
+        let text = id.text()
+        // While the list is locked: the flag of a call that isn't on it any more is gone.
+        desk.with() { mut b => for w in b.work { if w.session == session && w.id == text { w.off.set(true) } } }
+    }
+    (move answer, streaming)
+}
+
+/// Notes a call. The same id again takes the place of the first, which can't be called off any more then.
+priv fn Busy.start(mut b: Busy, session: str, id: str, off: os.Flag) {
+    b.end(session, id)
+    b.work.push(Work { session: session.clone(), id: id.clone(), off })
+}
+
+priv fn Busy.end(mut b: Busy, session: str, id: str) { b.work.retain({ w => w.session != session || w.id != id }) }

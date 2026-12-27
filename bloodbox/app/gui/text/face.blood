@@ -1,0 +1,296 @@
+/// Reads TrueType files: which glyph a character has, how wide it is, kerning, line metrics.
+/// Port of the parts of ttf-parser 0.25 (MIT/Apache-2.0) that egui's text layout ends up in.
+///
+/// Of a font file only the tables that are read here are kept: two thirds of it, or less.
+namespace gui
+
+/// Where a font's bytes are.
+enum FontBytes {
+    File(Vec<u8>)
+    /// None: the glyphs are built in (`spare.blood`).
+    BuiltIn
+}
+
+/// The bytes at `at`. Outside the file everything reads as 0, so a damaged font can't stop the program.
+@inline
+fn FontBytes.byte(f: FontBytes, at: u64) -> u8 {
+    match f {
+        .File(b) => if at < b.len() { b[at] } else { 0 },
+        .BuiltIn => 0,
+    }
+}
+@inline
+fn FontBytes.word(f: FontBytes, at: u64) -> u32 {
+    (f.byte(at).to_u32() << 8) | f.byte(at + 1).to_u32()
+}
+/// A signed 16-bit number.
+@inline
+fn FontBytes.short(f: FontBytes, at: u64) -> i32 { f.word(at).to_i16().to_i32() }
+@inline
+fn FontBytes.long(f: FontBytes, at: u64) -> u32 { (f.word(at) << 16) | f.word(at + 2) }
+
+/// Is `tag` one of the tables that `Face` reads? (The others are hints for screens of old, and rules for ligatures, which egui
+/// doesn't use.)
+priv fn is_read(tag: u32) -> bool {
+    match tag {
+        // cmap, glyf, head, hhea, hmtx, kern, loca, maxp, OS/2
+        0x636D_6170 | 0x676C_7966 | 0x6865_6164 | 0x6868_6561 | 0x686D_7478 | 0x6B65_726E | 0x6C6F_6361 | 0x6D61_7870 | 0x4F53_2F32 => true
+        _ => false
+    }
+}
+
+/// Loads the font file at `path`, or `.None` if it isn't there.
+priv fn load_font(path: str) -> Option<FontBytes> needs { os.Host } {
+    let .Some(file) = os.Parts.open(path) else { return .None }
+    defer file.close()
+    let font = trimmed(file)
+    if font.is_empty() { .None } else { .Some(.File(font)) }
+}
+
+/// The font without the tables nobody reads: the same file, but shorter. Empty if it isn't a font.
+priv fn trimmed(file: os.Parts) -> Vec<u8> needs { os.Host } {
+    let top: Vec<u8> = []
+    if !file.read(0, 12, mut top) { return [] }
+    let n = std.bytes.load_u16_be(top, 4).to_u64()
+    if !file.read(12, 16 * n, mut top) { return [] }
+    let entries = [12 + 16 * i for i in 0..n if is_read(std.bytes.load_u32_be(top, 12 + 16 * i))]
+    let size = 12 + 16 * entries.len()
+    for e in entries { size += std.bytes.load_u32_be(top, e + 12).to_u64() }
+    if size > file.len + 12 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push_bytes(top[0..4])
+    push_be(mut out, entries.len().to_u32() << 16)
+    push_be(mut out, 0)
+    let at = 12 + 16 * entries.len()
+    for e in entries {
+        out.push_bytes(top[e..e + 8])
+        push_be(mut out, at.to_u32())
+        out.push_bytes(top[e + 12..e + 16])
+        at += std.bytes.load_u32_be(top, e + 12).to_u64()
+    }
+    for e in entries { if !file.read(std.bytes.load_u32_be(top, e + 8).to_u64(), std.bytes.load_u32_be(top, e + 12).to_u64(), mut out) { return [] } }
+    out
+}
+
+priv fn push_be(mut out: Vec<u8>, v: u32) { for k in [24u32, 16, 8, 0] { out.push((v >> k).to_u8()) } }
+
+/// One font file, with the places of its tables.
+struct Face {
+    pub bytes: FontBytes
+    /// `FontTweak::scale`: the fallback fonts are drawn smaller to go with the text around them.
+    pub tweak: f32
+    pub upem: f32
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub cmap: u64
+    pub glyf: u64
+    pub loca: u64
+    pub long_loca: bool
+    pub glyphs: u32
+    pub hmtx: u64
+    pub advances: u32
+    /// First kerning pair, and how many there are.
+    pub kern: u64
+    pub kern_pairs: u32
+    /// The glyphs of a built-in font.
+    pub spare: Spare = Spare { font: 0 }
+}
+
+/// Built-in font `i` of `SPARE_FONTS`.
+fn Face.built_in(i: u64, tweak: f32) -> Face {
+    let s = SPARE_FONTS[i]
+    Face {
+        bytes: .BuiltIn, tweak, upem: s.upem, ascent: s.ascent, descent: s.descent, line_gap: s.line_gap, cmap: 0, glyf: 0, loca: 0
+        long_loca: false, glyphs: 0, hmtx: 0, advances: 0, kern: 0, kern_pairs: 0, spare: Spare { font: i }
+    }
+}
+
+/// The tables of the font in `bytes`, or `.None` if it isn't a TrueType font.
+fn Face.parse(move file: FontBytes, tweak: f32) -> Option<Face> {
+    let f = Face {
+        bytes: move file, tweak, upem: 0.0, ascent: 0.0, descent: 0.0, line_gap: 0.0, cmap: 0, glyf: 0, loca: 0
+        long_loca: false, glyphs: 0, hmtx: 0, advances: 0, kern: 0, kern_pairs: 0
+    }
+    if f.bytes.long(0) != 0x0001_0000 { return .None }
+    let head: u64 = 0
+    let hhea: u64 = 0
+    let os2: u64 = 0
+    let kern: u64 = 0
+    for i in 0..f.bytes.word(4).to_u64() {
+        let entry = 12 + 16 * i
+        let at = f.bytes.long(entry + 8).to_u64()
+        match f.bytes.long(entry) {
+            0x6865_6164 => { head = at }        // head
+            0x6868_6561 => { hhea = at }        // hhea
+            0x4F53_2F32 => { os2 = at }         // OS/2
+            0x6B65_726E => { kern = at }        // kern
+            0x636D_6170 => { f.cmap = at }      // cmap
+            0x676C_7966 => { f.glyf = at }      // glyf
+            0x6C6F_6361 => { f.loca = at }      // loca
+            0x686D_7478 => { f.hmtx = at }      // hmtx
+            0x6D61_7870 => { f.glyphs = f.bytes.word(at + 4) }  // maxp
+            _ => {}
+        }
+    }
+    if head == 0 || hhea == 0 || f.cmap == 0 || f.glyf == 0 || f.loca == 0 || f.hmtx == 0 { return .None }
+    let upem = f.bytes.word(head + 18)
+    if upem < 16 || upem > 16384 { return .None }
+    f.upem = upem.to_f32()
+    f.long_loca = f.bytes.word(head + 50) != 0
+    f.advances = f.bytes.word(hhea + 34)
+    f.read_metrics(hhea, os2)
+    f.read_kern(kern)
+    .Some(f)
+}
+
+/// `Face::ascender`, `descender` and `line_gap`: the typographic metrics if the font asks for them, else
+/// `hhea`'s, else whatever isn't zero.
+fn Face.read_metrics(mut f: Face, hhea: u64, os2: u64) {
+    let b = f.bytes
+    let typo_asc = if os2 == 0 { 0 } else { b.short(os2 + 68) }
+    let typo_desc = if os2 == 0 { 0 } else { b.short(os2 + 70) }
+    let typo_gap = if os2 == 0 { 0 } else { b.short(os2 + 72) }
+    let use_typo = os2 != 0 && b.word(os2) >= 4 && (b.word(os2 + 62) & 0x80) != 0
+    if use_typo {
+        f.ascent = typo_asc.to_f32()
+        f.descent = typo_desc.to_f32()
+        f.line_gap = typo_gap.to_f32()
+        return
+    }
+    let asc = b.short(hhea + 4)
+    let desc = b.short(hhea + 6)
+    let gap = b.short(hhea + 8)
+    // The line gap comes from OS/2 only where the ascender and descender would too.
+    if os2 != 0 && (asc == 0 || desc == 0) { gap = if typo_asc != 0 || typo_desc != 0 { typo_gap } else { 0 } }
+    if os2 != 0 && asc == 0 { asc = if typo_asc != 0 { typo_asc } else { b.short(os2 + 74) } }
+    if os2 != 0 && desc == 0 { desc = if typo_desc != 0 { typo_desc } else { -b.short(os2 + 76) } }
+    f.ascent = asc.to_f32()
+    f.descent = desc.to_f32()
+    f.line_gap = gap.to_f32()
+}
+
+/// The first horizontal format 0 subtable of the `kern` table. (Newer kerning in `GPOS` isn't used by
+/// egui, so it isn't here either.)
+fn Face.read_kern(mut f: Face, kern: u64) {
+    let b = f.bytes
+    if kern == 0 || b.word(kern) != 0 { return }
+    let at = kern + 4
+    for _ in 0..b.word(kern + 2) {
+        if b.byte(at + 4) == 0 && (b.byte(at + 5) & 1) != 0 {
+            f.kern_pairs = b.word(at + 6)
+            f.kern = at + 14
+            return
+        }
+        at += b.word(at + 2).to_u64()
+    }
+}
+
+/// The glyph for a character, 0 if the font has none.
+fn Face.glyph_id(f: Face, c: u32) -> u32 {
+    let b = f.bytes
+    for i in 0..b.word(f.cmap + 2).to_u64() {
+        let record = f.cmap + 4 + 8 * i
+        let platform = b.word(record)
+        let encoding = b.word(record + 2)
+        let table = f.cmap + b.long(record + 4).to_u64()
+        let format = b.word(table)
+        let id = if !(platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))) { 0 } else if format == 4 { b.segment_glyph(table, c) } else if format == 12 { b.group_glyph(table, c) } else { 0 }
+        if id != 0 { return id }
+    }
+    0
+}
+
+/// `cmap` format 4: a binary search over ranges of characters.
+fn FontBytes.segment_glyph(b: FontBytes, table: u64, c: u32) -> u32 {
+    if c > 0xFFFF { return 0 }
+    let n = (b.word(table + 6) / 2).to_u64()
+    let ends = table + 14
+    let starts = ends + 2 * n + 2
+    let deltas = starts + 2 * n
+    let offsets = deltas + 2 * n
+    let lo: u64 = 0
+    let hi = n
+    while hi > lo {
+        let i = (lo + hi) / 2
+        if b.word(ends + 2 * i) < c {
+            lo = i + 1
+            continue
+        }
+        let start = b.word(starts + 2 * i)
+        if start > c {
+            hi = i
+            continue
+        }
+        let offset = b.word(offsets + 2 * i)
+        let delta = b.word(deltas + 2 * i)
+        if offset == 0 { return (c + delta) & 0xFFFF }
+        if offset == 0xFFFF { return 0 }
+        let id = b.word(offsets + 2 * i + offset.to_u64() + 2 * (c - start).to_u64())
+        return if id == 0 { 0 } else { (id + delta) & 0xFFFF }
+    }
+    0
+}
+
+/// `cmap` format 12: the same for characters past U+FFFF.
+fn FontBytes.group_glyph(b: FontBytes, table: u64, c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = b.long(table + 12).to_u64()
+    while hi > lo {
+        let i = (lo + hi) / 2
+        let group = table + 16 + 12 * i
+        let start = b.long(group)
+        if start > c { hi = i } else if b.long(group + 4) < c { lo = i + 1 } else { return (b.long(group + 8).wrapping_add(c - start)) & 0xFFFF }
+    }
+    0
+}
+
+/// How far the pen moves after a glyph, in font units.
+fn Face.advance(f: Face, glyph: u32) -> f32 {
+    if f.advances == 0 || glyph >= f.glyphs { return 0.0 }
+    let i = if glyph < f.advances { glyph } else { f.advances - 1 }
+    f.bytes.word(f.hmtx + 4 * i.to_u64()).to_f32()
+}
+
+/// How much closer `right` moves to `left`, in font units (usually negative).
+fn Face.kerning(f: Face, left: u32, right: u32) -> f32 {
+    let pair = (left << 16) | right
+    let lo: u64 = 0
+    let hi = f.kern_pairs.to_u64()
+    while hi > lo {
+        let i = (lo + hi) / 2
+        let at = f.kern + 6 * i
+        let here = f.bytes.long(at)
+        if here == pair { return f.bytes.short(at + 4).to_f32() }
+        if here < pair { lo = i + 1 } else { hi = i }
+    }
+    0.0
+}
+
+/// Where a glyph's outline is in the file and how many bytes it has; none for blanks like the space.
+fn Face.glyph_range(f: Face, glyph: u32) -> (u64, u64) {
+    if glyph >= f.glyphs { return (0, 0) }
+    let i = glyph.to_u64()
+    let b = f.bytes
+    let from = if f.long_loca { b.long(f.loca + 4 * i).to_u64() } else { b.word(f.loca + 2 * i).to_u64() * 2 }
+    let to = if f.long_loca { b.long(f.loca + 4 * i + 4).to_u64() } else { b.word(f.loca + 2 * i + 2).to_u64() * 2 }
+    if from >= to { (0, 0) } else { (f.glyf + from, to - from) }
+}
+
+/// The face's sizes at `size` points.
+@derive(Copy, Eq, Show)
+struct Scaled {
+    /// Font units to pixels.
+    pub px: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub row_height: f32 = 0.0
+}
+
+/// `FontImpl::scaled_metrics`
+fn Face.scaled(f: Face, ppp: f32, size: f32) -> Scaled {
+    let pt = size * f.tweak / f.upem
+    let ascent = round_ui(f.ascent * pt)
+    let descent = round_ui(f.descent * pt)
+    let gap = round_ui(f.line_gap * pt)
+    Scaled { px: size * f.tweak * ppp / f.upem, ascent, row_height: ascent - descent + gap }
+}

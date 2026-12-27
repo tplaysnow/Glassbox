@@ -1,0 +1,75 @@
+namespace netui.interfaces
+
+priv fn found(ssid: str, last: u8, rssi: i32, channel: u32, band: f32, connected: bool) -> net.WifiNetwork {
+    net.WifiNetwork { ssid: ssid.clone(), bssid: [2, 0, 0, 0, 0, last], rssi, signal: 50, channel, band_ghz: band, security: "WPA3", connected }
+}
+
+priv fn band_at(channel: u32, band: f32) -> Band { band_of(found("x", 1, -50, channel, band, false)) }
+
+test "bands, also when the driver doesn't say" {
+    assert band_at(1, 5.955) == .G6 && band_at(36, 5.18) == .G5 && band_at(6, 2.437) == .G24 && band_at(6, 0.0) == .G24 && band_at(100, 0.0) == .G5 && band_at(3, std.f32.NAN) == .G24
+}
+
+test "channels on the axis" {
+    assert slot(.G24, 6) == 6.0 && slot(.G5, 36) == 0.0 && slot(.G5, 64) == 7.0 && slot(.G5, 100) == 8.0 && slot(.G5, 144) == 19.0 && slot(.G5, 149) == 20.0 && slot(.G6, 1) == 0.0 && slot(.G6, 5) == 1.0
+    // The squeezed gap has no jump.
+    for c in 36..200u32 { assert slot(.G5, c + 1) > slot(.G5, c) }
+    assert domain(.G24, 0.0) == (-1.2, 15.2)
+    for b in BANDS {
+        let n: u64 = 0
+        while tick(b, n) is .Some(_) { n += 1 }
+        assert n == (if b == .G6 { 60u64 } else { 14 }) && tick(b, std.u64.MAX) is .None
+        for c in [0u32, 1, 14, 233, std.u32.MAX] { assert std.f32.is_finite(slot(b, c)) }
+    }
+}
+
+test "the order of the networks" {
+    let nets = [found("beta", 3, -70, 6, 2.4, false), found("", 2, -40, 36, 5.2, false), found("Alpha", 1, -60, 1, 2.4, false), found("own", 9, -80, 149, 5.7, true), found("alpha", 0, -60, 44, 5.2, false)]
+    let a = Air {}
+    for n in nets { a.names.push(n.ssid.lower()) }
+    arrange(mut a, nets, .Signal, true)
+    assert a.order == [3, 1, 4, 2, 0]
+    arrange(mut a, nets, .Signal, false)
+    assert a.order == [3, 0, 4, 2, 1]
+    // A to Z when `desc`; those without a name last.
+    arrange(mut a, nets, .Name, true)
+    assert a.order == [3, 4, 2, 0, 1]
+    arrange(mut a, nets, .Channel, false)
+    assert a.order == [3, 2, 0, 1, 4]
+    assert row_of(a.order, nets, .Some([2, 0, 0, 0, 0, 1])) == .Some(1) && row_of(a.order, nets, .None) is .None
+}
+
+test "words about a scan" {
+    assert scan_line(0, [false; 3], .None) == "" && scan_line(0, [false; 3], .Some(4)) == "scanned just now"
+    assert scan_line(1, [true, false, false], .Some(59)) == "1 network · scanned 59 s ago"
+    assert scan_line(12, [true, false, true], .Some(61)) == "12 networks · 2.4 GHz, 6 GHz · scanned 1 min ago"
+    assert ago(7_300) == "2 h ago"
+    assert is_location_error("Access is denied.") && is_location_error("LOCATION off") && !is_location_error("Wi‑Fi is turned off.")
+}
+
+priv fn columns_at(w: f32) -> Columns { columns(gui.ltrb(0.0, 0.0, w, 100.0)) }
+
+test "columns leave as the list gets narrow" {
+    assert columns_at(900.0).bssid is .Some(_) && columns_at(879.0).bssid is .None && columns_at(640.0).security is .Some(_) && columns_at(639.0).security is .None
+    assert columns_at(639.0).signal == (527.0, 623.0)
+}
+
+priv fn busy(index: u32, rx: f64) -> net.Adapter { net.Adapter { index, rx_ps: rx, up: true } }
+
+test "traffic is remembered for each adapter" { provide { std.Unsafe } { provide { os.Host } {
+    let st = State.new()
+    let ov = net.Overview { adapters: [busy(1, 5.0), busy(2, std.f64.NAN)], primary: .Some(0), rx_hist: [1.0, 2.0, 5.0], tx_hist: [], updated: .Some(os.Instant { ns: 1 }) }
+    track(mut st, ov)
+    track(mut st, ov)
+    assert st.hist.len() == 2 && st.hist[0].rx == [1.0, 2.0, 5.0] && st.hist[0].tx == [0.0] && st.hist[1].rx == [0.0]
+    ov.adapters = [busy(2, -4.0)]
+    ov.primary = .Some(7)
+    for i in 2..200u64 { ov.updated = .Some(os.Instant { ns: i }); track(mut st, ov) }
+    assert st.hist.len() == 1 && st.hist[0].rx.len() == net.NET_HIST
+    focus(mut st, ov, 2)
+    assert st.expanded == .Some(2) && st.show_all
+    focus(mut st, ov, 55)
+    assert st.expanded == .Some(2)
+} } }
+
+test "half of an odd number" { assert half_up(0) == 0 && half_up(5) == 3 && half_up(6) == 3 }

@@ -1,0 +1,317 @@
+/// Network: the rows of the Connections page, made when there is new data or the view changes. Port of the
+/// rebuild part of src/netui/conns.rs.
+///
+/// Rows and groups are numbers into the connections of the view: row `i` stands for connection `i`. A number for the
+/// version of the data tells when they have to be made again.
+namespace netui.conns
+
+@derive(Copy, Eq, Show)
+priv enum Filter { All, Active, Listening, Udp }
+priv const FILTERS: [Filter; 4] = [.All, .Active, .Listening, .Udp]
+
+priv fn admits(f: Filter, c: net.Conn) -> bool {
+    match f {
+        .All => true
+        .Active => c.proto is .Tcp && c.state is .Some(s) && is_active(s)
+        .Listening => c.proto is .Tcp && c.state == .Some(.Listen)
+        .Udp => c.proto is .Udp
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Mode { List, ByApp }
+
+@derive(Copy, Eq, Show)
+priv enum SortKey { App, Proto, Local, Remote, State }
+
+/// Identity of a connection across refreshes.
+@derive(Copy, Eq)
+priv struct ConnKey { proto: net.Proto, local: std.sys.SocketAddr, remote: Option<std.sys.SocketAddr>, pid: u32 }
+
+priv fn key_of(c: net.Conn) -> ConnKey { ConnKey { proto: c.proto, local: c.local, remote: c.remote, pid: c.pid } }
+
+/// What is worked out once about a connection.
+@derive(Copy)
+priv struct Info {
+    /// Its process, in `names`.
+    who: u64
+    group: u64
+    /// Accepted by one of this PC's listening ports (vs. opened by this PC).
+    inbound: bool
+    rank: u8
+}
+
+/// An app.
+priv struct Group {
+    name: str
+    /// The name in lowercase: apps are told apart by it.
+    key: str
+    /// PID whose icon represents the app.
+    pid: u32
+    pids: u64 = 1
+    shown: u64 = 0
+    /// Shown rows that aren't leftovers (time wait): orders groups so live apps come first.
+    live: u64 = 0
+    listening: u64 = 0
+    /// Where its rows begin in the list of shown rows by app.
+    first: u64 = 0
+    /// "3 connections · 1 listening · 2 processes"
+    sub: str = ""
+    /// "1e100.net, cloudfront.net +3" or "Listening on 135, 445".
+    peers: str = ""
+    collapsed: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Item { Group(u64), Conn(u64) }
+
+priv struct Who { name: str, group: u64 }
+
+priv struct Built {
+    /// The version of the data it was made from.
+    gen: Option<u64> = .None
+    procs_len: u64 = 0
+    /// Counts rebuilds.
+    nr: u64 = 0
+    names: Vec<Who> = []
+    infos: Vec<Info> = []
+    groups: Vec<Group> = []
+    items: Vec<Item> = []
+    total: u64 = 0
+    shown: u64 = 0
+    /// "46 connections · 18 apps", and without the apps.
+    count_full: str = ""
+    count_short: str = ""
+}
+
+/// Memory for a rebuild, used again by the next one.
+priv struct Work {
+    /// Listening TCP ports, those of IPv6 plus 65536.
+    listen: Set<u32> = Set.new()
+    /// PID -> name, name in lowercase -> group.
+    by_pid: Map<u32, u64> = Map.new()
+    by_name: Map<str, u64> = Map.new()
+    /// Remote host names in lowercase, while they are sorted by.
+    hosts: Vec<str> = []
+    hay: str = ""
+    shown: Vec<u64> = []
+    by_app: Vec<u64> = []
+    order: Vec<u64> = []
+    peers: Peers = Peers {}
+}
+
+priv fn port_key(a: std.sys.SocketAddr) -> u32 { a.port().to_u32() + (if a.is_v6() { 65536 } else { 0 }) }
+
+priv fn proto_order(c: net.Conn) -> u32 { (if c.proto is .Udp { 2u32 } else { 0 }) + (if c.local.is_v6() { 1u32 } else { 0 }) }
+
+/// By name first, then by address: what has no remote end comes last.
+priv fn remote_order(c: net.Conn) -> u32 { if c.remote is .None { 2 } else if c.remote_host is .Some(_) { 0 } else { 1 } }
+
+priv fn compare(infos: [Info], groups: [Group], hosts: [str], conns: [net.Conn], key: SortKey, desc: bool, a: u64, b: u64) -> Ordering {
+    let by_name = if infos[a].group == infos[b].group { Ordering.Equal } else { std.Ord.cmp(groups[infos[a].group].key, groups[infos[b].group].key) }
+    let o = match key {
+        .App => by_name
+        .Proto => std.Ord.cmp(proto_order(conns[a]), proto_order(conns[b]))
+        .Local => std.Ord.cmp(conns[a].local.port(), conns[b].local.port()).then(std.Ord.cmp(conns[a].local.ip(), conns[b].local.ip()))
+        .Remote => std.Ord.cmp(remote_order(conns[a]), remote_order(conns[b])).then(std.Ord.cmp(hosts[a], hosts[b])).then(std.Ord.cmp(conns[a].remote, conns[b].remote))
+        .State => std.Ord.cmp(infos[a].rank, infos[b].rank)
+    }
+    if desc { o = o.reverse() }
+    if !(o is .Equal) { return o }
+    if !(by_name is .Equal) { return by_name }
+    std.Ord.cmp(infos[a].rank, infos[b].rank).then(std.Ord.cmp(conns[a].pid, conns[b].pid)).then(std.Ord.cmp(conns[a].remote, conns[b].remote))
+        .then(std.Ord.cmp(conns[a].local, conns[b].local)).then(std.Ord.cmp(proto_order(conns[a]), proto_order(conns[b])))
+}
+
+/// Makes the rows again when the data, the process list or a view setting changed. True if it did.
+priv fn ensure_built(mut st: State, v: net.NetView, cx: pages.Cx) -> bool {
+    let gen = v.gens[net.Page.Connections.index()]
+    let same = st.built.gen == .Some(gen) && st.built.procs_len == cx.procs.len() && st.built.total == v.conns.conns.len()
+    if same && !st.dirty { return false }
+    if !st.dirty { st.refreshed = true }
+    st.dirty = false
+    rebuild(mut st.built, mut st.work, v.conns.conns, cx, st.filter, st.mode, st.sort, st.desc, st.search, st.collapsed)
+    st.built.gen = .Some(gen)
+    true
+}
+
+priv fn has_icon(cx: pages.Cx, pid: u32) -> bool { cx.procs.get_view(pid) is .Some(p) && p.icon is .Some(_) }
+
+/// Which app every connection belongs to, and who opened it.
+priv fn sort_out(mut b: Built, mut w: Work, conns: [net.Conn], cx: pages.Cx) {
+    w.listen.clear()
+    w.by_pid.clear()
+    w.by_name.clear()
+    b.names.clear()
+    b.infos.clear()
+    b.groups.clear()
+    for c in conns { if c.proto is .Tcp && c.state == .Some(.Listen) { let _ = w.listen.insert(port_key(c.local)) } }
+    for c in conns {
+        let who: u64 = 0
+        let group: u64 = 0
+        if w.by_pid.get_view(c.pid) is .Some(n) { who = n.to_owned(); group = b.names[who].group } else {
+            who = b.names.len()
+            w.by_pid.insert(c.pid, who)
+            let name = cx.proc_name(c.pid)
+            let key = std.text.lower(name)
+            if w.by_name.get_view(key) is .Some(g) {
+                group = g.to_owned()
+                b.groups[group].pids += 1
+                // Prefer a PID that has a real icon to represent the app.
+                if !has_icon(cx, b.groups[group].pid) && has_icon(cx, c.pid) { b.groups[group].pid = c.pid }
+            } else {
+                group = b.groups.len()
+                w.by_name.insert(key.clone(), group)
+                b.groups.push(Group { name: name.clone(), key: move key, pid: c.pid })
+            }
+            b.names.push(Who { name: move name, group })
+        }
+        let inbound = c.proto is .Tcp && c.remote is .Some(_) && c.state != .Some(.Listen) && w.listen.contains(port_key(c.local))
+        b.infos.push(Info { who, group, inbound, rank: rank(c) })
+    }
+}
+
+priv fn rebuild(mut b: Built, mut w: Work, conns: [net.Conn], cx: pages.Cx, filter: Filter, mode: Mode, sort: SortKey, desc: bool, search: str, collapsed: Set<str>) {
+    sort_out(mut b, mut w, conns, cx)
+    w.hosts.clear()
+    if sort == .Remote { for c in conns { w.hosts.push(if c.remote_host is .Some(h) && c.remote is .Some(_) { std.text.lower(h) } else { "" }) } }
+
+    let terms = terms_of(search)
+    let searching = !terms.is_empty()
+    let shown = std.mem.take(mut w.shown)
+    shown.clear()
+    for i in 0..conns.len() {
+        if !admits(filter, conns[i]) { continue }
+        if searching {
+            haystack(mut w.hay, b.groups[b.infos[i].group].key, conns[i])
+            let all = for t in terms { if !w.hay.contains(t) { break false } } else { true }
+            if !all { continue }
+        }
+        shown.push(i)
+    }
+    shown.sort_by() { x, y => compare(b.infos, b.groups, w.hosts, conns, sort, desc, x, y) }
+
+    for i in shown {
+        let g = b.infos[i].group
+        b.groups[g].shown += 1
+        if b.infos[i].rank < 7 { b.groups[g].live += 1 }
+        if conns[i].state == .Some(.Listen) { b.groups[g].listening += 1 }
+    }
+    let shown_apps: u64 = 0
+    for g in b.groups { if g.shown > 0 { shown_apps += 1 } }
+
+    b.items.clear()
+    match mode {
+        .List => { for i in shown { b.items.push(.Conn(i)) } }
+        .ByApp => by_app(mut b, mut w, shown, conns, searching, collapsed)
+    }
+
+    b.procs_len = cx.procs.len()
+    b.nr += 1
+    b.total = conns.len()
+    b.shown = shown.len()
+    w.shown = move shown
+    if filter == .All && !searching {
+        b.count_short = plural(b.total, "connection", "connections")
+        b.count_full = "${b.count_short} · ${plural(b.groups.len(), "app", "apps")}"
+    } else {
+        b.count_short = "${util.thousands(b.shown)} of ${util.thousands(b.total)}"
+        b.count_full = "${b.count_short} · ${plural(shown_apps, "app", "apps")}"
+    }
+}
+
+/// The apps with their connections below them, the busiest first.
+priv fn by_app(mut b: Built, mut w: Work, shown: [u64], conns: [net.Conn], searching: bool, collapsed: Set<str>) {
+    // The shown rows once more, those of each app together.
+    let at: u64 = 0
+    w.order.clear()
+    for g in 0..b.groups.len() {
+        b.groups[g].first = at
+        at += b.groups[g].shown
+        if b.groups[g].shown > 0 { w.order.push(g) }
+    }
+    w.by_app.clear()
+    for i in shown { w.by_app.push(i) }
+    for i in shown {
+        let g = b.infos[i].group
+        w.by_app[b.groups[g].first] = i
+        b.groups[g].first += 1
+    }
+    w.order.sort_by() { x, y =>
+        std.Ord.cmp(b.groups[y].live, b.groups[x].live).then(std.Ord.cmp(b.groups[y].shown, b.groups[x].shown)).then(std.Ord.cmp(b.groups[x].key, b.groups[y].key))
+    }
+    for g in w.order {
+        let n = b.groups[g].shown
+        let end = b.groups[g].first
+        b.groups[g].first = end - n
+        b.groups[g].peers = peers_summary(mut w.peers, w.by_app.view_of()[end - n..end], conns)
+        b.groups[g].sub = sub_line(b.groups[g])
+        let folded = !searching && collapsed.contains(b.groups[g].key)
+        b.groups[g].collapsed = folded
+        b.items.push(.Group(g))
+        if !folded { for k in end - n..end { b.items.push(.Conn(w.by_app[k])) } }
+    }
+}
+
+priv fn sub_line(g: Group) -> str {
+    let s = plural(g.shown, "connection", "connections")
+    if g.listening > 0 { s.push(" · ${util.thousands(g.listening)} listening") }
+    if g.pids > 1 { s.push(" · ${g.pids} processes") }
+    s
+}
+
+priv struct Peer { name: str, count: u64 }
+
+priv struct Peers {
+    sites: Vec<str> = []
+    ips: Vec<std.sys.IpAddr> = []
+    listening: Vec<u16> = []
+    udp: Vec<u16> = []
+    ranked: Vec<Peer> = []
+}
+
+/// What an app talks to: its busiest remote sites, else the ports it listens on.
+priv fn peers_summary(mut p: Peers, rows: [u64], conns: [net.Conn]) -> str {
+    p.sites.clear()
+    p.ips.clear()
+    p.listening.clear()
+    p.udp.clear()
+    p.ranked.clear()
+    let local_only = false
+    for i in rows {
+        let c = conns[i]
+        if c.remote is .Some(r) {
+            if remote_scope(c) is .Loopback || net.addr.is_unspecified(r.ip()) { local_only = true } else if c.remote_host is .Some(h) { p.sites.push(site_of(h).to_owned()) } else { p.ips.push(r.ip()) }
+        } else if c.proto is .Udp { p.udp.push(c.local.port()) } else { p.listening.push(c.local.port()) }
+    }
+    // Sorted, the same ones are neighbours and easy to count.
+    p.sites.sort_unstable()
+    for i in 0..p.sites.len() {
+        if i > 0 && p.sites[i] == p.sites[i - 1] { p.ranked[p.ranked.len() - 1].count += 1 } else { p.ranked.push(Peer { name: p.sites[i].clone(), count: 1 }) }
+    }
+    p.ips.sort_unstable()
+    for i in 0..p.ips.len() {
+        if i > 0 && p.ips[i] == p.ips[i - 1] { p.ranked[p.ranked.len() - 1].count += 1 } else { p.ranked.push(Peer { name: p.ips[i].text(), count: 1 }) }
+    }
+    if !p.ranked.is_empty() {
+        p.ranked.sort_by() { a, b => std.Ord.cmp(b.count, a.count).then(std.Ord.cmp(a.name, b.name)) }
+        let out = p.ranked[0].name.clone()
+        if p.ranked.len() > 1 { out.push(", "); out.push(p.ranked[1].name) }
+        if p.ranked.len() > 2 { out.push(" +${p.ranked.len() - 2}") }
+        return out
+    }
+    if !p.listening.is_empty() { port_list(mut p.listening, "Listening on ") } else if !p.udp.is_empty() { port_list(mut p.udp, "UDP ") } else if local_only { "This PC only" } else { "" }
+}
+
+/// "Listening on 135, 445, 5040 +2"
+priv fn port_list(mut ports: Vec<u16>, what: str) -> str {
+    ports.sort_unstable()
+    ports.dedup()
+    let out = what.clone()
+    for i in 0..std.num.min(ports.len(), 3) {
+        if i > 0 { out.push(", ") }
+        out.push_u64(ports[i].to_u64())
+    }
+    if ports.len() > 3 { out.push(" +${ports.len() - 3}") }
+    out
+}

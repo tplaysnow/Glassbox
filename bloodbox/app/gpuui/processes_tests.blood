@@ -1,0 +1,241 @@
+namespace gpuui.processes
+
+priv fn proc_(pid: u32, gpu: u64, util: f32, engine: str, dedicated: u64) -> gpu.GpuProc { gpu.GpuProc { pid, gpu, util, engine: engine.clone(), dedicated, shared: dedicated / 10 } }
+
+priv fn ordered(procs: [gpu.GpuProc], rows: [Row], q: str, sort: Sort, desc: bool) -> Vec<(u32, u64)> {
+    let out: Vec<u64> = []
+    order(procs, rows, q, sort, desc, mut out)
+    [(procs[i].pid, procs[i].gpu) for i in out]
+}
+
+test "rows sort and filter" {
+    let procs = [proc_(10, 1, 31.0, "3D", 2000), proc_(20, 1, 12.0, "Video Decode", 600), proc_(30, 2, std.f32.NAN, "3D", 0), proc_(10, 2, 8.0, "Compute", 1300), proc_(40, 1, 12.0, "3D", 400)]
+    let rows = [
+        Row { name: "game.exe", gpu: "RTX 4080" }, Row { name: "Edge", gpu: "RTX 4080" }, Row { name: "dwm.exe", gpu: "UHD Graphics 770" }
+        Row { name: "game.exe", gpu: "UHD Graphics 770" }, Row { name: "obs64.exe", gpu: "RTX 4080" }
+    ]
+    // Busiest first; equal usage breaks by PID; unmeasured last.
+    assert ordered(procs, rows, "", .Usage, true) == [(10, 1), (20, 1), (40, 1), (10, 2), (30, 2)]
+    assert ordered(procs, rows, "", .Usage, false)[0] == (30, 2)
+    // Names sort case-insensitively; the process on two GPUs keeps both rows, busiest first.
+    assert ordered(procs, rows, "", .Name, false) == [(30, 2), (20, 1), (10, 1), (10, 2), (40, 1)]
+    assert ordered(procs, rows, "", .Dedicated, true) == [(10, 1), (10, 2), (20, 1), (40, 1), (30, 2)]
+    // Search: name, PID prefix, engine, GPU.
+    assert ordered(procs, rows, "GAME", .Usage, true) == [(10, 1), (10, 2)]
+    assert ordered(procs, rows, "2", .Usage, true) == [(20, 1)]
+    assert ordered(procs, rows, "obs", .Usage, true) == [(40, 1)]
+    assert ordered(procs, rows, "video", .Usage, true) == [(20, 1)]
+    assert ordered(procs, rows, " uhd ", .Pid, false) == [(10, 2), (30, 2)]
+    assert ordered(procs, rows, "\u{a0}uhd\u{3000}", .Pid, false) == [(10, 2), (30, 2)]
+    assert ordered(procs, rows, "\u{3000}", .Usage, true).len() == 5
+    assert ordered(procs, rows, "nothing", .Usage, true).is_empty()
+}
+
+test "idle rows sort after named engines" {
+    let procs = [proc_(10, 1, 0.0, "", 100), proc_(20, 1, 4.0, "Video Decode", 100), proc_(30, 1, 9.0, "3D", 100), proc_(40, 1, 0.0, "", 100)]
+    let rows = [Row { name: "app", gpu: "GPU" } for _ in 0..4]
+    assert ordered(procs, rows, "", .Engine, false) == [(30, 1), (20, 1), (10, 1), (40, 1)]
+    assert ordered(procs, rows, "", .Engine, true) == [(20, 1), (30, 1), (10, 1), (40, 1)]
+}
+
+test "capitals make no difference" {
+    assert has_fold("Ärger.exe", "äR") && has_fold("ÇOK İYİ", "i\u{307}yi") && has_fold("abc", "") && !has_fold("", "a") && !has_fold("ab", "abc")
+    assert has_fold("aab", "AB") && !has_fold("Zürich", "ü ")
+    assert cmp_fold("Edge", "edge") == .Equal && cmp_fold("a", "B") == .Less && cmp_fold("ab", "A") == .Greater && cmp_fold("", "x") == .Less && cmp_fold("ÖL", "öm") == .Less
+}
+
+/// The page's search field and keyboard in a window for tests.
+priv struct Typing { ui: gui.Ui, input: gui.Input, st: State, cx: pages.Cx = pages.Cx {} }
+
+/// One frame of the page's keyboard handling, in its real order: the search field (toolbar) runs first, then `keys`
+/// (body). Returns what `keys` returned.
+priv fn Typing.frame(mut t: Typing) -> Option<u32> {
+    t.input.time += 0.016666666666666666
+    t.ui.begin_frame(mut t.input)
+    let _ = netui.widgets.search_field(mut t.ui, search_id(), gui.ltrb(10.0, 10.0, 310.0, 40.0), mut t.st.search, "Search")
+    let opened = keys(mut t.ui, mut t.st, t.cx)
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    t.ui.end_frame(mut frame, mut out)
+    opened
+}
+
+priv fn Typing.press(mut t: Typing, key: gui.Key) -> Option<u32> {
+    t.input.events.push(.Key { key, pressed: true, repeat: false, mods: t.input.mods })
+    let opened = t.frame()
+    t.input.events.push(.Key { key, pressed: false, repeat: false, mods: gui.Mods {} })
+    opened
+}
+
+/// A selected row (PID 14220), the search focused and "chrome" typed into it.
+priv fn typing() -> Typing needs { os.Host } {
+    let t = Typing { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, 800.0, 600.0) }, st: State.new() }
+    for pid in [14220u32, 9832] { let _ = t.cx.procs.put(pid, pages.ProcRef { name: "app$pid" }); t.st.order.push(RowKey { pid, gpu: 1 }) }
+    t.st.sel = .Some(RowKey { pid: 14220, gpu: 1 })
+    let _ = t.frame()
+    t.ui.request_focus(search_id())
+    let _ = t.frame()
+    t.input.events.push(.Text("chrome"))
+    let _ = t.frame()
+    assert t.st.search == "chrome" && t.ui.has_focus(search_id())
+    t
+}
+
+test "Enter in the search does not open the selected app" { provide { std.Unsafe } { provide { os.Host } {
+    let t = typing()
+    assert t.press(.Enter) is .None
+    // Enter ends the search input.
+    assert t.st.search == "chrome" && !t.ui.has_focus(search_id())
+    // With the field left, Enter opens the selected app, as long as it is in the list.
+    assert t.press(.Enter) == .Some(14220)
+    t.st.order = [RowKey { pid: 9832, gpu: 1 }]
+    assert t.press(.Enter) is .None
+} } }
+
+test "Esc in the search clears it and keeps the selection" { provide { std.Unsafe } { provide { os.Host } {
+    let t = typing()
+    let _ = t.press(.Escape)
+    assert t.st.search == "" && t.st.sel == .Some(RowKey { pid: 14220, gpu: 1 })
+    // The next Esc (outside the field) clears the selection.
+    let _ = t.press(.Escape)
+    assert t.st.sel is .None
+    t.st.find("\u{a0}uhd\u{3000}")
+    assert t.st.search_text() == "uhd"
+} } }
+
+test "arrows, Home and End" { provide { std.Unsafe } { provide { os.Host } {
+    let t = typing()
+    let _ = t.press(.Enter)
+    let _ = t.press(.ArrowDown)
+    assert picked(t.st) == 9832
+    let _ = t.press(.ArrowDown)
+    assert picked(t.st) == 9832
+    let _ = t.press(.Home)
+    assert picked(t.st) == 14220 && t.st.scroll_to == .Some(0)
+    let _ = t.press(.End)
+    assert picked(t.st) == 9832
+    let _ = t.press(.ArrowUp)
+    let _ = t.press(.ArrowUp)
+    assert picked(t.st) == 14220
+    t.st.sel = .None
+    let _ = t.press(.ArrowUp)
+    assert picked(t.st) == 14220
+} } }
+test "Ctrl+F goes to the search" { provide { std.Unsafe } { provide { os.Host } {
+    let t = typing()
+    let _ = t.press(.Enter)
+    let _ = t.press(.Char('F'))
+    assert !t.ui.has_focus(search_id())
+    t.input.mods.ctrl = true
+    let _ = t.press(.Char('F'))
+    assert t.ui.has_focus(search_id())
+    // Arrows still move the selection from there, Home and End belong to the text.
+    t.input.mods.ctrl = false
+    let _ = t.press(.ArrowDown)
+    let _ = t.press(.Home)
+    assert picked(t.st) == 9832
+} } }
+
+priv fn picked(st: State) -> u32 { if st.sel is .Some(s) { s.pid } else { 0 } }
+
+priv fn cols_at(x: f32, w: f32, multi: bool) -> Cols { columns(gui.rect_at(gui.pos2(x, 0.0), w, 400.0), multi) }
+
+test "columns drop out as the table narrows" {
+    let wide = cols_at(0.0, 1100.0, true)
+    assert wide.gpu is .Some(_) && wide.engine is .Some(_) && wide.shared is .Some(_) && wide.name.to - wide.name.from > 300.0
+    let single = cols_at(0.0, 1100.0, false)
+    assert single.gpu is .None
+    // The smallest window: Shared goes first so the name keeps its room.
+    let small = cols_at(16.0, 748.0, true)
+    assert small.shared is .None && small.engine is .Some(_) && small.gpu is .Some(_) && small.name.to - small.name.from >= NAME_MIN
+    let small1 = cols_at(16.0, 748.0, false)
+    assert small1.shared is .Some(_) && small1.engine is .Some(_)
+    let mid = cols_at(0.0, 600.0, true)
+    assert mid.gpu is .Some(_) && mid.shared is .None && mid.engine is .None
+    let narrow = cols_at(0.0, 560.0, true)
+    assert narrow.gpu is .None && narrow.shared is .None && narrow.engine is .None && narrow.name.to - narrow.name.from >= NAME_MIN
+    // Columns never overlap: from the right to the left, each ends before the one after it begins.
+    for c in [wide, single, small, small1, mid, narrow] {
+        let edge = std.f32.INFINITY
+        for s in [c.shared, .Some(c.dedicated), .Some(c.usage), c.engine, c.gpu, .Some(c.pid), .Some(c.name)] {
+            if s is .Some(x) { assert x.to <= edge && x.from < x.to; edge = x.from }
+        }
+    }
+}
+
+/// The page in a window for tests.
+priv struct Lab { ui: gui.Ui, input: gui.Input, frame: gui.Frame = gui.Frame {}, out: gui.Output = gui.Output {}, st: State, cx: pages.Cx = pages.Cx {} }
+
+priv fn lab(w: f32, h: f32) -> Lab needs { os.Host } { Lab { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h) }, st: State.new() } }
+
+priv fn Lab.draw(mut l: Lab, v: gpu.GpuView) {
+    l.input.time += 0.016666666666666666
+    l.ui.begin_frame(mut l.input)
+    let screen = l.input.screen
+    let at = pages.places(gui.ltrb(16.0, 54.0, screen.max.x - 16.0, screen.max.y - 16.0), 220.0)
+    toolbar(mut l.ui, at.right, mut l.st, v, mut l.cx)
+    body(mut l.ui, at.body, mut l.st, v, mut l.cx)
+    l.ui.end_frame(mut l.frame, mut l.out)
+}
+
+priv fn demo(t: f32, scenario: str) -> gpu.GpuView needs { os.Host } { gpu.demo_view(t, scenario, os.Instant { ns: 5 }) }
+
+test "every scenario at every size" { provide { std.Unsafe } { provide { os.Host } {
+    for (w, h) in [(780.0f32, 520.0f32), (1200.0, 780.0), (2200.0, 1200.0), (300.0, 200.0), (60.0, 60.0)] {
+        for name in ["", "one", "three", "long", "error", "reading", "nogpu", "nan", "idle", "measuring", "noprocs"] {
+            let l = lab(w, h)
+            for i in 0..5u64 {
+                let v = demo(i.to_f32() * 7.0, name)
+                l.st.sort = [Sort.Name, .Pid, .Gpu, .Engine, .Shared][i]
+                l.st.search = if i == 3 { "zzz nothing" } else { "" }
+                if v.procs.len() > 0 { l.st.sel = .Some(RowKey { pid: v.procs[v.procs.len() - 1].pid, gpu: v.procs[v.procs.len() - 1].gpu }); l.st.reveal = true }
+                l.draw(v)
+                assert l.ui.unbalanced == 0 && (l.frame.calls.len() > 0 || w < 100.0)
+            }
+        }
+    }
+} } }
+
+test "numbers that make no sense, and rows that vanish" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab(1200.0, 780.0)
+    let v = demo(1.0, "three")
+    for odd in [std.f32.NAN, std.f32.INFINITY, -7.0, 4.0e30] {
+        for p in mut v.procs { p.util = odd; p.dedicated = std.u64.MAX; p.shared = std.u64.MAX; p.engine = "Ünknown engine with a very long name" }
+        v.procs[0].gpu = 77
+        v.procs[1].pid = 4
+        l.draw(v)
+        v.gpus[0].dedicated_total = .Some(0)
+        l.draw(v)
+    }
+    let many = gpu.GpuView { gpus: v.gpus.clone(), procs_ready: true, updated: v.updated }
+    for i in 0..900u32 { many.procs.push(proc_(i / 2, (i % 2).to_u64(), 1.0, "3D", 7)) }
+    l.st.sel = .Some(RowKey { pid: 449, gpu: 1 })
+    l.st.sort = .Pid
+    l.st.desc = false
+    l.st.reveal = true
+    l.draw(many)
+    l.st.reveal = true
+    l.draw(many)
+    assert l.st.scrolled > 20000.0
+    many.procs.truncate(3)
+    l.draw(many)
+    l.draw(many)
+    assert l.st.scrolled == 0.0 && l.ui.unbalanced == 0
+} } }
+
+test "a rested page asks for nothing" { provide { std.Unsafe } { provide { os.Host } {
+    for name in ["", "three", "long", "measuring", "noprocs", "error"] {
+        for q in ["", "e", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let l = lab(1200.0, 780.0)
+            let v = demo(12.0, name)
+            for p in v.procs { let _ = l.cx.procs.put(p.pid, pages.ProcRef { name: "app ${p.pid}.exe" }) }
+            l.st.search = q.clone()
+            if v.procs.len() > 1 { l.st.sel = .Some(RowKey { pid: v.procs[1].pid, gpu: v.procs[1].gpu }) }
+            for _ in 0..120 { l.draw(v) }
+            let before = std.perf.heap_allocs()
+            for _ in 0..20 { l.draw(v) }
+            assert std.perf.heap_allocs() == before
+            assert l.out.repaint_after == std.f64.INFINITY
+        }
+    }
+} } }

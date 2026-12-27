@@ -1,0 +1,53 @@
+/// Threads for jobs that nobody waits for: pings, lookups, what an AI app was allowed to do.
+namespace os
+
+/// Threads that do one job each, then sleep until the next one comes. They aren't ended: what an ended thread leaves behind adds
+/// up (about 70 KB in the graphics driver, and 1 MB of Blood's if something it made is still in use). So there are only as many
+/// as there were jobs at the same time, however many come. Copies may be used on any thread.
+///
+/// Blood wants to see at the start of a thread what it will do, so whoever has jobs starts the threads:
+///
+/// `let .Some(job) = crew.give(move job) else { return true }`
+/// `os.launched(std.sys.Thread.spawn(job, os.named("net-job")) { move job => while true { work(move job); job = job.crew.next<Job>() } })`
+@derive(Copy)
+pub struct Crew {
+    priv board: Global
+    /// An I/O completion port, which wakes the thread that fell asleep last. So a job that comes again and again is always done by the
+    /// same one. The others stay small: Blood gives a thread 1 MB of its own for texts and lists as soon as it makes one.
+    priv bell: u64
+}
+
+priv struct Board<J> {
+    /// For threads that have nothing to do, and how many such threads there are besides.
+    jobs: Vec<J> = []
+    free: u64 = 0
+}
+
+/// A crew for jobs of the kind `J`. It has no threads yet.
+pub fn Crew.new<J: std.Portable + std.Storable>() -> Crew needs { Host } {
+    Crew { board: Global.new<Board<J>>(Board<J> {}), bell: Kernel.create_port(INVALID_HANDLE, 0, 0, 1000) }
+}
+
+/// Gives `job` to a thread that has nothing to do. If there is none it comes back: start a thread that begins with it.
+pub fn Crew.give<J: std.Portable + std.Storable>(c: Crew, move job: J) -> Option<J> needs { Host } {
+    let job: Option<J> = .Some(move job)
+    let taken = c.board.with<Board<J>, bool> { mut b =>
+        if b.free > 0 && job.take() is .Some(j) {
+            b.free -= 1
+            b.jobs.push(move j)
+            true
+        } else { false }
+    }
+    if taken { let _ = Kernel.post(c.bell, 0, 0, 0) }
+    job
+}
+
+/// For a thread of the crew that is through with its job: waits for the next one.
+pub fn Crew.next<J: std.Portable + std.Storable>(c: Crew) -> J needs { Host } {
+    c.board.with<Board<J>, ()> { mut b => b.free += 1 }
+    loop {
+        if c.board.with<Board<J>, Option<J>>({ mut b => b.jobs.try_pop() }) is .Some(j) { break move j }
+        let (bytes, key, more): (u32, u64, u64) = (0, 0, 0)
+        let _ = Kernel.next_post(c.bell, mut bytes, mut key, mut more, WAIT_FOREVER)
+    }
+}

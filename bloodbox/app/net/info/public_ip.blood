@@ -1,0 +1,128 @@
+/// The public address, asked of an outside service.
+namespace net.info
+
+priv const PUBLIC_IP_SERVICES: [str; 2] = ["api.ipify.org", "icanhazip.com"]
+/// In seconds.
+priv const NET_TIMEOUT: f64 = 4.0
+
+/// This network's public address. Contacts an outside service, so only call it when the user asks. Blocking.
+pub fn public_ip() -> Result<std.sys.IpAddr, str> needs { os.Host } {
+    let last: str = ""
+    for host in PUBLIC_IP_SERVICES {
+        match fetch_ip(host) { .Ok(ip) => return .Ok(ip), .Err(e) => last = e.clone() }
+    }
+    .Err(last)
+}
+
+struct Lookup { host: str, done: u64 }
+
+/// The addresses of a web server, IPv4 first: that's the address people expect to see. Gives up after `NET_TIMEOUT`
+/// (the system resolver itself can take much longer).
+priv fn addresses(host: str) -> Result<Vec<os.SockAddr>, str> needs { os.Host } {
+    let done = os.Kernel.create_event(.None, 0, 0, .None)
+    let made = std.sys.Thread.spawn(Lookup { host: host.clone(), done }, os.small("net-dns")) { move l =>
+        let found = host_addresses(l.host)
+        let _ = os.Kernel.set_event(l.done)
+        found
+    }
+    let thread = match move made {
+        .Ok(t) => move t
+        .Err(_) => { let _ = os.Kernel.close(done); return .Err("Couldn't start the lookup.") }
+    }
+    if os.Kernel.wait(done, (NET_TIMEOUT * 1000.0).to_u32()) != os.WAIT_OBJECT_0 {
+        // It ends when Windows gives up. Nobody waits for that.
+        match move std.hot.try_box_new_shared<std.sys.Thread<Vec<os.SockAddr>>>(move thread) { .Ok(_) => {}, .Err(t) => { let _ = std.sys.Thread.join(move t) } }
+        return .Err("Looking up $host timed out. Check your internet connection.")
+    }
+    let found = std.sys.Thread.join(move thread)
+    let _ = os.Kernel.close(done)
+    if found.is_empty() { return .Err("Couldn't find $host. Check your internet connection.") }
+    found.sort_by() { a, b => std.Ord.cmp(a.family != os.AF_INET, b.family != os.AF_INET) }
+    .Ok(found)
+}
+
+/// Asks Windows' resolver for `host`, port 80. Blocking.
+fn host_addresses(host: str) -> Vec<os.SockAddr> needs { os.Host } {
+    let out: Vec<os.SockAddr> = []
+    if !os.winsock() { return out }
+    let list: u64 = 0
+    // SOCK_STREAM
+    if os.Sockets.addr_info(os.wide(host), .None, os.AddrInfo { kind: 1 }, mut list) != 0 { return out }
+    // ADDRINFOW: the address' size at 16, the address at 32, the next one at 40.
+    let at = list
+    while at != 0 {
+        let b = os.bytes_at(os.load_u64(at + 32), os.load_u64(at + 16))
+        if os.sock_ip(b) is .Some(ip) { out.push(os.sock_addr(ip, 80, if ip is .V6(_) && b.len() >= 28 { std.bytes.load_u32_le(b, 24) } else { 0 })) }
+        at = os.load_u64(at + 40)
+    }
+    if list != 0 { os.Sockets.free_addr_info(list) }
+    out
+}
+
+priv fn fetch_ip(host: str) -> Result<std.sys.IpAddr, str> needs { os.Host } {
+    let to = match addresses(host) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let open: Option<os.Tcp> = .None
+    for i in 0..std.num.min(to.len(), 4) { if open is .None { open = os.Tcp.connect(to[i], NET_TIMEOUT) } }
+    let .Some(s) = open else { return .Err("Couldn't connect to $host. Check your internet connection.") }
+    defer s.close()
+    let ask: Vec<u8> = []
+    ask.push_str("GET / HTTP/1.1\r\nHost: $host\r\nUser-Agent: ${brand.NAME}\r\nConnection: close\r\n\r\n")
+    if !s.send(ask) { return .Err("$host didn't answer in time.") }
+
+    let start = os.now()
+    let answer: Vec<u8> = Vec.with_capacity(1024)
+    let chunk: [u8; 2048] = [0; 2048]
+    loop {
+        match s.recv(mut chunk) {
+            .Some(0) => break
+            .Some(n) => answer.push_bytes(chunk[0..n])
+            .None => { if answer.is_empty() { return .Err("$host didn't answer in time.") }; break }
+        }
+        if answer.len() > 16 * 1024 || start.elapsed() >= 8.0 { break }
+    }
+    if parse_ip_response(answer) is .Some(ip) { .Ok(ip) } else { .Err("$host sent an unexpected answer.") }
+}
+
+/// The text of `b`, None if it isn't UTF-8.
+priv fn text_of(b: [u8]) -> Option<str> { (try std.text.from_utf8(b.to_vec())).ok() }
+
+/// Where `what` starts in `b`.
+priv fn find(b: [u8], what: [u8]) -> Option<u64> {
+    let at = std.bytes.find(b, 0, b.len(), what)
+    if at < b.len() { .Some(at) } else { .None }
+}
+
+/// The address in an HTTP answer whose body is nothing else.
+fn parse_ip_response(answer: [u8]) -> Option<std.sys.IpAddr> {
+    let .Some(split) = find(answer, b"\r\n\r\n") else { return .None }
+    let .Some(head) = text_of(answer[0..split]) else { return .None }
+    let lines = head.lines()
+    if lines.is_empty() || lines[0].split_whitespace().get_cloned(1) != .Some("200") { return .None }
+    let chunked: bool = false
+    for i in 1..lines.len() {
+        let l = std.text.lower(lines[i])
+        if l.starts_with("transfer-encoding:") && l.contains("chunked") { chunked = true }
+    }
+    let body = answer[split + 4..].to_vec()
+    if chunked { body = match dechunk(body) { .Some(b) => b, .None => return .None } }
+    let .Some(text) = text_of(body) else { return .None }
+    (try std.sys.IpAddr.parse(text.trim())).ok()
+}
+
+/// The body of a chunked answer, None if it is damaged or cut short.
+fn dechunk(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let .Some(eol) = find(b[at..], b"\r\n") else { return .None }
+        let .Some(line) = text_of(b[at..at + eol]) else { return .None }
+        let .Some(first) = line.split(";").get_cloned(0) else { return .None }
+        let .Some(size) = (try std.num.parse_u64_radix(first.trim(), 16)).ok() else { return .None }
+        at += eol + 2
+        if size == 0 { return .Some(out) }
+        if size > b.len() - at { return .None }
+        out.push_bytes(b[at..at + size])
+        at += size
+        if at + 2 <= b.len() && b[at] == 13 && b[at + 1] == 10 { at += 2 }
+    }
+}

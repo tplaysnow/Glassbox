@@ -1,0 +1,265 @@
+/// Vertical scroll areas with a floating bar. Port of egui's containers/scroll_area.rs for the one kind the
+/// app uses: `ScrollArea::vertical().auto_shrink([false, false])`.
+namespace gui
+
+/// An animated way to a new offset.
+@derive(Copy)
+priv struct Glide { start: f64, end: f64, to: f32 }
+
+@derive(Copy)
+priv struct ScrollState {
+    offset: f32 = 0.0
+    glide: Option<Glide> = .None
+    /// The bar was needed in the last frame.
+    shown: bool = false
+    too_high: bool = false
+    /// The pointer was on the bar.
+    on_bar: bool = false
+    /// Speed after the content was thrown.
+    speed: f32 = 0.0
+    /// Where on the handle it was grabbed.
+    grabbed_at: Option<f32> = .None
+    inside: Option<Rect> = .None
+}
+
+/// Something wants to be seen: `scroll_to`.
+@derive(Copy)
+priv struct ScrollTarget { min: f32, max: f32, align: Option<Align> }
+
+@derive(Copy)
+priv struct OpenScroll {
+    id: Id
+    state: ScrollState
+    /// How much of the bar shows, 0..1.
+    bar: f32
+    inside: Rect
+    rows: bool
+    dragging: bool
+    /// What wanted to be seen before this scroll area began.
+    outer_target: [Option<ScrollTarget>; 2]
+}
+
+/// How a scroll area starts.
+@derive(Copy)
+pub struct ScrollStyle {
+    /// Scroll there now (`vertical_scroll_offset`).
+    pub offset: Option<f32> = .None
+}
+
+/// What `end_scroll` tells.
+@derive(Copy)
+pub struct Scrolled {
+    pub id: Id
+    /// How far down it is scrolled.
+    pub offset: f32
+    /// The part of the screen it fills.
+    pub inside: Rect
+    pub content: Vec2
+}
+
+/// How far down the scroll area `id` was at the end of the last frame (`scroll_area::State::load`).
+pub fn Ui.scroll_offset(ui: Ui, id: Id) -> Option<f32> { if ui.scrolls.get_view(id) is .Some(s) { .Some(s.offset) } else { .None } }
+
+/// Opens a scroll area that fills the space that is left. What comes until `end_scroll` scrolls.
+pub fn Ui.begin_scroll(mut ui: Ui, id: Id, style: ScrollStyle = ScrollStyle {}) {
+    let s = ui.scrolls.get_cloned(id) ?? ScrollState {}
+    if style.offset is .Some(to) { s.offset = to }
+
+    let bar = ui.animate_bool_responsive(id.with("v"), s.shown)
+    let space = ui.available()
+    let inside = rect_at(space.min, space.width(), std.f32.max(space.height(), MIN_SCROLLED))
+    let content = rect_at(Pos2 { x: inside.min.x, y: inside.min.y - s.offset }, inside.width(), inside.height()).round_to_pixels(ui.ppp).round_ui()
+
+    let clip = ui.clip
+    clip.min.y = inside.min.y - CLIP_MARGIN
+    clip.max.y = inside.max.y + CLIP_MARGIN
+    clip = clip.intersect(ui.clip)
+
+    // Drag the content itself, and throw it.
+    let dt = std.f32.min(ui.dt, 0.1)
+    let dragging = false
+    if ui.enabled && s.too_high {
+        if s.inside is .Some(area) {
+            let r = ui.interact(area, id.with("area"), .Drag)
+            dragging = r.dragged
+            if r.drag_stopped { s.speed = ui.pointer.velocity.y }
+        }
+        if dragging {
+            s.offset -= ui.pointer.delta.y
+            s.glide = .None
+        } else {
+            let friction = 1000.0 * dt
+            if friction > std.f32.abs(s.speed) || std.f32.abs(s.speed) < 20.0 { s.speed = 0.0 } else {
+                s.speed -= if s.speed < 0.0 { -friction } else { friction }
+                s.offset -= s.speed * dt
+                ui.request_repaint()
+            }
+        }
+    }
+    if s.glide is .Some(g) {
+        s.speed = 0.0
+        let k: f32 = if std.f32.abs(s.offset - g.to) < 1.0 { 1.0 } else { glide_part(g, ui.time, dt) }
+        if k < 1.0 { s.offset = lerp(s.offset, g.to, k); ui.request_repaint() } else { s.offset = g.to; s.glide = .None }
+    }
+
+    let outer_target = ui.scroll_to
+    ui.scroll_to = [.None; 2]
+    open_region(mut ui, content, false)
+    ui.clip = clip
+    ui.open_scrolls.push(OpenScroll { id, state: s, bar, inside, rows: false, dragging, outer_target })
+}
+
+/// A scroll area of `count` rows, `row_h` high, with `ui.spacing.y` between them. Only paint the rows from
+/// `.0` to before `.1`: they are the ones that show (`show_rows`).
+pub fn Ui.begin_scroll_rows(mut ui: Ui, id: Id, row_h: f32, count: u64, style: ScrollStyle = ScrollStyle {}) -> (u64, u64) {
+    let before = if style.offset is .Some(to) { to } else { ui.scroll_offset(id) ?? 0.0 }
+    let view_h = std.f32.max(ui.available().height(), MIN_SCROLLED)
+    ui.begin_scroll(id, style)
+    let step = row_h + ui.spacing.y
+    ui.set_height(std.f32.max(step * count.to_f32() - ui.spacing.y, 0.0))
+    let first = std.f32.floor(before / step).to_u64()
+    let last = std.f32.ceil((before + view_h) / step).to_u64() + 1
+    if last > count {
+        let n = last.saturating_sub(first)
+        last = count
+        first = count.saturating_sub(n)
+    }
+    let all = ui.place.max
+    let rows = ltrb(all.min.x, all.min.y + first.to_f32() * step, all.max.x, all.min.y + last.to_f32() * step)
+    ui.begin_scope(rows)
+    ui.skip_ids(first)
+    ui.open_scrolls[ui.open_scrolls.len() - 1].rows = true
+    (first, last)
+}
+
+priv fn ease(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0, 1.0)
+    std.f32.clamp(3.0 * x * x - 2.0 * x * x * x, 0.0, 1.0)
+}
+
+/// The part of what is still left to go in this frame (`interpolation_factor`).
+priv fn glide_part(g: Glide, now: f64, dt: f32) -> f32 {
+    let length = (g.end - g.start).to_f32()
+    let was = ease((now - dt.to_f64() - g.start).to_f32() / length)
+    let is = ease((now - g.start).to_f32() / length)
+    if is < 1.0 { (is - was) / (1.0 - was) } else { 1.0 }
+}
+
+/// Makes the scroll area around it show `r`. `align` says where; without it, just far enough
+/// (`scroll_to_rect`).
+pub fn Ui.scroll_to_rect(mut ui: Ui, r: Rect, align: Option<Align>) {
+    ui.scroll_to = [.Some(ScrollTarget { min: r.min.x, max: r.max.x, align }), .Some(ScrollTarget { min: r.min.y, max: r.max.y, align })]
+}
+
+/// How much further down to go to show `t`.
+priv fn way_to(t: ScrollTarget, top: f32, clip: Rect, offset: f32, gap: f32) -> f32 {
+    if t.align is .Some(a) {
+        let k: f32 = match a { .Min => 0.0, .Center => 0.5, .Max => 1.0 }
+        let from = lerp(t.min, t.max, k) - lerp(top, top + clip.height(), k)
+        // The gap goes above or below, or nowhere.
+        return from + gap * lerp(-1.0, 1.0, k) - offset
+    }
+    if t.min < clip.min.y && t.max < clip.max.y { return -std.f32.min(clip.min.y - t.min + gap, clip.max.y - t.max - gap) }
+    if t.max > clip.max.y && t.min > clip.min.y { return std.f32.min(t.max - clip.max.y + gap, t.min - clip.min.y - gap) }
+    0.0
+}
+
+/// Closes the scroll area: works out how far it is scrolled now and paints the bar.
+pub fn Ui.end_scroll(mut ui: Ui) -> Scrolled {
+    let n = ui.open_scrolls.len()
+    if n == 0 { ui.unbalanced += 1; return Scrolled { id: id(""), offset: 0.0, inside: NOTHING, content: Vec2 {} } }
+    if ui.open_scrolls[n - 1].rows { let _ = ui.end_scope() }
+    let o = ui.open_scrolls[n - 1]
+    ui.open_scrolls.truncate(n - 1)
+    let (id, s, bar, dragging) = (o.id, o.state, o.bar, o.dragging)
+
+    if ui.scroll_to[1] is .Some(t) {
+        let by = way_to(t, ui.place.min.min.y, ui.clip, s.offset, ui.spacing.y)
+        if by != 0.0 {
+            let to = s.offset + by
+            let secs = std.f32.clamp(std.f32.abs(by) / 1000.0, 0.1, 0.3)
+            s.glide = if s.glide is .Some(g) { .Some(Glide { to, ..g }) } else { .Some(Glide { start: ui.time, end: ui.time + secs.to_f64(), to }) }
+            ui.request_repaint()
+        }
+    }
+    ui.scroll_to = o.outer_target
+
+    let content = ui.end_region().size()
+    let outer = rect_at(o.inside.min, std.f32.max(o.inside.width(), content.x), o.inside.height())
+    let too_high = outer.height() < content.y
+    let most = content.y - outer.height()
+
+    let on_area = ui.contains_pointer(outer) && ui.act.dragged is .None || dragging
+    if ui.enabled && on_area {
+        let d = ui.scroll.y
+        if s.offset > 0.0 && d > 0.0 || s.offset < most && d < 0.0 {
+            s.offset -= d
+            ui.scroll.y = 0.0
+            s.glide = .None
+        }
+    }
+
+    if too_high && bar <= 0.0 { bar = ui.animate_bool_responsive(id.with("v"), true) }
+    if bar == 0.0 { s.on_bar = false } else { scroll_bar(mut ui, mut s, id, bar, outer, content.y, most, on_area, dragging) }
+
+    let _ = advance_after(mut ui, outer)
+    if too_high != s.shown { ui.request_repaint() }
+    s.offset = std.f32.max(std.f32.min(s.offset, most), 0.0)
+    s.shown = too_high
+    s.too_high = too_high
+    s.inside = .Some(outer)
+    let _ = ui.scrolls.put(id, s)
+    Scrolled { id, offset: s.offset, inside: outer, content }
+}
+
+/// The handle for `offset`: from its top to its bottom.
+priv fn handle_of(offset: f32, r: Rect, content_h: f32, most: f32) -> (f32, f32) {
+    let long = remap_clamp(offset + r.height(), 0.0, content_h, r.min.y, r.max.y) - remap_clamp(offset, 0.0, content_h, r.min.y, r.max.y)
+    let size = std.f32.max(long, BAR_MIN_HANDLE)
+    let top = remap_clamp(offset, 0.0, most, r.min.y, r.max.y - size)
+    (top, top + size)
+}
+
+priv fn scroll_bar(mut ui: Ui, mut s: ScrollState, id: Id, bar: f32, r: Rect, content_h: f32, most: f32, on_area: bool, dragging: bool) {
+    let near = on_area && ui.contains_pointer(r.with_min_x(r.max.x - BAR_WIDTH)) && !dragging || s.on_bar
+    let wide = ui.animate_bool_responsive(id.with("bar hover"), near)
+    let width = bar * lerp(BAR_THIN, BAR_WIDTH, wide)
+    let (left, right) = (r.max.x - width, r.max.x)
+    if ui.clip.max.x < right {
+        // Keep it in sight.
+        let w = right - left
+        right = ui.clip.max.x
+        left = right - w
+    }
+    let track = ltrb(left, r.min.y, right, r.max.y)
+    let (top, bottom) = handle_of(s.offset, r, content_h, most)
+    let handle = ltrb(left, top, right, bottom)
+
+    let resp = ui.interact(track, id.with("bar"), if ui.enabled { .ClickDrag } else { .Hover })
+    s.on_bar = resp.hovered || resp.dragged
+    if resp.pos is .Some(p) {
+        let from = if s.grabbed_at is .Some(y) { y } else if handle.contains(p) { p.y - top } else {
+            // A click beside the handle puts its middle there.
+            let lowest = r.max.y - handle.height()
+            p.y - util.clamp(p.y - handle.height() / 2.0, r.min.y, lowest)
+        }
+        s.grabbed_at = .Some(from)
+        let travel = r.max.y - handle.height()
+        s.offset = if r.min.y == travel { 0.0 } else { lerp(0.0, most, (p.y - from - r.min.y) / (travel - r.min.y)) }
+        s.glide = .None
+    } else { s.grabbed_at = .None }
+
+    let free = s.offset
+    s.offset = std.f32.min(std.f32.max(s.offset, 0.0), most)
+    if s.offset != free { s.speed = 0.0 }
+
+    if !ui.is_visible(track) { return }
+    let (y0, y1) = handle_of(s.offset, r, content_h, most)
+    let now = ltrb(left, y0, right, y1)
+    let on_handle = resp.hovered && ui.pointer.pos is .Some(p) && now.contains(p)
+    let (color, radius) = if ui.enabled && resp.down { (WHITE, 2.0f32) } else if ui.enabled && on_handle { (rgb(240, 240, 240), 3.0f32) } else { (TEXT_COLOR, 2.0f32) }
+    let k: f32 = if resp.hovered || resp.dragged { 1.0 } else { lerp(0.0, 0.6, ui.animate_bool_responsive(id.with("on area"), on_area)) }
+    // The track has no colour of its own in this app.
+    ui.rect(track, 2.0, CLEAR)
+    ui.rect(now, radius, color.faded(k))
+}

@@ -1,0 +1,183 @@
+/// Tools: get_network, list_devices, scan_ports, wake_device, list_connections, close_connection, rename. The network:
+/// this PC's connection, the devices around it, and which app talks to whom. Port of src/mcp/tools/network.rs.
+///
+/// Here: what the tools are, and what they do once the user has allowed it. The rest is in `network/link.blood` (this
+/// PC's connection), `network/devices.blood` and `network/conns.blood`.
+namespace mcp.tools.network
+
+@derive(Copy)
+pub enum Do { Link, Devices, ScanPorts, Wake, Conns, Close, Rename }
+
+/// What the user is asked for first, with all it takes to do it later. The names are those the user was shown.
+pub enum Act {
+    ScanPorts { key: str, ip: std.sys.Ipv4Addr, name: str }
+    Wake { mac: [u8; 6], name: str }
+    Close { conn: net.Conn, app: str }
+    /// An empty `new` puts the old name back.
+    NameDevice { key: str, old: str, new: str }
+    NameDrive { root: str, letter: str, new: str }
+}
+
+const MAX_PID: i64 = 4_294_967_295
+
+pub fn tools() -> Vec<mcp.tool.Tool> {
+    [
+        mcp.tool.Tool {
+            name: "get_network", title: "Network connection"
+            about: "This PC's connection: how it is connected, addresses, router, DNS, speeds now, and response times to the router and the internet. Optional extras: every adapter in detail, the Wi-Fi networks nearby, and the public IP address."
+            outside: true
+            args: [
+                mcp.tool.flag("all_adapters", "Also describe every network adapter, not just the one in use.")
+                mcp.tool.flag("nearby_wifi", "Also scan for Wi-Fi networks nearby (takes a few seconds).")
+                mcp.tool.flag("public_ip", "Also look up the public IP address. This asks an outside service (ipify.org), so only when the user wants to know it.")
+            ]
+            doing: { a => if a.flag("nearby_wifi") { "Scanned for Wi-Fi networks nearby" } else if a.flag("public_ip") { "Looked up the public IP address" } else { "Looked at the network connection" } }
+            run: .Network(.Link)
+        }
+        mcp.tool.Tool {
+            name: "list_devices", title: "Devices on the network"
+            about: "The phones, TVs, printers, PCs and other devices on the local network: name, maker, kind, address, whether it is online and since when it is known. The first time, ${brand.NAME} scans the network, which takes up to half a minute. With device, everything about that one, including open ports and services."
+            outside: true
+            args: [
+                mcp.tool.text("device", "Everything about this one: its name, IP or MAC address.")
+                mcp.tool.text("search", "Only devices whose name, maker, kind or address matches this.")
+                mcp.tool.flag("online_only", "Leave out devices that are offline.")
+                mcp.tool.flag("rescan", "Scan the network again first.")
+                mcp.tool.int("limit", 1, 300, "How many to list. Default: 60.")
+            ]
+            doing: { a => if a.text("device") is .Some(d) { "Looked at $d on the network" } else if a.flag("rescan") { "Scanned the network for devices" } else { "Looked at the devices on the network" } }
+            run: .Network(.Devices)
+        }
+        mcp.tool.Tool {
+            name: "scan_ports", title: "Scan a device's ports"
+            about: "Checks which of 127 common services one device on the local network offers (web page, file sharing, remote login, printing and so on). Takes a few seconds. Only devices on this network can be scanned. The user is asked first."
+            risk: .Change, outside: true
+            args: [mcp.tool.text("device", "The device: its name or IP address.").required(), mcp.tool.reason().required()]
+            doing: { a => "Asked to scan the ports of ${a.text_or("device", "a device")}" }
+            run: .Network(.ScanPorts)
+        }
+        mcp.tool.Tool {
+            name: "wake_device", title: "Wake a device"
+            about: "Sends a wake-up signal (Wake-on-LAN) to a device on the local network that is asleep or off. The device has to have that switched on. The user is asked first."
+            risk: .Change, outside: true
+            args: [mcp.tool.text("device", "The device: its name, IP or MAC address.").required(), mcp.tool.reason().required()]
+            doing: { a => "Asked to wake ${a.text_or("device", "a device")}" }
+            run: .Network(.Wake)
+        }
+        mcp.tool.Tool {
+            name: "list_connections", title: "Connections by app"
+            about: "Which app on this PC talks to which address, and which apps wait for incoming connections (listening). by_app adds them up per app. Shows addresses, host names where known, service and state."
+            args: [
+                mcp.tool.one_of("show", ["active", "listening", "udp", "all"], "Default: active (open TCP connections).")
+                mcp.tool.one_of("scope", ["internet", "local_network", "this_pc"], "Only connections with this kind of other end.")
+                mcp.tool.int("pid", 1, MAX_PID, "Only this process.")
+                mcp.tool.text("search", "Only those whose app, address, host name, port or service matches this.")
+                mcp.tool.flag("by_app", "Add up per app: how many, to where.")
+                mcp.tool.int("limit", 1, 300, "How many to list. Default: 40.")
+            ]
+            doing: { a => if a.text("search") is .Some(q) { "Looked for connections matching “$q”" } else { "Looked at network connections" } }
+            run: .Network(.Conns)
+        }
+        mcp.tool.Tool {
+            name: "close_connection", title: "Close a connection"
+            about: "Cuts one open TCP connection of an app. The app may simply open it again. Needs ${brand.NAME} to run as administrator, and IPv4. Give pid, local and remote exactly as list_connections shows them. The user is asked first."
+            risk: .Change
+            args: [
+                mcp.tool.int("pid", 1, MAX_PID, "The app's PID.").required()
+                mcp.tool.text("remote", "The other end, for example 203.0.113.24:443.").required()
+                mcp.tool.text("local", "This PC's end, for example 192.168.1.20:52344. Needed if several match.")
+                mcp.tool.reason().required()
+            ]
+            doing: { a => "Asked to close a connection to ${a.text_or("remote", "an address")}" }
+            run: .Network(.Close)
+        }
+        mcp.tool.Tool {
+            name: "rename", title: "Rename a device or drive"
+            about: "Gives a device on the network a name in ${brand.NAME} (kept there; the device doesn't change), or gives a drive a new label in Windows. An empty name puts the old one back. The user is asked first."
+            risk: .Change
+            args: [
+                mcp.tool.text("device", "The device to name: its current name, IP or MAC address.")
+                mcp.tool.text("drive", "Or the drive to rename, for example E.")
+                mcp.tool.text("name", "The new name. Left out or empty: the original name.")
+                mcp.tool.reason().required()
+            ]
+            doing: { a => "Asked to rename ${a.text_or("device", a.text_or("drive", "something"))}" }
+            run: .Network(.Rename)
+        }
+    ]
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match what {
+        .Link => link(cx, a)
+        .Devices => devices(cx, a)
+        .ScanPorts => ask_scan(cx, a)
+        .Wake => ask_wake(cx, a)
+        .Conns => connections(cx, a)
+        .Close => ask_close(cx, a)
+        .Rename => ask_rename(cx, a)
+    }
+}
+
+pub fn perform(move act: Act, hub: mcp.McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match act {
+        .ScanPorts { key, ip, name } => scan_now(hub.back.net, key, ip, name)
+        .Wake { mac, name } => match hub.back.net.wake(mac) {
+            .Ok(_) => mcp.tool.ok(.Obj([("done", .Str("Sent $name a wake-up signal")), ("note", .Str("Whether it wakes is up to the device. Give it a minute, then list_devices with rescan."))]))
+            .Err(e) => .Err(e.clone())
+        }
+        .Close { conn, app } => match net.conns.close(conn) {
+            .Ok(_) => done("Closed $app's connection to ${if conn.remote is .Some(r) { "$r" } else { "" }}")
+            .Err(e) => .Err(e.clone())
+        }
+        .NameDevice { key, old, new } => {
+            hub.back.net.rename(key, if new.is_empty() { .None } else { .Some(new.clone()) })
+            let v = hub.back.net.view()
+            let now = if entry(v, key) is .Some(d) { d.display_name() } else { new.clone() }
+            done("$old is called $now in ${brand.NAME} now")
+        }
+        .NameDrive { root, letter, new } => match hub.back.stor.rename_now(root, new) {
+            .Ok(_) => done(if new.is_empty() { "Drive $letter: has no name of its own now" } else { "Drive $letter: is called $new now" })
+            .Err(e) => .Err(e.clone())
+        }
+    }
+}
+
+priv fn done(what: str) -> Result<mcp.tool.Output, str> { mcp.tool.ok(.Obj([("done", .Str(what.clone()))])) }
+
+/// "Wi‑Fi" is written with a hyphen that doesn't break; an AI should see the plain one.
+priv fn dash(s: str) -> str { s.replace("‑", "-") }
+
+/// A round-trip time under `key`; nothing if there is none.
+priv fn set_ms(mut j: mcp.json.Json, key: str, v: Option<f32>) { if v is .Some(x) && std.f32.is_finite(x) { j.set(key, mcp.json.round(x.to_f64(), 1)) } }
+
+priv fn mac_text(m: Option<[u8; 6]>) -> Option<str> { if m is .Some(b) { .Some(net.mac_str(b)) } else { .None } }
+
+// ------------------------------------------------------------------ names
+
+priv fn ask_rename(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let new = mcp.plain(a.text_or("name", ""), 64)
+    match (a.text("device"), a.text("drive")) {
+        (.Some(_), .Some(_)) => .Err("Rename a device or a drive, not both at once.")
+        (.Some(q), .None) => match find_device(cx, q) {
+            .Ok(d) => {
+                let old = d.display_name()
+                let title = if new.is_empty() { "Forget the name you gave $old" } else { "Rename $old to $new" }
+                cx.ask(mcp.Ask { title, detail: "${d.ip} · only in ${brand.NAME}", always: true }, .Network(.NameDevice { key: d.key.clone(), old, new }))
+            }
+            .Err(e) => .Err(e.clone())
+        }
+        (.None, .Some(q)) => match mcp.tools.drive_letter(q) {
+            .Ok(b) => match mcp.tools.storage.volume(cx, b) {
+                .Ok(v) => {
+                    let letter = std.text.from_utf8_lossy([b])
+                    let title = if new.is_empty() { "Remove the name of drive $letter:" } else { "Rename drive $letter: to $new" }
+                    cx.ask(mcp.Ask { title, detail: "Now ${v.display_name()}", always: true }, .Network(.NameDrive { root: v.root.clone(), letter, new }))
+                }
+                .Err(e) => .Err(e.clone())
+            }
+            .Err(e) => .Err(e.clone())
+        }
+        _ => .Err("Say what to rename: device or drive.")
+    }
+}

@@ -1,0 +1,57 @@
+/// Names of widgets and layers. Port of egui's id.rs, layers.rs and sense.rs.
+namespace gui
+
+/// The name of a widget: a hash, so it costs nothing to make and to compare. A widget keeps its name from
+/// frame to frame; that is how the mouse, the focus and animations find it again.
+@derive(Copy, Eq, Show, Hash)
+pub struct Id { pub raw: u64 }
+
+@overflow(wrap)
+@inline
+priv fn mixed(v: u64) -> u64 {
+    let x = v
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+priv fn text_hash(seed: u64, s: str) -> u64 {
+    let h = seed
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 0x0000_0100_0000_01B3 }
+    mixed(h ^ s.len())
+}
+
+pub fn id(name: str) -> Id { Id { raw: text_hash(0xCBF2_9CE4_8422_2325, name) } }
+
+/// The name of a part of `a`.
+pub fn Id.with(a: Id, name: str) -> Id { Id { raw: text_hash(a.raw, name) } }
+
+/// The name of the `n`th thing in `a`: a row, a card.
+@overflow(wrap)
+pub fn Id.with_n(a: Id, n: u64) -> Id { Id { raw: mixed(a.raw ^ mixed(n + 0x9E37_79B9_7F4A_7C15)) } }
+
+/// Layers are drawn in this order, each kind over the one before.
+@derive(Copy, Eq, Ord, Show, Hash)
+pub enum Order { Background, Middle, Foreground, Tooltip }
+
+/// A layer of paint and widgets: the window itself, a popover, a tooltip.
+@derive(Copy, Eq, Show, Hash)
+pub struct LayerId { pub order: Order, pub id: Id }
+
+/// The window itself.
+pub fn background() -> LayerId { LayerId { order: .Background, id: id("background") } }
+
+/// What a widget reacts to besides hovering.
+@derive(Copy, Eq, Show)
+pub enum Sense { Hover, Click, Drag, ClickDrag }
+
+@inline
+pub fn Sense.clicks(s: Sense) -> bool { s is .Click | .ClickDrag }
+@inline
+pub fn Sense.drags(s: Sense) -> bool { s is .Drag | .ClickDrag }
+@inline
+pub fn Sense.interactive(s: Sense) -> bool { !(s is .Hover) }
+pub fn Sense.union(a: Sense, b: Sense) -> Sense {
+    match (a.clicks() || b.clicks(), a.drags() || b.drags()) { (true, true) => .ClickDrag, (true, false) => .Click, (false, true) => .Drag, (false, false) => .Hover }
+}

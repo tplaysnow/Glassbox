@@ -1,0 +1,40 @@
+/// Port of the tests in egui's hit_test.rs.
+namespace gui
+
+priv fn of(name: str, sense: Sense, rect: Rect) -> Widget { Widget { id: id(name), layer: background(), rect, hot: rect, sense } }
+
+/// Who gets a click and who a drag at `pos`; "" for nobody.
+priv fn who(w: Vec<Widget>, pos: Pos2) -> (Option<Id>, Option<Id>) {
+    let (click, drag) = hit_on_close(w, pos)
+    (if click is .Some(i) { .Some(w[i].id) } else { .None }, if drag is .Some(i) { .Some(w[i].id) } else { .None })
+}
+priv fn both(click: str, drag: str) -> (Option<Id>, Option<Id>) { (.Some(id(click)), .Some(id(drag))) }
+
+test "buttons on a window" {
+    let w: Vec<Widget> = [
+        of("bg-area", .Drag, ltrb(0.0, 0.0, 100.0, 100.0)), of("click", .Click, ltrb(10.0, 10.0, 20.0, 20.0))
+        of("click-and-drag", .ClickDrag, ltrb(100.0, 10.0, 110.0, 20.0))
+    ]
+    assert who(w, pos2(15.0, 15.0)) == both("click", "bg-area")
+    // Close is good enough.
+    assert who(w, pos2(5.0, 5.0)) == both("click", "bg-area")
+    assert who(w, pos2(105.0, 15.0)) == both("click-and-drag", "click-and-drag")
+    assert who(w, pos2(105.0, 5.0)) == both("click-and-drag", "click-and-drag")
+}
+
+test "a thin handle next to a label" {
+    let w: Vec<Widget> = [
+        of("bg-area", .Drag, ltrb(0.0, 0.0, 100.0, 100.0)), of("bg-left-label", .ClickDrag, ltrb(0.0, 0.0, 40.0, 100.0))
+        of("thin-drag-handle", .Drag, ltrb(30.0, 0.0, 100.0, 100.0)), of("fg-right-label", .ClickDrag, ltrb(60.0, 0.0, 110.0, 100.0))
+    ]
+    assert who(w, pos2(25.0, 50.0)) == both("bg-left-label", "bg-left-label")
+    assert who(w, pos2(35.0, 50.0)) == (.None, .Some(id("thin-drag-handle")))
+    assert who(w, pos2(50.0, 50.0)) == (.None, .Some(id("thin-drag-handle")))
+    assert who(w, pos2(65.0, 50.0)) == both("fg-right-label", "fg-right-label")
+}
+
+test "sorting keeps equal things in their order" {
+    let v: Vec<u64> = [31, 12, 30, 11, 21, 10]
+    put_in_order(mut v) { x => x / 10 }
+    assert v == [12, 11, 10, 21, 31, 30]
+}

@@ -1,0 +1,89 @@
+/// What the window and its pages ask of the rest of the program. In `app.main` the hubs answer (`desk_live.blood`), in
+/// `app.lab` the made-up PC does, so the released program has no trace of the demo data. Pages say
+/// `needs { os.Host, desk.All }` and call `desk.Net.scan()`; they never see a hub.
+namespace desk
+
+pub bundle All = { Net, Stor, Gpu, Procs, Pc }
+
+/// The network, as `net.NetHub`.
+pub service Net {
+    fn sync(mut v: net.NetView)
+    fn set_visible(page: Option<net.Page>)
+    fn is_scanning() -> bool
+    fn scan()
+    fn cancel_scan()
+    fn scan_ports(ip: std.sys.Ipv4Addr)
+    fn cancel_ports()
+    fn ports_scanning(ip: std.sys.Ipv4Addr) -> bool
+    fn watch(key: str, ip: Option<std.sys.Ipv4Addr>)
+    fn wake(mac: [u8; 6]) -> Result<(), str>
+    fn rename(key: str, name: Option<str>)
+    fn fetch_public_ip()
+    fn wifi_scan()
+    fn close_conn(c: net.Conn) -> Result<(), str>
+}
+
+/// Drives, as `storage.StorHub`.
+pub service Stor {
+    fn sync(mut v: storage.StorView)
+    fn set_visible(page: Option<storage.Page>, focused: bool)
+    fn take_notices() -> Vec<storage.Notice>
+    fn refresh_disks()
+    fn is_analyzing() -> bool
+    fn analyze(root: str)
+    fn cancel_analyze()
+    /// The analyzed folders: `desk.Stor.tree().with { t => .. }`. Call nothing of `desk.Stor` inside.
+    fn tree() -> storage.TreeLoan
+    fn recycle_node(seen: u64, id: u32)
+    fn scan_cleanup()
+    fn run_cleanup(id: str)
+    fn set_sense(new: storage.StorageSense)
+    fn set_label(root: str, label: str)
+    fn eject(letter: u8)
+    fn format_dialog(hwnd: u64, letter: u8)
+}
+
+/// Graphics cards, as `gpu.GpuHub`.
+pub service Gpu {
+    fn sync(mut v: gpu.GpuView)
+    fn set_visible(card: bool, page: Option<gpu.Page>)
+    fn set_interval_ms(ms: u32)
+}
+
+/// Processes, as `collector.Sampler` and `tasks`.
+pub service Procs {
+    fn take() -> collector.News
+    fn give_back(move old: collector.Snapshot)
+    fn set_interval_ms(ms: u32)
+    fn refresh_now()
+    fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str>
+}
+
+/// What the folder picker has to say.
+@derive(Eq, Show)
+pub enum Picked { Nothing, Open, Cancelled, Folder(str) }
+
+/// Windows itself: what it says about this PC, and what it opens. Nothing here waits for a program to start. The lab
+/// says fixed things and opens nothing.
+pub service Pc {
+    fn is_admin() -> bool
+    fn double_click_secs() -> f32
+    /// "Today 7:23 AM", in this PC's time zone.
+    fn format_start(unix: u64) -> str
+    fn relaunch_as_admin() -> bool
+    fn set_backdrop(hwnd: u64, frosted: bool)
+    fn bring_up(hwnd: u64)
+    /// A web page, or a file with the app Windows uses for it. A program is only shown in Explorer, never started.
+    fn open(what: str)
+    fn open_folder(path: str)
+    /// Shows a file or folder selected in Explorer.
+    fn reveal(path: str)
+    fn properties(hwnd: u64, path: str)
+    fn optimize_drives()
+    fn disk_management()
+    fn storage_settings()
+    fn location_settings()
+    /// Opens Windows' folder picker beside the app; `picked` tells when the user is done, once.
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool
+    fn picked() -> Picked
+}

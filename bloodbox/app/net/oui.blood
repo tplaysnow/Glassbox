@@ -1,0 +1,67 @@
+/// MAC address vendor lookup (IEEE OUI registry, filtered to vendors you'd find on a home or office network).
+/// Port of `src/net/oui.rs`.
+///
+/// 18.5k prefixes of 345 vendors in 52 KB of constants (`oui_data.blood`) that need no work at start: a lookup is a
+/// binary search for the 64-byte block and a walk through it, without allocating.
+namespace net.oui
+
+/// Manufacturer for a MAC address, e.g. "Apple", "Samsung", "TP-Link". None if unknown or randomized.
+pub fn vendor(mac: [u8; 6]) -> Option<str> {
+    let .Some(v) = lookup(mac) else { return .None }
+    let (at, end) = entry(v)
+    .Some(VENDORS[at + 1..end].clone())
+}
+
+/// The kind of device this MAC's manufacturer almost always makes: Sonos → Speaker, Brother → Printer,
+/// Hikvision → Camera, eero → Router, Espressif / Tuya → smart home… A weak hint for when nothing better
+/// (mDNS, UPnP, open ports) identifies the device. None for unknown MACs and for brands that make many kinds
+/// of device (Apple, Samsung, TP-Link, Amazon…).
+pub fn kind_hint(mac: [u8; 6]) -> Option<net.DeviceKind> {
+    let .Some(k) = kind_letter(mac) else { return .None }
+    net.scan.classify.kind_of(k)
+}
+
+/// The same as the letter `net.scan.classify` uses for the kind (`-` is no hint).
+pub fn kind_letter(mac: [u8; 6]) -> Option<u8> {
+    let .Some(v) = lookup(mac) else { return .None }
+    .Some(VENDORS.byte(entry(v).0))
+}
+
+/// Where vendor `v` starts and ends in `VENDORS`: its kind letter, then its name.
+priv fn entry(v: u64) -> (u64, u64) {
+    let names: [u8] = VENDORS
+    let at: u64 = 0
+    for _i in 0..v { at = names.find_byte(at, names.len(), '|') + 1 }
+    if names[at] == '\n' { at += 1 }
+    (at, names.find_byte(at, names.len(), '|'))
+}
+
+/// Index of the vendor of a globally administered unicast MAC whose OUI is in the table.
+priv fn lookup(mac: [u8; 6]) -> Option<u64> {
+    // Randomized (locally administered), multicast / broadcast, or zeroed: there is no manufacturer to find.
+    if mac[0] & 3 != 0 || mac == [0; 6] { return .None }
+    let want = std.bytes.load_u24_be(mac, 0)
+    // The last block that starts at or before `want`.
+    let (lo, hi): (u64, u64) = (0, BLOCKS.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u24_be(BLOCKS[mid], 0) <= want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let b: [u8] = BLOCKS[lo - 1]
+    let prefix = std.bytes.load_u24_be(b, 0)
+    let at: u64 = 3
+    while true {
+        let v = b[at].to_u64()
+        at += 1
+        if v >= 254 { v = 254 + (v - 254) * 256 + b[at].to_u64(); at += 1 }
+        if prefix == want { return .Some(v) }
+        if prefix > want || at >= b.len() || b[at] == 0 { return .None }
+        let d = b[at].to_u32()
+        if d < 0x80 { at += 1 }
+        else if d < 0xC0 { d = (d & 0x3F) << 8 | b[at + 1].to_u32(); at += 2 }
+        else { d = (d & 0x3F) << 16 | b[at + 1].to_u32() << 8 | b[at + 2].to_u32(); at += 3 }
+        prefix += d
+    }
+    .None
+}

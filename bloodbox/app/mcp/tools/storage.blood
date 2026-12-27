@@ -1,0 +1,290 @@
+/// Tools: list_drives, eject_drive, analyze_space, move_to_recycle_bin, list_cleanup, run_cleanup, set_storage_sense.
+/// Drives and disks, what fills them, and cleaning up. Port of src/mcp/tools/storage.rs; what fills a drive is in
+/// `storage/space.blood`, cleaning up and Storage Sense in `storage/cleanup.blood`.
+namespace mcp.tools.storage
+
+@derive(Copy, Eq, Show)
+pub enum Do { Drives, Eject, Space, Recycle, Cleanup, Clean, Sense }
+
+/// What the user is asked for first, with all that is needed to do it later.
+pub enum Act {
+    /// The drive's letter.
+    Eject(u8)
+    /// Read this folder although its disk reports problems.
+    Analyze(str)
+    /// The scan the node ids belong to, and what to move.
+    Recycle(u64, Vec<Picked>)
+    /// Ids, and how big each was when the user was asked.
+    Clean(Vec<(str, Option<u64>)>)
+    Sense(Edit)
+}
+
+/// Something in the analyzed tree.
+@derive(Eq, Show)
+pub struct Picked { pub id: u32, pub path: str, pub size: u64 }
+
+pub fn tools() -> Vec<mcp.tool.Tool> {
+    [
+        mcp.tool.Tool {
+            name: "list_drives"
+            title: "Drives and disks"
+            about: "The drives (C:, D: ...) with free space and activity, and the physical disks behind them with model, health, temperature and wear. detail adds partitions and all health counters."
+            args: [
+                mcp.tool.flag("detail", "Also partitions, serial numbers and every health counter.")
+                mcp.tool.text("drive", "Only this drive and its disk, for example C.")
+            ]
+            doing: { a => if a.text("drive") is .Some(d) { "Looked at drive ${capitals(d)}" } else { "Looked at the drives" } }
+            run: .Storage(.Drives)
+        }
+        mcp.tool.Tool {
+            name: "eject_drive"
+            title: "Eject a drive"
+            about: "Safely removes a USB drive or memory card, so it can be unplugged. Every drive on the same device goes with it. The user is asked first."
+            risk: .Change
+            args: [mcp.tool.text("drive", "The drive letter, for example E.").required(), mcp.tool.reason().required()]
+            doing: { a => "Asked to eject drive ${capitals(a.text_or("drive", ""))}" }
+            run: .Storage(.Eject)
+        }
+        mcp.tool.Tool {
+            name: "analyze_space"
+            title: "What takes up space"
+            about: "What fills a drive or folder: its biggest folders and files, largest first. The first look at a drive reads all of it, which takes from seconds to a few minutes; then every folder in it is answered at once, so go deeper by calling it again with a folder. view \"largest_files\" lists the biggest files anywhere below, \"types\" adds up by kind (videos, games, AI models...). The result also shows in ${brand.NAME} under Storage > Space."
+            args: [
+                mcp.tool.text("path", "The drive or folder, for example C:\\ or C:\\Users\\name\\Videos.").required()
+                mcp.tool.one_of("view", ["folders", "largest_files", "types"], "Default: folders.")
+                mcp.tool.flag("rescan", "Read it again instead of using what was found last time.")
+                mcp.tool.flag("even_if_failing", "Read a disk that reports problems anyway. Reading all of it can make them worse, so ${brand.NAME} asks the user first.")
+                mcp.tool.int("limit", 1, 100, "How many to list. Default: 25.")
+            ]
+            doing: { a => "Looked at what fills ${a.text_or("path", "a drive")}" }
+            run: .Storage(.Space)
+        }
+        mcp.tool.Tool {
+            name: "move_to_recycle_bin"
+            title: "Move to the Recycle Bin"
+            about: "Moves files or folders to the Recycle Bin; the user can restore them from there. Only things analyze_space has shown, and never what Windows or the user's profile needs. The space is free once the Recycle Bin is emptied. The user is asked first."
+            risk: .Change
+            args: [mcp.tool.texts("paths", 50, "Full paths, as analyze_space gave them.").required(), mcp.tool.reason().required()]
+            doing: { a =>
+                let n = a.texts("paths").len()
+                if n == 1 { "Asked to move something to the Recycle Bin" } else { "Asked to move $n items to the Recycle Bin" }
+            }
+            run: .Storage(.Recycle)
+        }
+        mcp.tool.Tool {
+            name: "list_cleanup"
+            title: "Cleanup suggestions"
+            about: "What could be cleaned up and how much space it takes: Recycle Bin, temporary files, browser and app caches, developer and AI model caches, old Windows files. Each has an id for run_cleanup. \"safe\" ones rebuild themselves or are junk; \"review\" ones may matter to the user. Also shows the Storage Sense settings."
+            args: [mcp.tool.flag("rescan", "Measure everything again first.")]
+            doing: { _ => "Looked at cleanup suggestions" }
+            run: .Storage(.Cleanup)
+        }
+        mcp.tool.Tool {
+            name: "run_cleanup"
+            title: "Clean up"
+            about: "Cleans items from list_cleanup for good: empties the Recycle Bin, deletes temporary files and caches older than a day (files in use are skipped). This can't be undone. The user is asked first. \"review\" items can't be cleaned this way: look into them with analyze_space."
+            risk: .Change
+            destroys: true
+            args: [mcp.tool.texts("ids", 20, "The ids from list_cleanup, for example temp, browser-cache.").required(), mcp.tool.reason().required()]
+            doing: { a => "Asked to clean up ${std.text.join(a.texts("ids"), ", ")}" }
+            run: .Storage(.Clean)
+        }
+        mcp.tool.Tool {
+            name: "set_storage_sense"
+            title: "Change Storage Sense"
+            about: "Changes Windows' Storage Sense, which cleans up by itself. Only what you name changes. Days: 0 means never. The user is asked first."
+            risk: .Change
+            args: [
+                mcp.tool.flag("on", "Whether it runs by itself.")
+                mcp.tool.one_of("runs", ["daily", "weekly", "monthly", "when_low_on_space"], "How often.")
+                mcp.tool.flag("temporary_files", "Delete temporary files that apps aren't using.")
+                mcp.tool.int("recycle_bin_days", 0, 365, "Delete what has been in the Recycle Bin longer than this.")
+                mcp.tool.int("downloads_days", 0, 365, "Delete files in Downloads that weren't opened for this long.")
+                mcp.tool.int("onedrive_days", 0, 365, "Make OneDrive files online-only that weren't opened for this long.")
+                mcp.tool.reason().required()
+            ]
+            doing: { _ => "Asked to change Storage Sense" }
+            run: .Storage(.Sense)
+        }
+    ]
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match what {
+        .Drives => drives(cx, a)
+        .Eject => eject(cx, a)
+        .Space => space(cx, a)
+        .Recycle => recycle(cx, a)
+        .Cleanup => cleanup(cx, a)
+        .Clean => clean(cx, a)
+        .Sense => sense(cx, a)
+    }
+}
+
+pub fn perform(move act: Act, hub: mcp.McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let stor = hub.back.stor
+    match move act {
+        .Eject(l) => {
+            stor.eject_now(l)?
+            mcp.tool.ok(.Obj([("done", .Str("${storage.letter_text(l)}: can be unplugged now"))]))
+        }
+        .Analyze(path) => {
+            stor.analyze(path)
+            mcp.tool.ok(.Obj([("done", .Str("Reading $path")), ("message", .Str("Call analyze_space with the same path again for the result."))]))
+        }
+        .Recycle(scan, picked) => do_recycle(stor, scan, picked)
+        .Clean(picked) => do_clean(stor, picked)
+        .Sense(edit) => do_sense(stor, edit)
+    }
+}
+
+// ------------------------------------------------------------------ drives and disks
+
+/// `t` is no earlier than `asked`.
+priv fn fresh_since(t: Option<os.Instant>, asked: os.Instant) -> bool { if t is .Some(at) { at >= asked } else { false } }
+
+/// The drives and disks, read just now.
+priv fn fresh(cx: mcp.Ctx, rates: bool) -> storage.Drives needs { os.Host } {
+    let hub = cx.back.stor
+    let asked = os.now()
+    hub.want(.Disks, 5.0)
+    let v = storage.StorView {}
+    let _ = cx.wait(4.0) {
+        hub.sync(mut v)
+        let d = v.drives
+        if fresh_since(d.updated, asked) && d.disks_updated is .Some(_) && (!rates || fresh_since(d.rates_updated, asked)) { Option.Some(true) } else { Option<bool>.None }
+    }
+    hub.sync(mut v)
+    std.mem.replace(mut v.drives, storage.Drives {})
+}
+
+/// The drive with letter `l`.
+pub fn volume(cx: mcp.Ctx, l: u8) -> Result<storage.Volume, str> needs { os.Host } {
+    let d = fresh(cx, false)
+    let have: Vec<str> = []
+    for v in d.volumes {
+        if v.letter == .Some(l) { return .Ok(v.clone()) }
+        if v.letter is .Some(x) { have.push("${storage.letter_text(x)}:") }
+    }
+    .Err("There is no drive ${storage.letter_text(l)}:. This PC has ${std.text.join(have, ", ")}.")
+}
+
+priv fn health(h: storage.Health) -> str {
+    match h.status {
+        .Unknown => if h.unread { "Not read yet" } else { "Not reported" }
+        .Healthy => "Healthy"
+        .Warning => "Needs attention: it reports problems"
+        .Failing => "Failing: back up what is on it now"
+    }
+}
+
+priv fn degrees(c: Option<f32>) -> Option<mcp.json.Json> { if c is .Some(t) { .Some(mcp.json.round(t.to_f64(), 0)) } else { .None } }
+priv fn terabytes(bytes: Option<u64>) -> Option<mcp.json.Json> { if bytes is .Some(b) { .Some(mcp.json.round(b.to_f64() / 1099511627776.0, 1)) } else { .None } }
+/// None for white space.
+priv fn some_text(s: str) -> Option<str> {
+    let t = mcp.trim(s)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn disk_row(d: storage.Disk, all: Vec<storage.Volume>, detail: bool) -> mcp.json.Json {
+    let on: Vec<str> = [v.short_name() for v in all if v.disks.contains(d.number)]
+    let h = d.health
+    let j: mcp.json.Json = .Obj([
+        ("disk", d.number.json()), ("model", .Str(d.model.clone())), ("kind", .Str(d.kind_label())), ("size_gb", mcp.tools.gb(d.size)), ("drives", on.json())
+        ("health", .Str(health(h)))
+    ])
+    j = j.with_some("temperature_c", degrees(d.temperature_c)).with_some("wear_percent", h.wear_percent)
+        .with("busy_percent", mcp.tools.pct(d.active)).with("read_mb_per_s", mcp.tools.mb_per_s(d.read_ps)).with("write_mb_per_s", mcp.tools.mb_per_s(d.write_ps))
+    if h.needs_admin && h.status == .Unknown {
+        j.set("note", .Str("Reading its health needs administrator rights."))
+    } else if h.note is .Some(n) { j.set("note", .Str(n.clone())) }
+    if !detail { return j }
+    let parts: Vec<mcp.json.Json> = [part_row(p) for p in d.partitions]
+    j.with_some("serial", some_text(d.serial)).with_some("firmware", some_text(d.firmware)).with_some("trim", d.trim)
+        .with("response_ms", mcp.json.round(d.latency_ms.to_f64(), 2)).with("queue", mcp.json.round(d.queue.to_f64(), 1))
+        .with_some("warns_at_c", degrees(d.temperature_warn_c)).with_some("spare_percent", h.available_spare).with_some("powered_on_hours", h.power_on_hours)
+        .with_some("power_cycles", h.power_cycles).with_some("unsafe_shutdowns", h.unsafe_shutdowns).with_some("media_errors", h.media_errors)
+        .with_some("lifetime_read_tb", terabytes(h.data_read)).with_some("lifetime_written_tb", terabytes(h.data_written))
+        .with("partitions", .Arr(move parts))
+}
+
+priv fn part_row(p: storage.Partition) -> mcp.json.Json {
+    let kind: str = match p.kind {
+        .Efi => "EFI system"
+        .Msr => "Microsoft reserved"
+        .Data => "Data"
+        .Recovery => "Recovery"
+        .Unallocated => "Unallocated"
+        .Other(s) => s.clone()
+    }
+    let j: mcp.json.Json = .Obj([("kind", .Str(move kind)), ("size_gb", mcp.tools.gb(p.length))])
+    if p.letter is .Some(l) { j.set("drive", .Str("${storage.letter_text(l)}:")) }
+    if !p.label.is_empty() { j.set("name", .Str(p.label.clone())) }
+    j
+}
+
+priv fn drive_row(v: storage.Volume) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([("drive", .Str(v.short_name())), ("name", .Str(v.display_name())), ("kind", .Str(v.kind.label()))])
+    if v.total == 0 { return j.with_str("note", "Empty, or it can't be read.") }
+    j = j.with("free_gb", mcp.tools.gb(v.free)).with("total_gb", mcp.tools.gb(v.total)).with("percent_full", mcp.tools.pct(v.fill() * 100.0)).with_str("file_system", v.fs)
+    if mcp.tools.moves(v.read_ps + v.write_ps) { j = j.with("read_mb_per_s", mcp.tools.mb_per_s(v.read_ps)).with("write_mb_per_s", mcp.tools.mb_per_s(v.write_ps)) }
+    if v.is_system { j.set("windows", .Bool(true)) }
+    if v.read_only { j.set("read_only", .Bool(true)) }
+    if !v.disks.is_empty() { j.set("on_disks", v.disks.json()) }
+    j
+}
+
+priv fn drives(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let only: Option<u8> = .None
+    if a.text("drive") is .Some(given) {
+        let l = mcp.tools.drive_letter(given)?
+        let _ = volume(cx, l)?
+        only = .Some(l)
+    }
+    let d = fresh(cx, true)
+    if d.volumes.is_empty() && d.error is .Some(e) { return .Err(e.clone()) }
+    let rows: Vec<mcp.json.Json> = []
+    // The disks under the drives that are listed.
+    let under: Vec<u32> = []
+    for v in d.volumes {
+        if only is .Some(_) && v.letter != only { continue }
+        rows.push(drive_row(v))
+        under.append_copy(v.disks)
+    }
+    let disks: Vec<mcp.json.Json> = [disk_row(k, d.volumes, a.flag("detail")) for k in d.disks if only is .None || under.contains(k.number)]
+    mcp.tool.ok(.Obj([("drives", .Arr(move rows)), ("disks", .Arr(move disks))]))
+}
+
+priv fn eject(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let l = mcp.tools.drive_letter(a.text_or("drive", ""))?
+    let v = volume(cx, l)?
+    if v.is_system { return .Err("${storage.letter_text(l)}: holds Windows; it can't be ejected.") }
+    let now = storage.StorView {}
+    cx.back.stor.sync(mut now)
+    let also: Vec<str> = [o.display_name() for o in now.drives.volumes if o.root != v.root && o.disks.any({ d => v.disks.contains(d) })]
+    let detail = if also.is_empty() { "So it can be unplugged safely" } else { "What else is on the same device goes with it:" }
+    cx.ask(mcp.Ask { title: "Eject ${v.display_name()}", detail, items: move also }, .Storage(.Eject(l)))
+}
+
+// ------------------------------------------------------------------ letters
+
+/// Letters whose capital is more than one letter, each followed by that. `std` changes letters one to one; Rust, whose
+/// words these are, doesn't.
+priv const LONG_CAPITALS: str = "ßSS ŉʼN ǰJ̌ ΐΪ́ ΰΫ́ ևԵՒ ẖH̱ ẗT̈ ẘW̊ ẙY̊ ẚAʾ ὐΥ̓ ὒΥ̓̀ ὔΥ̓́ ὖΥ̓͂ ᾀἈΙ ᾁἉΙ ᾂἊΙ ᾃἋΙ ᾄἌΙ ᾅἍΙ ᾆἎΙ ᾇἏΙ ᾈἈΙ ᾉἉΙ ᾊἊΙ ᾋἋΙ ᾌἌΙ ᾍἍΙ ᾎἎΙ ᾏἏΙ ᾐἨΙ ᾑἩΙ ᾒἪΙ ᾓἫΙ ᾔἬΙ ᾕἭΙ ᾖἮΙ ᾗἯΙ ᾘἨΙ ᾙἩΙ ᾚἪΙ ᾛἫΙ ᾜἬΙ ᾝἭΙ ᾞἮΙ ᾟἯΙ ᾠὨΙ ᾡὩΙ ᾢὪΙ ᾣὫΙ ᾤὬΙ ᾥὭΙ ᾦὮΙ ᾧὯΙ ᾨὨΙ ᾩὩΙ ᾪὪΙ ᾫὫΙ ᾬὬΙ ᾭὭΙ ᾮὮΙ ᾯὯΙ ᾲᾺΙ ᾳΑΙ ᾴΆΙ ᾶΑ͂ ᾷΑ͂Ι ᾼΑΙ ῂῊΙ ῃΗΙ ῄΉΙ ῆΗ͂ ῇΗ͂Ι ῌΗΙ ῒΪ̀ ΐΪ́ ῖΙ͂ ῗΪ͂ ῢΫ̀ ΰΫ́ ῤΡ̓ ῦΥ͂ ῧΫ͂ ῲῺΙ ῳΩΙ ῴΏΙ ῶΩ͂ ῷΩ͂Ι ῼΩΙ ﬀFF ﬁFI ﬂFL ﬃFFI ﬄFFL ﬅST ﬆST ﬓՄՆ ﬔՄԵ ﬕՄԻ ﬖՎՆ ﬗՄԽ"
+
+/// `s` in capitals, as Rust's `to_uppercase` makes them.
+priv fn capitals(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_upper_str(s) }
+    let out = s.clone()
+    for x in LONG_CAPITALS.split(" ") {
+        let first = std.text.decode_char(x, 0).len
+        out = out.replace(x[..first], x[first..])
+    }
+    std.text.upper(out)
+}
+
+/// `s` in small letters, to compare names. All small sigmas are one letter, as they are to Windows.
+priv fn small_letters(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    std.text.lower(s.replace("\u{130}", "i\u{307}")).replace("ς", "σ")
+}

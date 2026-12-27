@@ -1,0 +1,257 @@
+/// "Activity": what AI apps did since the program was opened, newest first, on a timeline. Port of
+/// src/mcpui/activity.rs.
+namespace mcpui.activity
+
+priv const PAD: f32 = mcpui.widgets.PAD
+priv const ROW: f32 = 46.0
+priv const HEAD: f32 = 60.0
+/// Height of "Nothing yet" where the page scrolls as a whole.
+priv const EMPTY: f32 = 236.0
+/// An unfinished line says so once it has taken this long.
+priv const SLOW: u64 = 2
+priv const IDEAS: [str; 4] = [
+    "What is slowing my PC down?"
+    "What is filling up my C: drive?"
+    "Is my internet slow, or is it my Wi-Fi?"
+    "Which devices are on my network?"
+]
+
+/// The newest line, to know it again.
+struct Newest { at: u64, client: str, text: str }
+
+pub struct State {
+    /// The newest line on the last frame, to see when others come in above it.
+    newest: Option<Newest> = .None
+    /// The panel's own scroll area, once it was shown.
+    scroll: Option<gui.Id> = .None
+    /// Where it has to be scrolled to.
+    scroll_to: Option<f32> = .None
+    // Made again in every frame, in the same memory.
+    asked: Vec<u64> = []
+    rows: Vec<Run> = []
+    line: str = ""
+    under: str = ""
+}
+
+/// The colour of a line's dot, and what it says (added to `s`) when it didn't simply work, in which colour.
+priv fn state(mut s: str, risk: mcp.tool.Risk, outcome: mcp.Outcome, waiting: bool, age: u64) -> (gui.Color, Option<gui.Color>) {
+    let kind = match risk { .Look => glass.BLUE, .App => glass.TEAL, .Change => glass.ORANGE }
+    match outcome {
+        .Done => (kind, .None)
+        .Running => if waiting {
+            s.push("Waiting for you")
+            (kind, .Some(mcpui.widgets.CARE_TEXT))
+        } else if age >= SLOW {
+            s.push("Working…")
+            (kind, .Some(glass.text2()))
+        } else { (kind, .None) }
+        .Failed(why) => { s.push(why); (glass.RED, .Some(mcpui.widgets.BAD_TEXT)) }
+        .Declined => { s.push("You declined it"); (mcpui.widgets.NEUTRAL, .Some(glass.text2())) }
+        .Blocked => { s.push("Blocked: look only"); (mcpui.widgets.NEUTRAL, .Some(glass.text2())) }
+    }
+}
+
+/// Finds the lines of `log` that wait for the user's answer. The list itself only knows "not finished", but a request
+/// comes right after its line: each one belongs to its app's latest unfinished change from before it. `now` is unix
+/// seconds, as the lines' own times.
+priv fn waiting(mut found: Vec<u64>, log: [mcp.Entry], requests: [mcp.Request], now: u64) needs { os.Host } {
+    found.clear()
+    for r in requests {
+        let asked = now.saturating_sub(mcpui.widgets.secs_since(r.at))
+        for i in 0..log.len() {
+            let e = log[i]
+            if !(e.outcome is .Running) || e.risk != .Change || e.client != r.client || e.at > asked + 1 || found.contains(i) { continue }
+            found.push(i)
+            break
+        }
+    }
+}
+
+/// How tall the panel is when nothing in it scrolls.
+pub fn height(v: mcp.McpView) -> f32 { if v.log.is_empty() { HEAD + EMPTY } else { HEAD + v.log.len().to_f32() * ROW + 10.0 } }
+
+/// `inner`: the list scrolls inside the panel; otherwise the panel is as tall as it needs to be (`height`).
+pub fn show(mut ui: gui.Ui, r: gui.Rect, inner: bool, mut st: State, v: mcp.McpView, mut cx: mcpui.Cx) needs { os.Host } {
+    netui.widgets.panel(mut ui, r)
+    if st.under.is_empty() { st.under = "Kept until you close ${brand.NAME}." }
+    let under = ui.line_of(st.under, gui.font(12.0), mcpui.widgets.small_print())
+    let _ = mcpui.widgets.heading(mut ui, r, "Activity", .Some(under))
+    // Clearing leaves what isn't finished.
+    if v.log.any({ e => !(e.outcome is .Running) }) {
+        let w = mcpui.widgets.width(mut ui, "Clear", gui.font_sb(12.0)) + 26.0
+        let br = gui.rect_at(gui.pos2(r.right() - PAD - w, r.top() + 14.0), w, 25.0)
+        if mcpui.widgets.small_button(mut ui, gui.id("ai-clear"), br, "Clear", 12.0, .Glass, false).clicked {
+            cx.hub.clear_log()
+            ui.request_repaint()
+        }
+    }
+    let body = gui.ltrb(r.left(), r.top() + HEAD, r.right(), r.bottom())
+    if v.log.is_empty() {
+        st.newest = .None
+        nothing_yet(mut ui, body, mut st.rows)
+        return
+    }
+    let shift = arrivals(mut ui, mut st, v.log)
+    if inner {
+        // Down to the panel's edge: a line that is cut off there shows that the list goes on.
+        ui.begin_scope(gui.ltrb(body.left(), body.top(), body.right(), body.bottom() - 2.0))
+        ui.begin_scroll(ui.id().with("ai-log"), offset: std.mem.take(mut st.scroll_to))
+        let (all, _) = ui.allocate(body.width(), v.log.len().to_f32() * ROW + 8.0, .Hover)
+        lines(mut ui, all, shift, mut st, v)
+        let out = ui.end_scroll()
+        st.scroll = .Some(out.id)
+        let _ = ui.end_scope()
+    } else {
+        st.scroll = .None
+        lines(mut ui, body, shift, mut st, v)
+    }
+}
+
+priv fn same(e: mcp.Entry, k: Newest) -> bool { e.at == k.at && e.client == k.client && e.text == k.text }
+
+/// New lines slide in from above: how far (in rows) the list still has to go. Somebody who has scrolled down to
+/// read keeps their place instead.
+priv fn arrivals(mut ui: gui.Ui, mut st: State, log: [mcp.Entry]) -> f32 {
+    let id = gui.id("ai-log-in")
+    let came: u64 = 0
+    let known = false
+    if st.newest is .Some(old) {
+        known = same(log[0], old)
+        if !known { came = log.find_index({ e => same(e, old) }) ?? 0 }
+    }
+    if came > 0 {
+        let at = if st.scroll is .Some(s) { ui.scroll_offset(s) ?? 0.0 } else { 0.0 }
+        if at > ROW / 2.0 { st.scroll_to = .Some(at + came.to_f32() * ROW) } else { ui.keep_pair(id, std.num.min(came, 3).to_f32(), 0.0) }
+    }
+    if !known { st.newest = .Some(Newest { at: log[0].at, client: log[0].client.clone(), text: log[0].text.clone() }) }
+    let (left, _) = glass.spring(mut ui, id, 0.0)
+    std.f32.max(left, 0.0)
+}
+
+/// Paints the lines that are in view.
+priv fn lines(mut ui: gui.Ui, all: gui.Rect, shift: f32, mut st: State, v: mcp.McpView) needs { os.Host } {
+    let now = os.unix_now()
+    waiting(mut st.asked, v.log, v.requests, now)
+    let outside = mcpui.widgets.pen(ui)
+    let clip = ui.clip.intersect(all)
+    let first = std.f32.max(std.f32.floor((clip.top() - all.top()) / ROW), 0.0).to_u64()
+    let last = std.num.min(v.log.len(), std.f32.max(std.f32.ceil((clip.bottom() - all.top()) / ROW + shift), 0.0).to_u64())
+    let dot_x = all.left() + PAD + 6.0
+    for i in std.num.min(first, last)..last {
+        let r = gui.rect_at(gui.pos2(all.left(), all.top() + (i.to_f32() - shift) * ROW), all.width(), ROW)
+        // (A line that is still coming in from above isn't all there yet, either.)
+        ui.clip = clip
+        ui.multiply_opacity(mcpui.widgets.in_view(r, clip))
+        let y = r.top() + 14.0
+        if i > 0 { mcpui.widgets.hairline(mut ui, dot_x + 17.0, r.right() - PAD, r.top() - 4.0) }
+        if i + 1 < v.log.len() { ui.segment(gui.pos2(dot_x, y + 9.0), gui.pos2(dot_x, y + ROW - 9.0), gui.stroke(1.5, glass.white(20))) }
+        let e = v.log[i]
+        line(mut ui, r, e, st.asked.contains(i), now.saturating_sub(e.at), gui.pos2(dot_x, y), mut st.line, outside)
+        let _ = mcpui.widgets.use_pen(mut ui, outside)
+    }
+}
+
+/// One line. `text` is scratch space, `outside` how the list itself paints.
+priv fn line(mut ui: gui.Ui, r: gui.Rect, e: mcp.Entry, waiting: bool, age: u64, at: gui.Pos2, mut text: str, outside: mcpui.widgets.Pen) {
+    text.clear()
+    let (color, says) = state(mut text, e.risk, e.outcome, waiting, age)
+    mcpui.widgets.dot(mut ui, at, color)
+    // No row has an identity of its own that lasts; its place on screen will do for hover texts.
+    let id = gui.id("ai-line").with_n(r.top().to_i32().to_i64().to_u64())
+    let x = at.x + 17.0
+    let y = at.y
+    let right = r.right() - PAD
+
+    text.clear()
+    let chip_w: f32 = 0.0
+    if e.times > 1 {
+        text.push("×")
+        std.text.push_u64(mut text, e.times.to_u64())
+        chip_w = mcpui.widgets.width(mut ui, text, gui.font_sb(11.0)) + 14.0
+    }
+    let room = right - x - (if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 })
+    let g = glass.elided(mut ui, e.text, room, gui.font(13.5), glass.TEXT)
+    let tr = mcpui.widgets.put(mut ui, x, y, g)
+    let inside = mcpui.widgets.use_pen(mut ui, outside)
+    mcpui.widgets.full_on_hover(mut ui, tr, id.with("text"), g, e.text)
+    let _ = mcpui.widgets.use_pen(mut ui, inside)
+    if e.times > 1 {
+        let c = gui.rect_at(gui.pos2(tr.right() + 8.0, y - 8.5), chip_w, 18.0)
+        glass.capsule(mut ui, c, 0.0, .Some((color, 0.20)))
+        let _ = ui.text(c.center(), .Center, text, gui.font_sb(11.0), glass.white(225))
+    }
+
+    let y = y + 18.5
+    text.clear()
+    text.push(e.client)
+    text.push(" · ")
+    mcpui.widgets.say_ago(mut text, age)
+    let g = glass.elided(mut ui, text, right - x, gui.font(11.5), mcpui.widgets.small_print())
+    let wr = mcpui.widgets.put(mut ui, x, y, g)
+    let .Some(ink) = says else { return }
+    let between = ui.line_of(" · ", gui.font(11.5), mcpui.widgets.small_print())
+    let sep = mcpui.widgets.put(mut ui, wr.right(), y, between)
+    text.clear()
+    let _ = state(mut text, e.risk, e.outcome, waiting, age)
+    let g = glass.elided(mut ui, text, right - sep.right(), if waiting { gui.font_sb(11.5) } else { gui.font(11.5) }, ink)
+    let sr = mcpui.widgets.put(mut ui, sep.right(), y, g)
+    let inside = mcpui.widgets.use_pen(mut ui, outside)
+    mcpui.widgets.full_on_hover(mut ui, sr, id.with("says"), g, text)
+    let _ = mcpui.widgets.use_pen(mut ui, inside)
+}
+
+/// Before any app has done anything: what one could ask.
+priv fn nothing_yet(mut ui: gui.Ui, r: gui.Rect, mut rows: Vec<Run>) {
+    // The chips flow into as many rows as the width needs, each row centered.
+    let widths: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 { widths[i] = mcpui.widgets.width(mut ui, IDEAS[i], gui.font(12.5)) + 28.0 }
+    let (gap, chip_h) = (8.0f32, 30.0f32)
+    let most = std.f32.min(r.width() - 2.0 * PAD, 560.0)
+    flow(mut rows, widths, most, gap)
+    let chips_h = rows.len().to_f32() * (chip_h + gap) - gap
+    let h = 44.0 + 14.0 + 20.0 + 5.0 + 17.0 + 16.0 + chips_h
+    let c = r.center().x
+    let y = r.top() + std.f32.max((r.height() - h) * 0.44, 0.0)
+
+    let star = gui.pos2(c, y + 22.0)
+    mcpui.widgets.halo(mut ui, star, 6.0, 30.0, glass.rgba(mcpui.ACCENT, 80))
+    mcpui.widgets.sparkle(mut ui, star, 16.0, glass.lerp_color(mcpui.ACCENT, gui.WHITE, 0.55))
+    y += 44.0 + 14.0
+    let _ = ui.text(gui.pos2(c, y + 10.0), .Center, "Nothing yet", gui.font_sb(15.0), glass.TEXT)
+    y += 25.0
+    let _ = ui.text(gui.pos2(c, y + 8.5), .Center, "Connect an app, then ask it things like:", gui.font(12.5), glass.text2())
+    y += 17.0 + 16.0
+    for row in rows {
+        let w: f32 = 0.0
+        for i in row.from..row.to { w += widths[i] }
+        w += gap * (row.to - row.from - 1).to_f32()
+        let x = c - w / 2.0
+        for i in row.from..row.to {
+            let chip = gui.rect_at(gui.pos2(x, y), std.f32.min(widths[i], most), chip_h)
+            glass.capsule(mut ui, chip, 0.0, .Some((mcpui.ACCENT, 0.10)))
+            let g = glass.elided(mut ui, IDEAS[i], chip.width() - 20.0, gui.font(12.5), glass.white(214))
+            ui.galley(chip.center().minus(g.size().over(2.0)), g)
+            x = chip.right() + gap
+        }
+        y += chip_h + gap
+    }
+}
+
+/// Things in a row: from the first up to, but without, `to`. There is at least one.
+@derive(Copy, Eq, Show)
+pub struct Run { pub from: u64, pub to: u64 }
+
+/// Splits things of these widths into rows no wider than `most`.
+pub fn flow(mut rows: Vec<Run>, widths: [f32], most: f32, gap: f32) {
+    rows.clear()
+    let (start, w) = (0u64, 0.0f32)
+    for i in 0..widths.len() {
+        let x = widths[i]
+        if i > start && w + gap + x > most {
+            rows.push(Run { from: start, to: i })
+            start = i
+            w = x
+        } else { w += if i > start { gap + x } else { x } }
+    }
+    if start < widths.len() { rows.push(Run { from: start, to: widths.len() }) }
+}

@@ -1,0 +1,274 @@
+/// Finished layouts: kept from frame to frame while they are shown, and painted. Port of the galley cache
+/// in epaint 0.33.3's `fonts.rs`, `Galley::concat`, and `Tessellator::tessellate_text`.
+///
+/// epaint keeps ready-made triangles for every text. Here a letter keeps its rectangle, a third of the
+/// size, and the triangles are written straight into the frame.
+namespace gui
+
+/// A letter in its place: `x` and `advance` for the cursor, the rest is its picture, relative to its row.
+@derive(Copy)
+struct Letter {
+    pub c: u32
+    pub x: f32
+    pub advance: f32
+    pub min: Pos2
+    pub max: Pos2
+    pub u0: u16
+    pub v0: u16
+    pub u1: u16
+    pub v1: u16
+    pub color: Color
+}
+
+@derive(Copy)
+struct GalleyRow {
+    pub pos: Pos2
+    pub size: Vec2
+    pub first: u64
+    pub count: u64
+    /// It ends with a `\n`, which counts as a character.
+    pub newline: bool
+    /// Around its letters' pictures, relative to the row. `NOTHING` if it draws nothing.
+    pub ink: Rect
+}
+
+/// A layout in the cache. The space of one that is no longer shown is used again.
+struct Slot {
+    pub hash: u64 = 0
+    /// The last frame that asked for it; `live` is false once it is free.
+    pub used: u32 = 0
+    pub live: bool = false
+    pub rect: Rect = ZERO_RECT
+    pub elided: bool = false
+    pub letters: Vec<Letter> = []
+    pub rows: Vec<GalleyRow> = []
+}
+
+struct Store {
+    pub slots: Vec<Slot> = []
+    pub free: Vec<u64> = []
+    pub by_hash: Map<u64, u64> = Map.new()
+    pub frame: u32 = 0
+}
+
+/// `GalleyCache::flush_cache`: frees what the last frame didn't use.
+fn Store.next_frame(mut s: Store) {
+    for i in 0..s.slots.len() {
+        if s.slots[i].live && s.slots[i].used != s.frame {
+            let _ = s.by_hash.remove(s.slots[i].hash)
+            s.release(i)
+        }
+    }
+    s.frame = s.frame.wrapping_add(1)
+}
+
+fn Store.forget_all(mut s: Store) {
+    s.by_hash.clear()
+    for i in 0..s.slots.len() { if s.slots[i].live { s.release(i) } }
+}
+
+priv fn Store.release(mut s: Store, i: u64) {
+    s.slots[i].live = false
+    s.slots[i].letters.clear()
+    s.slots[i].rows.clear()
+    s.free.push(i)
+}
+
+/// An empty slot for `hash`.
+priv fn Store.claim(mut s: Store, hash: u64) -> u64 {
+    let i = s.free.pop() ?? s.slots.len()
+    if i == s.slots.len() { s.slots.push(Slot {}) }
+    s.slots[i].hash = hash
+    s.slots[i].used = s.frame
+    s.slots[i].live = true
+    s.slots[i].rect = ZERO_RECT
+    s.slots[i].elided = false
+    s.by_hash.insert(hash, i)
+    i
+}
+
+priv fn Store.handle(s: Store, i: u64) -> Galley { Galley { rect: s.slots[i].rect, elided: s.slots[i].elided, rows: s.slots[i].rows.len(), ix: i } }
+
+// ------------------------------------------------------------------ laying out
+
+/// Lays out a job, or finds it if the last frame showed it too.
+pub fn Fonts.layout(mut f: Fonts, j: Job) -> Galley { f.cached(j.text, j.sections, j.wrap(1.0)) }
+
+/// The same for a label, a hint text or a tooltip. egui's dark style centres their glyphs in the row
+/// (`override_text_valign`), which can move them by a pixel.
+pub fn Fonts.layout_label(mut f: Fonts, j: Job) -> Galley { f.cached(j.text, j.sections, j.wrap(0.5)) }
+
+/// `layout_no_wrap`: `s` in one style, on as many rows as it has.
+pub fn Fonts.simple(mut f: Fonts, s: str, font: Font, color: Color) -> Galley {
+    let sections: [Section; 1] = [Section { from: 0, to: s.len(), font, color }]
+    f.cached(s, sections, Wrap {})
+}
+
+priv fn Job.wrap(j: Job, valign: f32) -> Wrap {
+    Wrap {
+        max_width: if std.f32.is_finite(j.max_width) { std.f32.round(j.max_width) } else { j.max_width }
+        max_rows: j.max_rows, break_anywhere: j.break_anywhere, ellipsis: j.ellipsis, break_on_newline: j.break_on_newline
+        halign: j.halign, valign
+    }
+}
+
+@inline
+priv fn mix(h: u64, v: u64) -> u64 { std.hash.wymix(h ^ v, 0x9E37_79B9_7F4A_7C15) }
+@inline
+priv fn two(a: f32, b: f32) -> u64 { (a.to_bits().to_u64() << 32) | b.to_bits().to_u64() }
+
+/// A number for everything that decides how a text looks. As in egui, two texts with the same number are
+/// taken to be the same.
+priv fn job_hash(text: str, sections: [Section], w: Wrap) -> u64 {
+    let h = std.hash.wyhash(text, sections.len())
+    for s in sections {
+        let family: u64 = match s.font.family { .Regular => 0, .Semibold => 1, .Mono => 2 }
+        let color = (s.color.r.to_u64() << 24) | (s.color.g.to_u64() << 16) | (s.color.b.to_u64() << 8) | s.color.a.to_u64()
+        h = mix(h, (s.from << 32) ^ s.to)
+        h = mix(h, (color << 32) | s.font.size.to_bits().to_u64())
+        h = mix(h, two(s.letter_spacing, s.leading_space) ^ (family << 62))
+    }
+    let flags: u64 = (if w.break_anywhere { 1u64 } else { 0 }) | (if w.break_on_newline { 2u64 } else { 0 }) | match w.halign { .Min => 0u64, .Center => 4, .Max => 8 }
+    h = mix(h, two(w.max_width, w.valign))
+    h = mix(h, w.max_rows)
+    mix(h, (flags << 32) | (w.ellipsis ?? 0).to_u64())
+}
+
+/// `GalleyCache::layout`
+priv fn Fonts.cached(mut f: Fonts, text: str, sections: [Section], w: Wrap) -> Galley {
+    let hash = job_hash(text, sections, w)
+    if f.store.by_hash.get_view(hash) is .Some(i) {
+        f.store.slots[i].used = f.store.frame
+        return f.store.handle(i)
+    }
+    let i = f.store.claim(hash)
+    if w.max_rows == 0 {
+        f.store.slots[i].elided = true
+        return f.store.handle(i)
+    }
+    if w.break_on_newline && w.max_rows >= UNLIMITED && text.contains("\n") {
+        f.lay_out_paragraphs(i, text, sections, w)
+    } else {
+        f.lay_out(text, 0, text.len(), true, sections, w)
+        f.store.slots[i].elided = f.plan.elided
+        f.store.slots[i].add(f.plan, sections, f.ppp)
+    }
+    f.store.slots[i].round(w.max_width)
+    f.store.handle(i)
+}
+
+/// `layout_each_paragraph_individually` and `Galley::concat`: each paragraph is laid out as if it were
+/// alone, then they are put under each other.
+priv fn Fonts.lay_out_paragraphs(mut f: Fonts, i: u64, text: str, sections: [Section], w: Wrap) {
+    let start: u64 = 0
+    let n = text.len()
+    while start < n {
+        let end = start
+        while end < n && text.byte(end) != '\n' { end += 1 }
+        // A line break at the very end belongs to the last paragraph.
+        if end + 1 == n { end = n }
+        f.lay_out(text, start, end, false, sections, w)
+        for r in 0..f.plan.rows.len() {
+            f.plan.rows[r].w = round_ui(f.plan.rows[r].w)
+            f.plan.rows[r].h = round_ui(f.plan.rows[r].h)
+        }
+        if end < n && f.plan.rows.len() > 0 {
+            let last = f.plan.rows.len() - 1
+            f.plan.rows[last].newline = true
+        }
+        let offset = f.store.slots[i].rect.height()
+        for r in 0..f.plan.rows.len() {
+            // Adding zero turns -0 into 0, as it does there.
+            f.plan.rows[r].x = round_to_pixels(f.plan.rows[r].x + 0.0, f.ppp)
+            f.plan.rows[r].y = round_to_pixels(f.plan.rows[r].y + offset, f.ppp)
+        }
+        f.store.slots[i].add(f.plan, sections, f.ppp)
+        start = end + 1
+    }
+}
+
+/// The second half of `galley_from_rows`: takes over the rows of `p` and places the letters' pictures on
+/// whole pixels.
+priv fn Slot.add(mut s: Slot, p: Plan, sections: [Section], ppp: f32) {
+    for r in p.rows {
+        let first = s.letters.len()
+        let ink = NOTHING
+        for i in r.first..r.first + r.count {
+            let g = p.glyphs[i]
+            let min = Pos2 { x: round_to_pixels(g.x + g.ink.offset.x, ppp), y: round_to_pixels(g.y + g.ink.offset.y, ppp) }
+            let max = Pos2 { x: min.x + g.ink.size.x, y: min.y + g.ink.size.y }
+            if g.ink.u0 != g.ink.u1 { ink = ink.union(Rect { min, max }) }
+            s.letters.push(Letter { c: g.c, x: g.x, advance: g.advance, min, max, u0: g.ink.u0, v0: g.ink.v0, u1: g.ink.u1, v1: g.ink.v1, color: sections[g.section.to_u64()].color })
+        }
+        let row = GalleyRow { pos: Pos2 { x: r.x, y: r.y }, size: Vec2 { x: r.w, y: r.h }, first, count: r.count, newline: r.newline, ink }
+        s.rect = s.rect.union(rect_at(row.pos, r.w, r.h))
+        s.rows.push(row)
+    }
+}
+
+/// `Galley::round_output_to_gui`
+priv fn Slot.round(mut s: Slot, max_width: f32) {
+    for i in 0..s.rows.len() { s.rows[i].size = s.rows[i].size.round_ui() }
+    let too_wide = s.rect.width() > max_width + 1.0
+    s.rect = s.rect.round_ui()
+    // Never report more than was asked for, or the next layout with that width would break.
+    if !too_wide { s.rect.max.x = floor_ui(std.f32.min(s.rect.max.x, s.rect.min.x + max_width)) }
+}
+
+/// How high the first row of a text is (`g.rows.first()`'s height), to put something beside it.
+pub fn Fonts.first_row(f: Fonts, g: Galley) -> f32 { f.store.slots[g.ix].rows[0].size.y }
+
+// ------------------------------------------------------------------ painting
+
+/// Paints a text with its top left corner (`galley.rect` says where the rest is) at `at`. `recolor` takes
+/// the place of all its colours; `fade` below 1 makes it see-through. Rows outside `clip` are left out.
+pub fn Fonts.paint(mut f: Fonts, mut out: Mesh, clip: Rect, g: Galley, at: Pos2, recolor: Option<Color>, fade: f32) {
+    if fade <= 0.0 { return }
+    let base = at.round_to_pixels(f.ppp)
+    for r in f.store.slots[g.ix].rows {
+        if r.ink.min.x > r.ink.max.x { continue }
+        let pos = Pos2 { x: base.x + r.pos.x, y: base.y + r.pos.y }
+        if !clip.intersects(r.ink.translate(pos.x, pos.y)) { continue }
+        for i in r.first..r.first + r.count { out.letter(f.store.slots[g.ix].letters[i], pos, recolor, fade) }
+    }
+}
+
+/// What a text field shows while characters `from..to` are selected (egui's `paint_text_selection`): a
+/// `fill` behind them, and the characters in `color`.
+pub fn Fonts.paint_selected(mut f: Fonts, mut out: Mesh, clip: Rect, g: Galley, at: Pos2, from: u64, to: u64, fill: Color, color: Color) {
+    let base = at.round_to_pixels(f.ppp)
+    let (first_row, first) = f.place(g, from)
+    let (last_row, last) = f.place(g, to)
+    for ri in 0..f.store.slots[g.ix].rows.len() {
+        let r = f.store.slots[g.ix].rows[ri]
+        let pos = Pos2 { x: base.x + r.pos.x, y: base.y + r.pos.y }
+        let selected = from < to && ri >= first_row && ri <= last_row
+        let ink = r.ink
+        let begin: u64 = 0
+        let end: u64 = 0
+        let band = ZERO_RECT
+        if selected {
+            let left = if ri == first_row { f.x_offset(g, r, first) } else { 0.0 }
+            let right = if ri == last_row { f.x_offset(g, r, last) } else { r.size.x + (if r.newline { r.size.y / 2.0 } else { 0.0 }) }
+            band = ltrb(left, 0.0, right, r.size.y)
+            ink = ink.union(bounds([band.min, band.max]))
+            if ri == first_row && first < r.count { begin = first }
+            end = if r.count == 0 { 0 } else if ri == last_row { std.num.min(last, r.count) } else { r.count - 1 }
+        }
+        if ink.min.x > ink.max.x || !clip.intersects(ink.translate(pos.x, pos.y)) { continue }
+        if selected { out.rect_uv(band.translate(pos.x, pos.y), ZERO_RECT, fill) }
+        for i in 0..r.count {
+            out.letter(f.store.slots[g.ix].letters[r.first + i], pos, if i >= begin && i < end { .Some(color) } else { .None }, 1.0)
+        }
+    }
+}
+
+/// A letter's two triangles, `pos` being where its row is.
+@inline
+priv fn Mesh.letter(mut m: Mesh, l: Letter, pos: Pos2, recolor: Option<Color>, fade: f32) {
+    if l.u0 == l.u1 { return }
+    let color = recolor ?? l.color
+    if fade < 1.0 { color = color.faded(fade) }
+    let uv = ltrb(l.u0.to_f32(), l.v0.to_f32(), l.u1.to_f32(), l.v1.to_f32())
+    m.rect_uv(Rect { min: Pos2 { x: pos.x + l.min.x, y: pos.y + l.min.y }, max: Pos2 { x: pos.x + l.max.x, y: pos.y + l.max.y } }, uv, color)
+}

@@ -1,0 +1,632 @@
+/// Interfaces and the primary connection. Port of `src/net/info.rs`; Wi‑Fi and the public address are next door
+/// in `info/wifi.blood` and `info/public_ip.blood`.
+///
+/// `Poller.poll` runs once a second on the network worker. Each call reads byte counters and up/down state with
+/// one GetIfEntry2 per adapter. The full configuration (GetAdaptersAddresses, ten times as slow) is re-read when
+/// Windows signals an interface/address/route change, an adapter goes up or down, or every 15 s. The hostname is
+/// read once, DHCP leases every 30 s and Wi‑Fi status every 3 s.
+///
+/// Classification: an adapter is `hardware` only if Windows flags it as a hardware interface AND its name and
+/// description don't look like a hypervisor switch, tunnel, overlay or VPN. Overlays that join remote peers
+/// (ZeroTier, Tailscale, WireGuard, OpenVPN, commercial VPNs, PPP dial-in) are `.Vpn`; hypervisor and WSL
+/// adapters, Wi‑Fi Direct and system tunnels (Teredo, 6to4, IP‑HTTPS) are `.Virtual`.
+///
+/// Primary: the interface Windows routes 1.1.1.1 through. If that is a VPN/virtual adapter while a physical
+/// adapter with a gateway is up, the physical one is primary: it is the local network the user is actually on
+/// (the scan and the router card need it); the VPN still shows as its own up adapter. A VPN is never primary
+/// (ZeroTier installs a default route with a dummy gateway). A virtual adapter is primary only when no physical
+/// one has a gateway and it carries the LAN itself: a Hyper-V external switch, Network Bridge or NIC team, whose
+/// gateway is a private address on its own subnet. Otherwise there is no primary.
+namespace net.info
+
+// All in seconds.
+priv const WIFI_EVERY: f64 = 3.0
+priv const LEASE_EVERY: f64 = 30.0
+priv const WLAN_RETRY: f64 = 30.0
+/// Re-read the adapter list at least this often (DNS server changes raise no notification).
+priv const CONFIG_EVERY: f64 = 15.0
+/// …or this often when change notifications couldn't be registered.
+priv const CONFIG_EVERY_UNNOTIFIED: f64 = 3.0
+
+const IF_ETHERNET: u32 = 6
+const IF_PPP: u32 = 23
+const IF_LOOPBACK: u32 = 24
+const IF_PROP_VIRTUAL: u32 = 53
+const IF_WIFI: u32 = 71
+const IF_TUNNEL: u32 = 131
+const IF_CELLULAR: u32 = 243
+const IF_CELLULAR2: u32 = 244
+priv const OPER_UP: u32 = 1
+priv const OPER_NOT_PRESENT: u32 = 6
+
+/// What the poller knows about an adapter besides what everyone sees.
+struct Extra {
+    if_type: u32 = 0
+    /// Windows' own word on whether this is hardware; None if the counters couldn't be read.
+    hw_flag: Option<bool> = .None
+    /// The link speeds of the adapter list, for when the counters can't be read.
+    link_rx: u64 = 0
+    link_tx: u64 = 0
+    /// Bytes received and sent when the rates were last measured.
+    before: Option<(u64, u64)> = .None
+}
+
+/// The interfaces as of the last `poll`, and what is needed to read them again.
+pub struct Poller {
+    pub hostname: str = ""
+    /// All interfaces, primary first, then up hardware, then the rest. Rates (rx_ps/tx_ps) are filled.
+    pub adapters: Vec<net.Adapter> = []
+    /// Index into `adapters` of the interface carrying the IPv4 default route to the internet (always 0 when
+    /// set). When that route runs through a VPN/overlay, the physical adapter underneath; never a VPN. A virtual
+    /// switch / bridge holding the LAN (Hyper-V external switch) when no physical adapter has a gateway.
+    pub primary: Option<u64> = .None
+    /// None = no Wi‑Fi hardware.
+    pub wifi: Option<net.WifiStatus> = .None
+    /// Goes up when a text, an address list or the order in `adapters` changed, not for mere numbers.
+    pub version: u64 = 0
+
+    /// One for each of `adapters`.
+    priv extra: Vec<Extra> = []
+    priv config_at: Option<os.Instant> = .None
+    /// An event that Windows sets when an interface, an address or a route changes.
+    priv changed: u64 = 0
+    /// Whether it does so for all three.
+    priv notified: bool = false
+    /// MIB_IF_ROW2, reused for every adapter.
+    priv row: Vec<u8> = []
+    priv rated_at: Option<os.Instant> = .None
+    /// IfIndex, lease obtained, lease expires (unix seconds).
+    priv leases: Vec<(u32, u64, u64)> = []
+    /// DHCP adapters and their addresses when `leases` was read: a change triggers a re-read.
+    priv lease_key: Vec<(u32, Option<std.sys.Ipv4Addr>)> = []
+    priv lease_at: Option<os.Instant> = .None
+    priv wlan: Option<u64> = .None
+    /// Windows' error and when it came.
+    priv wlan_failed: Option<(u32, os.Instant)> = .None
+    priv wifi_at: Option<os.Instant> = .None
+    /// Up state of the Wi‑Fi adapter at the last Wi‑Fi refresh (a change refreshes early).
+    priv wifi_link_up: Option<bool> = .None
+}
+
+/// A poller that lives as long as the program: Windows keeps telling it about changes.
+pub fn Poller.new() -> Poller needs { os.Host } {
+    let p = Poller { changed: os.Kernel.create_event(.None, 0, 0, .None), row: Vec.filled(IF_ROW, 0u8) }
+    // What Windows calls on a change is its own SetEvent, with our event as the context: nothing of ours has to run
+    // on a thread of Windows'.
+    let set_event = os.Kernel.proc_address(os.Kernel.load_library(os.wide("kernel32.dll"), 0, 0x800), c"SetEvent")
+    if set_event is .Some(_) && p.changed != 0 {
+        let h: u64 = 0
+        let a = os.Net.on_interface_change(os.AF_UNSPEC, set_event, p.changed, 0, mut h)
+        let b = os.Net.on_address_change(os.AF_UNSPEC, set_event, p.changed, 0, mut h)
+        // IPv4 only: the default gateway and the primary interface follow IPv4 routes.
+        let c = os.Net.on_route_change(os.AF_INET, set_event, p.changed, 0, mut h)
+        p.notified = a == 0 && b == 0 && c == 0
+    }
+    p
+}
+
+/// Is `t` at least `secs` ago, or never?
+fn older(t: Option<os.Instant>, secs: f64) -> bool needs { os.Host } { if t is .Some(at) { at.elapsed() >= secs } else { true } }
+
+/// Cheap enough to call once a second.
+pub fn Poller.poll(mut p: Poller) needs { os.Host } {
+    if p.hostname.is_empty() { p.hostname = computer_name() }
+    // Taking the signal before the read: a change during the read triggers another one next poll.
+    let told = os.Kernel.wait(p.changed, 0) == os.WAIT_OBJECT_0
+    let reread = told || older(p.config_at, if p.notified { CONFIG_EVERY } else { CONFIG_EVERY_UNNOTIFIED })
+    loop {
+        if reread {
+            // On a (rare, transient) failure keep the last good list and try again next poll.
+            if p.read_adapters() { p.config_at = .Some(os.now()) } else if told { let _ = os.Kernel.set_event(p.changed) }
+        }
+        if !p.read_counters() || reread { break }
+        // An adapter went up/down or vanished since the list was read: refresh it now.
+        reread = true
+    }
+    p.rates()
+    p.apply_leases()
+
+    let first = pick_primary(p.adapters, best_interface_v4())
+    p.arrange(first)
+    p.primary = .None
+    if first is .Some(index) { p.primary = p.adapters.find_index() { a => a.index == index } }
+
+    let card: Option<u64> = p.adapters.find_index() { a => a.kind is .WiFi && a.hardware }
+    let up: Option<bool> = if card is .Some(i) { .Some(p.adapters[i].up) } else { .None }
+    if older(p.wifi_at, WIFI_EVERY) || up != p.wifi_link_up {
+        p.wifi_link_up = up
+        p.wifi_at = .Some(os.now())
+        p.wifi = read_wifi(mut p, if card is .Some(i) { .Some(p.adapters[i].description.clone()) } else { .None })
+    }
+}
+
+/// Per-second rates from the counters `read_counters` just filled.
+priv fn Poller.rates(mut p: Poller) needs { os.Host } {
+    let now = os.now()
+    let dt: f64 = if p.rated_at is .Some(t) { now.since(t) } else { 0.0 }
+    for i in 0..p.adapters.len() {
+        let (rx, tx) = (p.adapters[i].rx_bytes, p.adapters[i].tx_bytes)
+        let (rx_ps, tx_ps): (f64, f64) = (0.0, 0.0)
+        if p.extra[i].hw_flag is .None { p.extra[i].before = .None } else {
+            if dt >= 0.05 && p.extra[i].before is .Some(was) {
+                // A counter that went backwards was reset (driver restart): report 0 for this interval.
+                if rx >= was.0 { rx_ps = (rx - was.0).to_f64() / dt }
+                if tx >= was.1 { tx_ps = (tx - was.1).to_f64() / dt }
+            }
+            p.extra[i].before = .Some((rx, tx))
+        }
+        p.adapters[i].rx_ps = rx_ps
+        p.adapters[i].tx_ps = tx_ps
+    }
+    p.rated_at = .Some(now)
+}
+
+/// Puts the adapters in order: their group, those with a gateway first, metric, name.
+priv fn Poller.arrange(mut p: Poller, primary: Option<u32>) {
+    // Almost always in order already.
+    let moved: bool = false
+    for i in 1..std.num.max(p.adapters.len(), 1) {
+        let j = i
+        while j > 0 && comes_before(p.adapters[j], p.adapters[j - 1], primary) {
+            p.adapters.swap(j, j - 1)
+            p.extra.swap(j, j - 1)
+            j -= 1
+            moved = true
+        }
+    }
+    if moved { p.version += 1 }
+}
+
+priv fn comes_before(a: net.Adapter, b: net.Adapter, primary: Option<u32>) -> bool {
+    let (ra, rb) = (rank(a, primary), rank(b, primary))
+    if ra != rb { return ra < rb }
+    let (ga, gb) = (a.gateway_v4() is .None, b.gateway_v4() is .None)
+    if ga != gb { return gb }
+    if a.metric != b.metric { return a.metric < b.metric }
+    a.name < b.name
+}
+
+/// Sort group: primary, up hardware, up virtual/VPN, loopback, down hardware, down rest.
+priv fn rank(a: net.Adapter, primary: Option<u32>) -> u32 {
+    if primary == .Some(a.index) { return 0 }
+    if !a.up { return if a.hardware { 4 } else { 5 } }
+    if a.kind is .Loopback { 3 } else if a.hardware { 1 } else { 2 }
+}
+
+/// Copies what changes from second to second, leaving texts and lists alone. For the same adapter.
+pub fn copy_numbers(mut to: net.Adapter, from: net.Adapter) {
+    to.index = from.index
+    to.kind = from.kind
+    to.up = from.up
+    to.hardware = from.hardware
+    to.mac = from.mac
+    to.dhcp = from.dhcp
+    to.dhcp_server = from.dhcp_server
+    to.lease_obtained = from.lease_obtained
+    to.lease_expires = from.lease_expires
+    to.mtu = from.mtu
+    to.link_rx_bps = from.link_rx_bps
+    to.link_tx_bps = from.link_tx_bps
+    to.rx_bytes = from.rx_bytes
+    to.tx_bytes = from.tx_bytes
+    to.rx_ps = from.rx_ps
+    to.tx_ps = from.tx_ps
+    to.metric = from.metric
+}
+
+// ------------------------------------------------------------------ adapters
+
+/// `IP_ADAPTER_ADDRESSES_LH` and the lists in it, by offset.
+priv const AA_INDEX: u64 = 4
+priv const AA_NEXT: u64 = 8
+priv const AA_UNICAST: u64 = 24
+priv const AA_DNS: u64 = 48
+priv const AA_DNS_SUFFIX: u64 = 56
+priv const AA_DESCRIPTION: u64 = 64
+priv const AA_NAME: u64 = 72
+priv const AA_MAC: u64 = 80
+priv const AA_MAC_LEN: u64 = 88
+priv const AA_FLAGS: u64 = 92
+priv const AA_MTU: u64 = 96
+priv const AA_TYPE: u64 = 100
+priv const AA_OPER: u64 = 104
+priv const AA_TX_SPEED: u64 = 184
+priv const AA_RX_SPEED: u64 = 192
+priv const AA_GATEWAY: u64 = 208
+priv const AA_METRIC: u64 = 216
+priv const AA_LUID: u64 = 224
+priv const AA_DHCP_SERVER: u64 = 232
+/// In each address list: the next one, the address, and for our own addresses their state and prefix length.
+priv const IA_NEXT: u64 = 8
+priv const IA_ADDRESS: u64 = 16
+priv const IA_DAD: u64 = 40
+priv const IA_PREFIX: u64 = 56
+
+/// A block Windows filled with structs that point at each other, copied so it can be read cheaply.
+struct Block { at: u64, bytes: Vec<u8> }
+
+/// Where the struct at address `p` is in the copy; None for NULL.
+fn Block.find(b: Block, p: u64) -> Option<u64> { if p >= b.at && p - b.at + 8 <= b.bytes.len() { .Some(p - b.at) } else { .None } }
+fn Block.word(b: Block, at: u64) -> u64 { std.bytes.load_u64_le(b.bytes, at) }
+fn Block.half(b: Block, at: u64) -> u32 { std.bytes.load_u32_le(b.bytes, at) }
+
+/// The NUL-terminated UTF-16 text whose address is at `at`.
+priv fn Block.text(b: Block, at: u64) -> str {
+    let .Some(from) = b.find(b.word(at)) else { return "" }
+    let units: Vec<u16> = Vec.with_capacity(64)
+    while units.len() < 1024 && from + 2 <= b.bytes.len() {
+        let c = std.bytes.load_u16_le(b.bytes, from)
+        if c == 0 { break }
+        units.push(c)
+        from += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// The address in the SOCKET_ADDRESS (a pointer and a length) at `at`.
+priv fn Block.ip(b: Block, at: u64) -> Option<std.sys.IpAddr> {
+    let .Some(from) = b.find(b.word(at)) else { return .None }
+    let n = b.half(at + 8).to_u64()
+    if n > 128 || from + n > b.bytes.len() { return .None }
+    os.sock_ip(b.bytes.view_of()[from..from + n])
+}
+
+/// Every present adapter with its configuration (no counters yet). None if the call failed.
+priv fn adapter_block() -> Option<Block> needs { os.Host } {
+    let size: u32 = 32 * 1024
+    for _i in 0..4u64 {
+        let at = os.alloc(size.to_u64())
+        if at == 0 { return .None }
+        defer os.free(at)
+        let room = size
+        // GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS
+        let e = os.Net.adapters(os.AF_UNSPEC, 0x86, .None, os.ptr(at), mut size)
+        if e == 0 { return .Some(Block { at, bytes: os.bytes_at(at, room.to_u64()) }) }
+        if e == os.ERROR_NO_DATA { return .Some(Block { at, bytes: [] }) }
+        if e != os.ERROR_BUFFER_OVERFLOW { return .None }
+        // The list can grow between calls (an adapter appearing): retry with the new size plus slack.
+        size += 4096
+    }
+    .None
+}
+
+/// Reads all adapters again, keeping what is known about the ones that are still there. False if Windows failed.
+fn Poller.read_adapters(mut p: Poller) -> bool needs { os.Host } {
+    let .Some(b) = adapter_block() else { return false }
+    let all: Vec<net.Adapter> = []
+    let extra: Vec<Extra> = []
+    let next: u64 = b.at
+    while all.len() < 512 && b.find(next) is .Some(at) {
+        next = b.word(at + AA_NEXT)
+        // Hidden placeholders (6to4, IP-HTTPS, Teredo without a driver…)
+        if b.half(at + AA_OPER) == OPER_NOT_PRESENT { continue }
+        let a = read_adapter(b, at)
+        extra.push(Extra { if_type: b.half(at + AA_TYPE), link_rx: a.link_rx_bps, link_tx: a.link_tx_bps })
+        all.push(move a)
+    }
+    p.take_list(move all, move extra)
+    true
+}
+
+priv fn read_adapter(b: Block, at: u64) -> net.Adapter {
+    let mtu = b.half(at + AA_MTU)
+    let a = net.Adapter {
+        index: b.half(at + AA_INDEX), luid: b.word(at + AA_LUID)
+        name: b.text(at + AA_NAME), description: b.text(at + AA_DESCRIPTION), dns_suffix: b.text(at + AA_DNS_SUFFIX)
+        up: b.half(at + AA_OPER) == OPER_UP
+        // IP_ADAPTER_DHCP_ENABLED
+        dhcp: b.half(at + AA_FLAGS) & 4 != 0
+        mtu: if mtu == std.u32.MAX { 0 } else { mtu }
+        link_rx_bps: speed(b.word(at + AA_RX_SPEED)), link_tx_bps: speed(b.word(at + AA_TX_SPEED))
+        metric: b.half(at + AA_METRIC)
+    }
+    if b.half(at + AA_MAC_LEN) == 6 {
+        let mac: [u8; 6] = [0; 6]
+        for i in 0..6u64 { mac[i] = b.bytes[at + AA_MAC + i] }
+        if mac != [0; 6] { a.mac = .Some(mac) }
+    }
+    if a.dhcp && b.ip(at + AA_DHCP_SERVER) is .Some(.V4(v)) && !net.is_unspecified(v) && !net.addr.is_broadcast(v) { a.dhcp_server = .Some(v) }
+
+    let next = b.word(at + AA_UNICAST)
+    while a.ipv4.len() + a.ipv6.len() <= 64 && b.find(next) is .Some(u) {
+        next = b.word(u + IA_NEXT)
+        let (dad, prefix) = (b.half(u + IA_DAD), b.bytes[u + IA_PREFIX])
+        match b.ip(u + IA_ADDRESS) {
+            // Not IpDadStateInvalid (0) or IpDadStateDuplicate (2).
+            .Some(.V4(v)) if dad != 0 && dad != 2 => a.ipv4.push((v, std.num.min(prefix, 32)))
+            // Only preferred v6 (4): skips tentative, duplicate and deprecated (expired privacy) addresses.
+            .Some(.V6(v)) if dad == 4 => a.ipv6.push((v, std.num.min(prefix, 128)))
+            _ => {}
+        }
+    }
+    // Global addresses before link-local.
+    a.ipv6.sort_by() { x, y => std.Ord.cmp(net.addr.is_link_local6(x.0), net.addr.is_link_local6(y.0)) }
+
+    next = b.word(at + AA_GATEWAY)
+    while a.gateways.len() < 16 && b.find(next) is .Some(g) {
+        next = b.word(g + IA_NEXT)
+        if b.ip(g + IA_ADDRESS) is .Some(ip) && !net.addr.is_unspecified(ip) && !a.gateways.contains(ip) { a.gateways.push(ip) }
+    }
+    next = b.word(at + AA_DNS)
+    while a.dns.len() < 16 && b.find(next) is .Some(d) {
+        next = b.word(d + IA_NEXT)
+        if b.ip(d + IA_ADDRESS) is .Some(ip) && !net.addr.is_unspecified(ip) && !is_placeholder_dns(ip) && !a.dns.contains(ip) { a.dns.push(ip) }
+    }
+    a
+}
+
+/// Puts a freshly read list in place of the old one. When only numbers differ, the old one stays, with those.
+priv fn Poller.take_list(mut p: Poller, move all: Vec<net.Adapter>, move extra: Vec<Extra>) {
+    let same = all.len() == p.adapters.len()
+    for i in 0..all.len() {
+        let luid = all[i].luid
+        if p.adapters.find_index({ a => a.luid == luid }) is .Some(o) {
+            extra[i].before = p.extra[o].before
+            if !same_texts(all[i], p.adapters[o]) { same = false }
+        } else { same = false }
+    }
+    if !same {
+        p.adapters = move all
+        p.extra = move extra
+        p.version += 1
+        return
+    }
+    for i in 0..all.len() {
+        let luid = all[i].luid
+        if p.adapters.find_index({ a => a.luid == luid }) is .Some(o) {
+            // What it is stays as classified, unless the counters say otherwise.
+            let (kind, hardware) = (p.adapters[o].kind, p.adapters[o].hardware)
+            copy_numbers(mut p.adapters[o], all[i])
+            p.adapters[o].kind = kind
+            p.adapters[o].hardware = hardware
+            if p.extra[o].if_type != extra[i].if_type { p.extra[o].hw_flag = .None }
+            p.extra[o].if_type = extra[i].if_type
+            p.extra[o].link_rx = extra[i].link_rx
+            p.extra[o].link_tx = extra[i].link_tx
+        }
+    }
+}
+
+priv fn same_texts(a: net.Adapter, b: net.Adapter) -> bool {
+    a.name == b.name && a.description == b.description && a.dns_suffix == b.dns_suffix && a.ipv4 == b.ipv4 && a.ipv6 == b.ipv6 && a.gateways == b.gateways && a.dns == b.dns
+}
+
+// MIB_IF_ROW2, by offset.
+priv const IF_ROW: u64 = 1352
+priv const IF_FLAGS: u64 = 1152
+priv const IF_OPER: u64 = 1156
+priv const IF_TX_SPEED: u64 = 1192
+priv const IF_RX_SPEED: u64 = 1200
+priv const IF_IN: u64 = 1208
+priv const IF_OUT: u64 = 1280
+
+/// Byte counters, oper status, link speed and the hardware flag: one GetIfEntry2 per adapter (much cheaper
+/// than GetIfTable2, which also returns every filter-driver row). True if the list is out of date (an adapter
+/// changed up/down state or disappeared).
+priv fn Poller.read_counters(mut p: Poller) -> bool needs { os.Host } {
+    let changed: bool = false
+    for i in 0..p.adapters.len() {
+        std.bytes.store_u64_le_slice(mut p.row, 0, p.adapters[i].luid)
+        // The interface index: 0, so that the LUID counts.
+        std.bytes.store_u64_le_slice(mut p.row, 8, 0)
+        let was = p.extra[i].hw_flag
+        let up = p.adapters[i].up
+        if os.Net.if_entry(mut p.row) != 0 {
+            changed = true
+            p.extra[i].hw_flag = .None
+            p.adapters[i].rx_bytes = 0
+            p.adapters[i].tx_bytes = 0
+            p.adapters[i].link_rx_bps = p.extra[i].link_rx
+            p.adapters[i].link_tx_bps = p.extra[i].link_tx
+        } else {
+            p.extra[i].hw_flag = .Some(p.row[IF_FLAGS] & 1 != 0)
+            p.adapters[i].rx_bytes = std.bytes.load_u64_le(p.row, IF_IN)
+            p.adapters[i].tx_bytes = std.bytes.load_u64_le(p.row, IF_OUT)
+            p.adapters[i].link_rx_bps = speed(std.bytes.load_u64_le(p.row, IF_RX_SPEED))
+            p.adapters[i].link_tx_bps = speed(std.bytes.load_u64_le(p.row, IF_TX_SPEED))
+            let oper = std.bytes.load_u32_le(p.row, IF_OPER)
+            up = oper == OPER_UP
+            if up != p.adapters[i].up || oper == OPER_NOT_PRESENT { changed = true }
+        }
+        p.adapters[i].up = up
+        // A new adapter has no kind yet; for the others only Windows' flag can change it.
+        if was is .None || was != p.extra[i].hw_flag { classify(mut p.adapters[i], p.extra[i].if_type, p.extra[i].hw_flag) }
+    }
+    changed
+}
+
+/// Link speed in bit/s; u64::MAX means unknown.
+priv fn speed(v: u64) -> u64 { if v == std.u64.MAX { 0 } else { v } }
+
+/// fec0:0:0:ffff::1..3: the site-local "well-known DNS" Windows lists on adapters without real IPv6 DNS.
+fn is_placeholder_dns(ip: std.sys.IpAddr) -> bool {
+    let .V6(v) = ip else { return false }
+    let o = v.octets()
+    let last = std.bytes.load_u64_be(o, 8)
+    std.bytes.load_u64_be(o, 0) == 0xFEC0_0000_0000_FFFF && last >= 1 && last <= 3
+}
+
+/// Name/description patterns. Matched case-insensitively; short tokens must be whole words. The first that fits
+/// counts.
+priv const HINTS: [(str, net.LinkKind); 45] = [
+    // System tunnels and debug/loopback adapters.
+    ("teredo", .Virtual), ("isatap", .Virtual), ("6to4", .Virtual), ("ip-https", .Virtual), ("kernel debug", .Virtual)
+    ("loopback", .Loopback), ("npcap", .Virtual)
+    // Hypervisors, containers, WSL.
+    ("hyper-v virtual", .Virtual), ("vethernet", .Virtual), ("vswitch", .Virtual), ("wsl", .Virtual), ("vmware", .Virtual)
+    ("virtualbox", .Virtual), ("vbox", .Virtual), ("parallels", .Virtual), ("docker", .Virtual), ("wi-fi direct", .Virtual)
+    // Overlays and VPNs (before the generic "virtual" patterns: "SSL VPN Virtual Ethernet Adapter" is a VPN).
+    ("zerotier", .Vpn), ("tailscale", .Vpn), ("wireguard", .Vpn), ("wintun", .Vpn), ("openvpn", .Vpn), ("tap-windows", .Vpn)
+    ("tap", .Vpn), ("tun", .Vpn), ("vpn", .Vpn), ("surfshark", .Vpn), ("nordlynx", .Vpn), ("nordvpn", .Vpn)
+    ("expressvpn", .Vpn), ("protonvpn", .Vpn), ("mullvad", .Vpn), ("anyconnect", .Vpn), ("globalprotect", .Vpn)
+    ("pangp", .Vpn), ("fortinet", .Vpn), ("forticlient", .Vpn), ("hamachi", .Vpn), ("cloudflare warp", .Vpn)
+    ("netbird", .Vpn), ("wan miniport", .Vpn)
+    // Generic.
+    ("virtual adapter", .Virtual), ("virtual ethernet", .Virtual), ("virtual port", .Virtual), ("virtual miniport", .Virtual)
+]
+
+fn virtual_hint(name: str, description: str) -> Option<net.LinkKind> {
+    let text = "${std.text.lower(name)} | ${std.text.lower(description)}"
+    for h in HINTS { if (if h.0.len() <= 3 { has_word(text, h.0) } else { text.contains(h.0) }) { return .Some(h.1) } }
+    .None
+}
+
+/// Is `word` in `text` with no ASCII letter or digit next to it?
+priv fn has_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    while (try std.text.find_from(text, word, from)).ok() is .Some(i) {
+        let end = i + word.len()
+        if (i == 0 || !alphanumeric(text.byte(i - 1))) && (end == text.len() || !alphanumeric(text.byte(end))) { return true }
+        from = i + 1
+    }
+    false
+}
+
+priv fn alphanumeric(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn classify(mut a: net.Adapter, if_type: u32, hw_flag: Option<bool>) {
+    let hint = virtual_hint(a.name, a.description)
+    a.kind = if if_type == IF_LOOPBACK { .Loopback } else if std.text.lower(a.description).contains("bluetooth") { .Bluetooth } else if hint is .Some(k) { k } else {
+        match if_type {
+            IF_ETHERNET => .Ethernet
+            IF_WIFI => .WiFi
+            IF_CELLULAR | IF_CELLULAR2 => .Cellular
+            IF_PPP => .Vpn
+            IF_TUNNEL | IF_PROP_VIRTUAL => .Virtual
+            _ => .Other
+        }
+    }
+    let physical_type = if_type is IF_ETHERNET | IF_WIFI | IF_CELLULAR | IF_CELLULAR2
+    a.hardware = hint is .None && (hw_flag ?? physical_type) && !(a.kind is .Loopback)
+    // An unrecognised Ethernet/Wi‑Fi interface that Windows says isn't hardware is some virtual NIC.
+    if !a.hardware && a.kind is .Ethernet | .WiFi && hw_flag == .Some(false) { a.kind = .Virtual }
+}
+
+/// IfIndex Windows would use to reach the internet over IPv4.
+priv fn best_interface_v4() -> Option<u32> needs { os.Host } {
+    let index: u32 = 0
+    let e = os.Net.best_interface(os.sock_addr(.V4(net.INTERNET_PROBE), 0, 0), mut index)
+    if e == 0 && index != 0 { .Some(index) } else { .None }
+}
+
+/// A virtual adapter that carries the LAN itself: a Hyper-V external switch ("vEthernet (External)"), a
+/// Network Bridge or a NIC team, which take over the physical NIC's addresses. Its default gateway is a private
+/// address on its own subnet; overlays don't qualify (they are `Vpn`, and ZeroTier's dummy gateway is public).
+priv fn lan_virtual(a: net.Adapter) -> bool {
+    if !(a.kind is .Virtual) { return false }
+    let .Some(g) = a.gateway_v4() else { return false }
+    if !net.is_private(g) { return false }
+    for x in a.ipv4 {
+        if x.1 >= 1 && x.1 < 32 && net.is_private(x.0) && (x.0.bits() ^ g.bits()) & net.addr.mask(x.1.to_u32()) == 0 { return true }
+    }
+    false
+}
+
+priv fn usable(a: net.Adapter) -> bool { a.up && !(a.kind is .Loopback) && a.first_ipv4() is .Some(_) }
+
+/// IfIndex of the network the user is on, given the one Windows would reach the internet through.
+fn pick_primary(all: Vec<net.Adapter>, best: Option<u32>) -> Option<u32> {
+    let route: Option<u64> = .None
+    if best is .Some(index) && all.find_index({ a => a.index == index }) is .Some(i) && usable(all[i]) { route = .Some(i) }
+    if route is .Some(i) && all[i].hardware { return best }
+    // The default route goes through a VPN/overlay (or there is none): the LAN is the physical adapter with a
+    // gateway. Never an overlay on its own: ZeroTier, for one, installs a 0.0.0.0/0 route with a dummy gateway.
+    let lan: Option<u64> = .None
+    let bridge: Option<u64> = .None
+    for i in 0..all.len() {
+        if !usable(all[i]) { continue }
+        if all[i].hardware && all[i].gateway_v4() is .Some(_) && nearer(all, i, lan) { lan = .Some(i) }
+        if lan_virtual(all[i]) && nearer(all, i, bridge) { bridge = .Some(i) }
+    }
+    if lan is .Some(i) { return .Some(all[i].index) }
+    // No physical adapter has a gateway: a virtual switch / bridge / team may hold the LAN in its place.
+    if route is .Some(i) && lan_virtual(all[i]) { return best }
+    if bridge is .Some(i) { return .Some(all[i].index) }
+    if route is .Some(i) && !(all[i].kind is .Vpn | .Virtual) { return best }
+    .None
+}
+
+/// Does adapter `i` have a lower metric (then index) than the best so far?
+priv fn nearer(all: Vec<net.Adapter>, i: u64, than: Option<u64>) -> bool {
+    let .Some(j) = than else { return true }
+    (all[i].metric, all[i].index) < (all[j].metric, all[j].index)
+}
+
+priv fn computer_name() -> str needs { os.Host } {
+    let none: [u16; 1] = [0]
+    let n: u32 = 0
+    // 1: ComputerNameDnsHostname
+    let _ = os.Net.computer_name(1, mut none, mut n)
+    if n > 0 && n < 4096 {
+        let out: Vec<u16> = Vec.filled(n.to_u64() + 1, 0u16)
+        n = out.len().to_u32()
+        if os.Net.computer_name(1, mut out, mut n) != 0 { return os.from_wide(out) }
+    }
+    os.env("COMPUTERNAME") ?? ""
+}
+
+// ------------------------------------------------------------------ DHCP leases
+
+priv fn Poller.apply_leases(mut p: Poller) needs { os.Host } {
+    if older(p.lease_at, LEASE_EVERY) || !p.same_lease_key() {
+        p.leases = read_leases()
+        p.lease_key.clear()
+        for a in p.adapters { if a.dhcp && a.up { p.lease_key.push((a.index, lease_ip(a))) } }
+        p.lease_at = .Some(os.now())
+    }
+    // Disconnected adapters keep stale lease times in GetAdaptersInfo: only trust a live lease.
+    for a in mut p.adapters {
+        a.lease_obtained = .None
+        a.lease_expires = .None
+        if !a.dhcp || !a.up || a.dhcp_server is .None { continue }
+        for l in p.leases {
+            if l.0 == a.index {
+                a.lease_obtained = .Some(l.1)
+                a.lease_expires = .Some(l.2)
+            }
+        }
+    }
+}
+
+priv fn lease_ip(a: net.Adapter) -> Option<std.sys.Ipv4Addr> { if a.first_ipv4() is .Some(x) { .Some(x.0) } else { .None } }
+
+/// Do the leases still belong to the adapters and addresses there are?
+priv fn Poller.same_lease_key(p: Poller) -> bool {
+    let n: u64 = 0
+    for a in p.adapters {
+        if !a.dhcp || !a.up { continue }
+        if n >= p.lease_key.len() || p.lease_key[n].0 != a.index || p.lease_key[n].1 != lease_ip(a) { return false }
+        n += 1
+    }
+    n == p.lease_key.len()
+}
+
+/// DHCP lease times by IfIndex (IPv4 only), from the legacy GetAdaptersInfo.
+priv fn read_leases() -> Vec<(u32, u64, u64)> needs { os.Host } {
+    let size: u32 = 16 * 1024
+    for _i in 0..4u64 {
+        let at = os.alloc(size.to_u64())
+        if at == 0 { return [] }
+        defer os.free(at)
+        let room = size
+        let e = os.Net.adapters_info(os.ptr(at), mut size)
+        if e == 0 { return leases_in(Block { at, bytes: os.bytes_at(at, room.to_u64()) }) }
+        if e != os.ERROR_BUFFER_OVERFLOW { return [] }
+        size += 2048
+    }
+    []
+}
+
+/// IP_ADAPTER_INFO: Next 0, Index 416, DhcpEnabled 424, LeaseObtained 688, LeaseExpires 696.
+priv fn leases_in(b: Block) -> Vec<(u32, u64, u64)> {
+    let out: Vec<(u32, u64, u64)> = []
+    let next = b.at
+    let seen: u64 = 0
+    while seen < 512 && b.find(next) is .Some(at) {
+        seen += 1
+        next = b.word(at)
+        let (obtained, expires) = (b.word(at + 688).to_i64(), b.word(at + 696).to_i64())
+        if b.half(at + 424) != 0 && obtained > 0 && expires > obtained { out.push((b.half(at + 416), obtained.to_u64(), expires.to_u64())) }
+    }
+    out
+}

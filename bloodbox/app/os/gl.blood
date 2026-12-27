@@ -1,0 +1,65 @@
+/// OpenGL. `opengl32.dll` itself stops at version 1.1; everything newer comes from the driver as an
+/// address (`Gl.proc`) and is called through `GlCall`.
+namespace os
+
+pub shareable extern service Gl {
+    // `wgl`: Windows' side of OpenGL
+    fn create_context(dc: u64) -> u64 = "wglCreateContext"
+    fn delete_context(rc: u64) -> i32 = "wglDeleteContext"
+    fn make_current(dc: u64, rc: u64) -> i32 = "wglMakeCurrent"
+    fn proc(name: std.ffi.CStr) -> u64 = "wglGetProcAddress"
+
+    fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn get_error() -> u32 = "glGetError"
+    fn get_integer(name: u32, mut out: i32) = "glGetIntegerv"
+    /// Waits until the card has done everything it was asked to.
+    fn finish() = "glFinish"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn enable(what: u32) = "glEnable"
+    fn disable(what: u32) = "glDisable"
+    fn color_mask(r: u8, g: u8, b: u8, a: u8) = "glColorMask"
+    fn pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn draw_elements(mode: u32, count: i32, kind: u32, offset: u64) = "glDrawElements"
+    fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut out: [u8]) = "glReadPixels"
+    fn gen_textures(n: i32, mut out: u32) = "glGenTextures"
+    fn delete_textures(n: i32, id: u32) = "glDeleteTextures"
+    fn bind_texture(target: u32, id: u32) = "glBindTexture"
+    fn tex_parameter(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn tex_image(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTexImage2D"
+    fn tex_sub_image(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr data: [u8]) = "glTexSubImage2D"
+    /// Room for a picture whose pixels come later.
+    fn tex_room(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: Option<Ptr>) = "glTexImage2D"
+}
+
+/// One shape per signature. `f` is the function's address.
+pub shareable extern service GlCall {
+    @indirect fn u_v(f: u64) -> u32
+    @indirect fn u_u(f: u64, a: u32) -> u32
+    @indirect fn v_u(f: u64, a: u32)
+    @indirect fn v_uu(f: u64, a: u32, b: u32)
+    @indirect fn v_uuuu(f: u64, a: u32, b: u32, c: u32, d: u32)
+    @indirect fn i_i(f: u64, a: i32) -> i32
+    @indirect fn v_ii(f: u64, a: i32, b: i32)
+    @indirect fn v_iff(f: u64, a: i32, x: f32, y: f32)
+    @indirect fn v_if(f: u64, a: i32, x: f32)
+    @indirect fn gen(f: u64, n: i32, mut out: u32)
+    @indirect fn get_iv(f: u64, a: u32, what: u32, mut out: i32)
+    @indirect fn info_log(f: u64, a: u32, max: i32, mut n: i32, @ptr mut out: [u8])
+    @indirect fn source(f: u64, shader: u32, count: i32, @ptr strings: [u64], lengths: u64)
+    @indirect fn location(f: u64, program: u32, name: std.ffi.CStr) -> i32
+    @indirect fn attribute(f: u64, index: u32, size: i32, kind: u32, normalized: u8, stride: i32, offset: u64)
+    @indirect fn buffer_data(f: u64, target: u32, bytes: i64, data: Option<Ptr>, usage: u32)
+    @indirect fn buffer_vertices(f: u64, target: u32, at: i64, bytes: i64, @ptr data: [gui.Vertex])
+    @indirect fn buffer_indices(f: u64, target: u32, at: i64, bytes: i64, @ptr data: [u32])
+    @indirect fn bind_attribute(f: u64, program: u32, index: u32, name: std.ffi.CStr)
+    /// `wglChoosePixelFormatARB`
+    @indirect fn choose_format(f: u64, dc: u64, @ptr ints: [i32], floats: u64, max: u32, mut format: i32, mut n: u32) -> i32
+    /// `wglCreateContextAttribsARB`
+    @indirect fn context_with(f: u64, dc: u64, share: u64, @ptr attributes: [i32]) -> u64
+    /// `wglGetExtensionsStringARB`
+    @indirect fn extensions(f: u64, dc: u64) -> Option<std.ffi.CStr>
+    @indirect fn buffer_from(f: u64, target: u32, offset: i64, bytes: i64, @ptr data: [u8])
+}

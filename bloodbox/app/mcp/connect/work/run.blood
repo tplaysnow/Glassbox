@@ -1,0 +1,156 @@
+/// Starting Claude Code's own command, with every argument arriving as it is. The rules are those of Rust's standard
+/// library (`std::process::Command`), which the original leaves this to.
+namespace mcp.connect.work
+
+priv const CREATE_NO_WINDOW: u32 = 0x0800_0000
+priv const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400
+priv const STARTF_USESTDHANDLES: u32 = 0x100
+priv const CONFIG_DIR: str = "CLAUDE_CONFIG_DIR"
+
+/// Runs a command of Claude Code and waits until it is done.
+priv fn run(claude: str, args: [str], p: mcp.connect.apps.Places) needs { os.Host } fails { mcp.connect.Fail } {
+    let script = mcp.connect.apps.has_extension(claude, "cmd")
+    // In the path of a script cmd.exe would take %this% for a variable.
+    if script && claude.contains("%") { fail .Refused }
+    let program = if script { "${system_directory()}\\cmd.exe" } else { plain(claude) }
+    let line = if script { script_line(plain(claude), args)? } else { program_line(claude, args)? }
+
+    // It gets nothing to read, and what it says goes nowhere.
+    let info = os.StartupInfo { flags: STARTF_USESTDHANDLES }
+    info.input = nowhere(os.GENERIC_READ)
+    info.output = nowhere(os.GENERIC_WRITE)
+    info.errors = nowhere(os.GENERIC_WRITE)
+    let (text, env) = (os.pin_wide(line), if p.claude is .Some(dir) { environment_with(dir) } else { 0u64 })
+    let child = os.Started {}
+    let started = os.Connect.start(
+        os.wide(program), os.ptr(text), .None, .None, 1, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        if env == 0 { .None } else { os.ptr(env) }, os.wide(plain(p.home)), info, mut child,
+    ) != 0
+    os.free(text)
+    os.free(env)
+    for h in [info.input, info.output, info.errors] { let _ = os.Kernel.close(h) }
+    if !started { fail .Refused }
+    let _ = os.Kernel.close(child.thread)
+    let over = os.Kernel.wait(child.process, std.f64.ceil(p.patience * 1000.0).to_u32()) == os.WAIT_OBJECT_0
+    let _ = os.Kernel.close(child.process)
+    // It isn't stopped: it could be writing its file just now.
+    if !over { fail .Slow }
+}
+
+priv fn system_directory() -> str needs { os.Host } {
+    let out: [u16; 261] = [0; 261]
+    let _ = os.Connect.system_directory(mut out, 260)
+    os.from_wide(out)
+}
+
+/// The handle of a file that swallows everything, for the program to have as well.
+priv fn nowhere(access: u32) -> u64 needs { os.Host } {
+    let who = os.Inheritable {}
+    let at = os.alloc(24)
+    defer os.free(at)
+    os.store_u32(at, who.bytes)
+    os.store_u32(at + 16, 1)
+    os.Kernel.create_file(os.wide(r"\\.\NUL"), access, 7, os.ptr(at), os.OPEN_EXISTING, 0, 0)
+}
+
+/// `path` without `\\?\`, which cmd.exe and current folders don't know, if it means the same without.
+priv fn plain(path: str) -> str needs { os.Host } {
+    let usual = mcp.connect.apps.usual(path)
+    if usual != path && os.wide(path).len() <= 260 && mcp.connect.file.absolute(usual) is .Some(a) && a == usual { usual } else { path.clone() }
+}
+
+/// The command line for a program.
+priv fn program_line(program: str, args: [str]) -> str fails { mcp.connect.Fail } {
+    let out = "\"$program\""
+    for a in args {
+        if a.contains("\u{0}") { fail .Path }
+        out.push(" ")
+        quoted(mut out, a, a.is_empty() || a.contains(" ") || a.contains("\t"), false)
+    }
+    out
+}
+
+/// The command line for cmd.exe to run a script. It takes some more care to get arguments past that.
+priv fn script_line(script: str, args: [str]) -> str fails { mcp.connect.Fail } {
+    if script.contains("\"") || script.ends_with("\\") { fail .Path }
+    // /e:ON for the trick with %, /v:OFF so that !this! is no variable.
+    let out = "cmd.exe /e:ON /v:OFF /d /c \"\"$script\""
+    for a in args {
+        // These may cut the rest off.
+        if a.contains("\u{0}") || a.contains("\r") || a.contains("\n") { fail .Path }
+        out.push(" ")
+        quoted(mut out, a, a.is_empty() || a.ends_with("\\") || needs_quotes(a), true)
+    }
+    out.push("\"")
+    out
+}
+
+/// Anything but what is known to mean nothing to cmd.exe.
+priv fn needs_quotes(a: str) -> bool {
+    for c in a.chars() {
+        if c < 0x80 && !std.text.is_ascii_alnum(c.to_u8()) && !r"#$*+-./:?@\_".contains(std.text.from_scalar(c)) { return true }
+        if c >= 0x80 && c < 0xA0 { return true }
+    }
+    false
+}
+
+/// Appends an argument the way programs take it apart again. `script`: for cmd.exe.
+priv fn quoted(mut out: str, a: str, quote: bool, script: bool) {
+    if quote { out.push("\"") }
+    let slashes: u64 = 0
+    let from: u64 = 0
+    for i in 0..a.len() {
+        let b = a.byte(i)
+        if b == '\\' { slashes += 1; continue }
+        if b == '"' || (script && b == '%') {
+            out.push(a[from..i])
+            from = i
+            if b == '%' {
+                // %cd:~,% is an empty part of a variable that is always there. It keeps cmd.exe from taking
+                // what follows for the name of one.
+                out.push("%%cd:~,")
+            } else {
+                out.push(std.text.repeat("\\", slashes))
+                out.push(if script { "\"" } else { "\\" })
+            }
+        }
+        slashes = 0
+    }
+    out.push(a[from..])
+    if quote {
+        // A slash before a quote would be taken for part of it.
+        out.push(std.text.repeat("\\", slashes))
+        out.push("\"")
+    }
+}
+
+/// This program's variables with CLAUDE_CONFIG_DIR set to `dir`, for another program: at a fixed address.
+priv fn environment_with(dir: str) -> u64 needs { os.Host } {
+    let new = os.wide("$CONFIG_DIR=$dir")
+    let all: Vec<u16> = []
+    let placed = false
+    let start = os.addr(os.Connect.environment())
+    if start != 0 {
+        let at = start
+        while true {
+            // Variable after variable, in order of their names, each with a zero after it, and an empty one at the end.
+            let n = os.Kernel.wide_len(os.ptr(at)).to_u64()
+            if n == 0 { break }
+            let one: Vec<u16> = Vec.filled(n + 1, 0u16)
+            let _ = os.Kernel.copy_out_wide(mut one, os.ptr(at), std.ffi.CSize.from_u64(n * 2))
+            at += (n + 1) * 2
+            // Names may start with an = ("=C:").
+            let line = os.from_wide(one)
+            let name = std.text.ascii_upper_str(line[0..std.text.skip_bytes(line, 1) { b => b != '=' }].clone())
+            if name == CONFIG_DIR { continue }
+            if !placed && name > CONFIG_DIR { all.append_copy(new); placed = true }
+            all.append_copy(one)
+        }
+        let _ = os.Connect.free_environment(os.ptr(start))
+    }
+    if !placed { all.append_copy(new) }
+    all.push(0)
+    let out = os.alloc(all.len() * 2)
+    let _ = os.Kernel.copy_in_wide(os.ptr(out), all, std.ffi.CSize.from_u64(all.len() * 2))
+    out
+}

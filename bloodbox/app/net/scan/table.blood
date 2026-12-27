@@ -1,0 +1,145 @@
+/// The device table while a scan fills it: which row a device goes to, and how news is merged into it. Port of
+/// those parts of `src/net/scan.rs`.
+namespace net.scan
+
+priv fn mac_key(m: [u8; 6]) -> str {
+    let parts = [std.text.fmt_hex_u64(b.to_u64(), 2) for b in m]
+    std.text.join(parts, ":")
+}
+
+priv fn key_for(ip: std.sys.Ipv4Addr, mac: Option<[u8; 6]>) -> str {
+    if mac is .Some(m) { mac_key(m) } else { "ip:${ip.text()}" }
+}
+
+/// An address that answered, and who did.
+@derive(Copy, Eq)
+priv struct Answer { ip: std.sys.Ipv4Addr, mac: [u8; 6] }
+
+/// Table keys for newly confirmed (ip, mac) pairs. One MAC can answer for several addresses (VMs bridged over
+/// Wi-Fi, range extenders that NAT MACs, secondary IPs): the MAC's own key stays with the address its row
+/// already has, every other address gets its own row keyed "mac@ip", so no device hides another.
+priv fn assign_keys(tab: net.DeviceTable, list: Vec<Answer>) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let base = mac_key(list[i].mac)
+        // Did the key go to another address in this batch?
+        let taken = false
+        for j in 0..i { if list[j].mac == list[i].mac && list[j].ip != list[i].ip && keys[j] == base { taken = true } }
+        keys.push(if taken || is_extra(tab, list, list[i], base) { "$base@${list[i].ip.text()}" } else { base })
+    }
+    keys
+}
+
+/// Does the row of `a`'s MAC belong to another address than `a`'s?
+priv fn is_extra(tab: net.DeviceTable, list: Vec<Answer>, a: Answer, base: str) -> bool {
+    let .Some(i) = row_of(tab, base) else { return false }
+    let row = tab.devices.get_view(i)
+    let .Some(r) = row else { return false }
+    if r.ip == a.ip { return false }
+    // The MAC's row was already confirmed at its own address this sweep (`begin` takes every row
+    // offline), that address answers in this batch too, or this address was an extra one before.
+    // A MAC already known to be shared (it has `mac@ip` rows) doesn't "move": a new address is
+    // one more device behind it (range extender, bridged VMs), not the plain row relocating.
+    if r.online { return true }
+    for o in list { if o.mac == a.mac && o.ip == r.ip { return true } }
+    let shared = "$base@"
+    for d in tab.devices { if d.key.starts_with(shared) { return true } }
+    false
+}
+
+priv fn row_of(tab: net.DeviceTable, key: str) -> Option<u64> {
+    for i in 0..tab.devices.len() { if tab.devices[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The row of the device that is at `ip` now.
+priv fn online_at(tab: net.DeviceTable, ip: std.sys.Ipv4Addr) -> Option<u64> {
+    for i in 0..tab.devices.len() { if tab.devices[i].ip == ip && tab.devices[i].online { return .Some(i) } }
+    .None
+}
+
+/// Find a device by key (or upgrade an IP-keyed one that now has a MAC), else add it. Fills ip/mac/vendor.
+priv fn upsert(mut tab: net.DeviceTable, key: str, ip: std.sys.Ipv4Addr, mac: Option<[u8; 6]>) -> u64 {
+    let found = row_of(tab, key)
+    if found is .None && mac is .Some(_) { found = row_of(tab, "ip:${ip.text()}") }
+    let i = found ?? tab.devices.len()
+    if i == tab.devices.len() { tab.devices.push(net.Device { key: key.clone(), ip }) }
+    // Someone else held this IP before: it's gone now (or moved).
+    for j in 0..tab.devices.len() { if j != i && tab.devices[j].ip == ip { tab.devices[j].online = false } }
+    tab.devices[i].key = key.clone()
+    tab.devices[i].ip = ip
+    if mac is .Some(m) {
+        let random = net.mac_is_random(m)
+        tab.devices[i].mac = mac
+        tab.devices[i].randomized_mac = random
+        tab.devices[i].vendor = if random { .None } else { net.oui.vendor(m) }
+    }
+    i
+}
+
+/// Sorts a list that is short or nearly in order, as all of a scan's are. Equal items keep their order. (`std`'s
+/// sorts are made for long lists and bring 10 KB of code for every type.)
+priv fn tidy<T>(mut v: Vec<T>, in_order: (T, T) -> bool) {
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && !in_order(v[j - 1], v[j]) { v.swap(j - 1, j); j -= 1 }
+    }
+}
+
+/// Gateway, this PC, then by address (online first when two share one).
+priv fn sort(mut tab: net.DeviceTable) { tidy(mut tab.devices) { a, b => rank(a) <= rank(b) } }
+
+priv fn rank(d: net.Device) -> u64 {
+    let place = d.ip.bits().to_u64() << 1
+    if !d.online { place += 1 }
+    if !d.is_self { place += 1 << 33 }
+    if !d.is_gateway { place += 1 << 34 }
+    place
+}
+
+/// The most services kept of one device. Real ones have a dozen; one that makes up names without end would hold up the
+/// window, which waits for the table.
+priv const SERVICES: u64 = 64
+
+priv fn merge_services(mut into: Vec<str>, add: [str]) {
+    let before = into.len()
+    for s in add {
+        if into.len() >= SERVICES { break }
+        let known = false
+        for x in into { if std.text.eq_ignore_ascii_case(x, s) { known = true; break } }
+        if !known { into.push(s.clone()) }
+    }
+    // UPnP's long names after Bonjour's.
+    if into.len() == before { return }
+    tidy(mut into) { a, b =>
+        let (late, after) = (a.starts_with("urn:"), b.starts_with("urn:"))
+        if late == after { std.text.ascii_lower_str(a) <= std.text.ascii_lower_str(b) } else { after }
+    }
+}
+
+/// Set the open ports among `probed` to exactly `open` (other ports untouched); keep or set banners.
+priv fn merge_ports(mut d: net.Device, open: Vec<Open>, probed: [u16]) {
+    d.ports.retain() { p => !has(probed, p.port) || is_open(open, p.port) }
+    for o in open {
+        let at = d.ports.len()
+        for i in 0..d.ports.len() { if d.ports[i].port == o.port { at = i } }
+        if at == d.ports.len() {
+            d.ports.push(net.OpenPort { port: o.port, service: net.ports.name(o.port) ?? "", banner: o.banner.clone() })
+        } else if o.banner is .Some(_) { d.ports[at].banner = o.banner.clone() }
+    }
+    tidy(mut d.ports) { a, b => a.port <= b.port }
+}
+
+/// A port that accepted a connection, and what it said.
+@derive(Eq)
+priv struct Open { port: u16, banner: Option<str> = .None }
+
+priv fn has(list: [u16], port: u16) -> bool {
+    for p in list { if p == port { return true } }
+    false
+}
+
+priv fn is_open(list: Vec<Open>, port: u16) -> bool {
+    for o in list { if o.port == port { return true } }
+    false
+}

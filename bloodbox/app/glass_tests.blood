@@ -1,0 +1,92 @@
+/// The glass kit's own arithmetic. How it looks is compared with the Rust app in the lab.
+namespace glass
+
+test "heat runs from blue to red" {
+    assert heat(0.0) == gui.rgb(56, 149, 255) && heat(-5.0) == heat(0.0) && heat(250.0) == heat(100.0)
+    // Never grey: one channel is always full and one always low.
+    for i in 0..101u64 {
+        let c = heat(i.to_f32())
+        assert std.num.max(std.num.max(c.r, c.g), c.b) == 255 && std.num.min(std.num.min(c.r, c.g), c.b) < 60
+    }
+}
+
+test "colours" {
+    assert boost(gui.rgb(200, 100, 0), 2.0) == gui.premul(255, 200, 0, 255) && boost(white(100), 0.0) == gui.CLEAR
+    assert lerp_color(BLUE, gui.WHITE, 0.0) == BLUE && lerp_color(BLUE, gui.WHITE, 2.0) == gui.WHITE
+    assert lerp_color(gui.rgb(0, 0, 0), gui.rgb(255, 255, 255), 0.5) == gui.rgb(128, 128, 128)
+}
+
+test "segments share the width" {
+    let r = gui.ltrb(10.0, 0.0, 110.0, 20.0)
+    assert segment(r, [1.0, 1.0], 1) == gui.ltrb(60.0, 0.0, 110.0, 20.0)
+    assert segment(r, [1.0, 3.0, 1.0], 0).max.x == 30.0 && segment(r, [1.0, 3.0, 1.0], 1) == gui.ltrb(30.0, 0.0, 90.0, 20.0)
+}
+
+test "an outline goes around" {
+    for radius in [3.0f32, 9.0, 40.0] {
+        let points: Vec<gui.Pos2> = []
+        let r = gui.ltrb(0.0, 0.0, 100.0, 60.0)
+        rounded_points(mut points, r, radius)
+        assert points.len() == fineness(radius) && r.expand(0.001).contains_rect(gui.bounds(points))
+        assert std.f32.abs(gui.bounds(points).width() - 100.0) < 0.001 && std.f32.abs(gui.bounds(points).height() - 60.0) < 0.001
+    }
+}
+
+test "light falls on the side that faces it" {
+    let r = gui.ltrb(0.0, 0.0, 100.0, 60.0)
+    assert edge_normal(r, 10.0, gui.pos2(50.0, 0.0)) == gui.vec2(0.0, -1.0) && edge_normal(r, 10.0, gui.pos2(100.0, 30.0)) == gui.vec2(1.0, 0.0)
+    let (lit, back) = edge_light(gui.vec2(0.0, -1.0), gui.vec2(0.0, -1.0))
+    assert lit == 1.0 && back == 0.0
+    let (lit, back) = edge_light(gui.vec2(0.0, 1.0), gui.vec2(0.0, -1.0))
+    assert lit == 0.0 && back == 1.0
+}
+
+test "a spring overshoots a little and rests" { provide { std.Unsafe } { provide { os.Host } {
+    let ui = gui.Ui.new()
+    let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 100.0, 100.0) }
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    let most: f32 = 0.0
+    let rested: u64 = 0
+    for i in 0..200u64 {
+        ui.begin_frame(mut input)
+        let (x, v) = spring(mut ui, gui.id("s"), if i == 0 { 0.0 } else { 1.0 })
+        ui.end_frame(mut frame, mut out)
+        most = std.f32.max(most, x)
+        if x == 1.0 && v == 0.0 && rested == 0 { rested = i }
+        input.time += 1.0 / 60.0
+    }
+    assert most > 1.01 && most < 1.06 && rested > 20 && rested < 60 && out.repaint_after == std.f64.INFINITY
+} } }
+
+test "a spring rests at any height and frame rate" { provide { std.Unsafe } { provide { os.Host } {
+    let ui = gui.Ui.new()
+    let input = gui.Input { screen: gui.ltrb(0.0, 0.0, 100.0, 100.0) }
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    for rate in [60.0f64, 120.0, 144.0, 165.0, 240.0] {
+        for target in [30.0f32, 130.0, 300.0, 700.0, 1500.0, 3000.0] {
+            for from in [0.0f32, target - 1.0, target + 7.0] {
+                let last: (f32, f32) = (0.0, 0.0)
+                forget_spring(mut ui, gui.id("s"))
+                for i in 0..600u64 {
+                    ui.begin_frame(mut input)
+                    last = spring(mut ui, gui.id("s"), if i == 0 { from } else { target })
+                    ui.end_frame(mut frame, mut out)
+                    input.time += 1.0 / rate
+                    if i > 0 && last == (target, 0.0) { break }
+                }
+                assert last == (target, 0.0)
+                ui.begin_frame(mut input)
+                assert spring(mut ui, gui.id("s"), target) == (target, 0.0)
+                ui.end_frame(mut frame, mut out)
+                assert out.repaint_after == std.f64.INFINITY
+            }
+        }
+    }
+} } }
+
+test "numbers become colour channels like in Rust" {
+    let nan = std.f32.NAN
+    assert 300.0f32.to_u8() == 255 && (-4.0f32).to_u8() == 0 && 12.9f32.to_u8() == 12 && nan.to_u8() == 0
+}

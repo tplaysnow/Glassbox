@@ -1,0 +1,157 @@
+/// The machine as a whole: processor, memory and network use. The same numbers sysinfo 0.38.4 gives the Rust
+/// app (`windows/cpu.rs`, `system.rs`, `network.rs`), from the calls behind the slow ones it makes.
+namespace collector
+
+priv const SYSTEM_PROCESSOR_IDLE_INFORMATION: u32 = 42
+/// Bytes per processor; the first eight are its idle time in 100 ns.
+priv const IDLE_ENTRY: u64 = 48
+/// One processor group, which is all this call (and `GetSystemInfo`) sees.
+priv const MAX_CORES: u64 = 64
+
+/// Processor use since the last look. sysinfo asks the performance counters for "% Idle Time", and they ask this.
+priv struct Cores {
+    at: u64 = 0
+    idle: Vec<u64> = []
+    since: os.Instant = os.Instant { ns: 0 }
+    total: f32 = 0.0
+    each: Vec<f32> = []
+}
+
+priv fn refresh_cores(mut c: Cores) needs { os.Host } {
+    if c.at == 0 { c.at = os.alloc(MAX_CORES * IDLE_ENTRY) }
+    let needed: u32 = 0
+    let status = os.Processes.query_system(SYSTEM_PROCESSOR_IDLE_INFORMATION, os.ptr(c.at), (MAX_CORES * IDLE_ENTRY).to_u32(), mut needed)
+    let now = os.now()
+    if status < 0 { return }
+    let n = std.num.min(needed.to_u64() / IDLE_ENTRY, MAX_CORES)
+    while c.idle.len() < n {
+        c.idle.push(0)
+        c.each.push(0.0)
+    }
+    let ticks = now.since(c.since) * TICKS_PER_SEC.to_f64()
+    let all: f64 = 0.0
+    for i in 0..n {
+        let idle = os.load_u64(c.at + i * IDLE_ENTRY)
+        let share = idle.saturating_sub(c.idle[i]).to_f64() / ticks * 100.0
+        c.idle[i] = idle
+        c.each[i] = busy(share)
+        all += share
+    }
+    c.total = busy(all / n.to_f64())
+    c.since = now
+}
+
+/// 100 − idle, as the counters report it: never more than 100 % idle.
+priv fn busy(idle: f64) -> f32 { 100.0 - std.f64.min(idle, 100.0).to_f32() }
+
+/// Used and total bytes of memory.
+priv fn memory_use() -> (u64, u64) needs { os.Host } {
+    let m = os.MemoryStatus {}
+    let _ = os.Processes.memory(mut m)
+    (m.total - m.available, m.total)
+}
+
+/// Seconds since Windows started.
+priv fn uptime() -> u64 needs { os.Host } { os.Kernel.tick() / 1000 }
+
+priv fn physical_cores() -> Option<u64> needs { os.Host } {
+    let bytes: u32 = 0
+    // RelationProcessorCore. The first call only says how much there is.
+    let _ = os.Processes.processors(0, .None, mut bytes)
+    let at = os.alloc(bytes.to_u64())
+    defer os.free(at)
+    if at == 0 || os.Processes.processors(0, os.ptr(at), mut bytes) == 0 { return .None }
+    let (off, n): (u64, u64) = (0, 0)
+    while off < bytes.to_u64() {
+        n += 1
+        off += os.load_u32(at + off + 4).to_u64()
+    }
+    .Some(n)
+}
+
+/// The processor's name, as it is written in the chip.
+priv fn cpu_brand() -> str needs { os.Host } {
+    let data: [u8; 256] = [0; 256]
+    let (kind, bytes): (u32, u32) = (0, 256)
+    // RRF_RT_REG_SZ
+    if os.Registry.get_value(os.HKEY_LOCAL_MACHINE, os.wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), os.wide("ProcessorNameString"), 2, mut kind, mut data, mut bytes) != 0 { return "" }
+    let units = [std.bytes.load_u16_le(data, i * 2) for i in 0..bytes.to_u64() / 2]
+    fmt.cpu_brand(os.from_wide(units))
+}
+
+// Inside a MIB_IF_ROW2.
+priv const IF_ROW: u64 = 1352
+priv const IF_GUID_TAIL: u64 = 16
+priv const IF_ADDRESS_LEN: u64 = 1056
+priv const IF_CONNECT_STATE: u64 = 1164
+priv const IF_SEND_SPEED: u64 = 1192
+priv const IF_RECEIVE_SPEED: u64 = 1200
+priv const IF_IN_OCTETS: u64 = 1208
+priv const IF_OUT_OCTETS: u64 = 1280
+/// The table without the counters, which are what makes it slow.
+priv const NORMAL_WITHOUT_STATISTICS: u32 = 2
+priv const DISCONNECTED: u32 = 2
+
+/// An interface whose traffic counts.
+@derive(Copy)
+priv struct Wire { luid: u64, received: u64, sent: u64, seen: bool = true }
+
+@derive(Copy)
+priv struct Candidate { luid: u64, head: u32, tail: u64 }
+
+/// Traffic since the last look.
+priv struct Networks {
+    wires: Vec<Wire> = []
+    found: Vec<Candidate> = []
+    row: u64 = 0
+    received: u64 = 0
+    sent: u64 = 0
+}
+
+/// Which interfaces count, in sysinfo's words: a speed, not disconnected, a hardware address, and no other such
+/// interface with the same GUID but for its first part (those are software layers over one card).
+priv fn refresh_networks(mut n: Networks) needs { os.Host } {
+    let table: u64 = 0
+    if os.Processes.interfaces(NORMAL_WITHOUT_STATISTICS, mut table) != 0 { return }
+    n.found.clear()
+    for i in 0..os.load_u32(table).to_u64() {
+        let at = table + 8 + i * IF_ROW
+        if os.load_u32(at + IF_ADDRESS_LEN) == 0 || os.load_u32(at + IF_CONNECT_STATE) == DISCONNECTED { continue }
+        if os.load_u64(at + IF_SEND_SPEED) == 0 && os.load_u64(at + IF_RECEIVE_SPEED) == 0 { continue }
+        n.found.push(Candidate { luid: os.load_u64(at), head: os.load_u32(at + IF_GUID_TAIL), tail: os.load_u64(at + IF_GUID_TAIL + 4) })
+    }
+    os.Net.free_table(table)
+
+    if n.row == 0 { n.row = os.alloc(IF_ROW) }
+    n.received = 0
+    n.sent = 0
+    for i in 0..n.found.len() {
+        let c = n.found[i]
+        if !is_single(n.found, c) { continue }
+        os.store_u64(n.row, c.luid)
+        if os.Processes.interface(0, os.ptr(n.row)) != 0 { continue }
+        count(mut n, Wire { luid: c.luid, received: os.load_u64(n.row + IF_IN_OCTETS), sent: os.load_u64(n.row + IF_OUT_OCTETS) })
+    }
+    // Forget interfaces that are gone.
+    n.wires.retain { w => w.seen }
+    for w in mut n.wires { w.seen = false }
+}
+
+priv fn is_single(found: [Candidate], c: Candidate) -> bool {
+    let same: u64 = 0
+    for o in found { if o.head == c.head && o.tail == c.tail { same += 1 } }
+    same == 1
+}
+
+/// Adds what `now` moved since the last look. A new interface has moved nothing yet.
+priv fn count(mut n: Networks, now: Wire) {
+    for w in mut n.wires {
+        if w.luid == now.luid {
+            n.received += now.received.saturating_sub(w.received)
+            n.sent += now.sent.saturating_sub(w.sent)
+            w = now
+            return
+        }
+    }
+    n.wires.push(now)
+}

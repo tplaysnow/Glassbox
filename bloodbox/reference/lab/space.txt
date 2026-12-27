@@ -1,0 +1,369 @@
+0|D|11|0|0|9|
+1|D|11|0|0|77|Users
+2|D|11|0|0|41|alex
+3|D|11|0|0|700|Videos
+4|D|11|0|0|3|Captures
+5|F|0|12101457395|1|365|2026-11-02 match.mp4
+5|F|0|2152338072|1|365|2026-11-09 match.mp4
+5|F|0|2156756061|1|0|2026-10-18 match.mp4
+5|F|0|3402260651|1|1|2026-09-05 match.mp4
+5|F|0|4353433592|1|130|2026-08-30 match.mp4
+5|F|0|4721161276|1|77|2026-07-12 match.mp4
+5|F|0|2525482826|1|1|2026-06-01 match.mp4
+5|F|0|2456996208|1|365|2026-01-25 match.mp4
+4|D|11|0|0|20|Holiday 2025
+5|F|0|1002000098|1|365|GX010214.MP4
+5|F|0|719755970|1|130|GX010215.MP4
+5|F|0|4032254815|1|20|GX010216.MP4
+5|F|0|3528138184|1|9|GX010217.MP4
+5|F|0|420530231|1|41|GX010218.MP4
+5|F|0|3656576428|1|77|GX010219.MP4
+5|F|0|1211922669|1|700|GX010220.MP4
+5|F|0|1925500794|1|1|GX010221.MP4
+5|F|0|2139442428|1|700|GX010222.MP4
+5|F|0|511165605|1|41|GX010223.MP4
+5|F|0|615513302|1|365|GX010224.MP4
+5|F|0|1592310440|1|3|GX010225.MP4
+5|S|1|50331648|96|3|96 smaller files
+4|D|11|0|0|77|Edits
+5|F|0|7049634098|1|0|harbor-final.mov
+5|F|0|4410123087|1|0|harbor-draft-3.mov
+5|F|0|7280345409|1|0|garden timelapse.mp4
+5|S|11|94371840|40|77|40 smaller files
+3|D|11|0|0|9|Pictures
+4|D|11|0|0|77|Camera Roll
+5|D|11|0|0|210|2021
+6|F|1|943323321|1|41|2021-01.raw
+6|F|1|1389858282|1|41|2021-02.raw
+6|S|11|202885356|142|1|142 smaller files
+5|D|11|0|0|1|2022
+6|F|1|1920008093|1|130|2022-01.raw
+6|F|1|740619155|1|365|2022-02.raw
+6|S|11|231358891|381|0|381 smaller files
+5|D|11|0|0|9|2023
+6|F|1|1597246835|1|0|2023-01.raw
+6|F|1|7341864782|1|77|2023-02.raw
+6|S|11|777314053|825|41|825 smaller files
+5|D|11|0|0|41|2024
+6|F|1|4000015957|1|210|2024-01.raw
+6|F|1|2461790118|1|41|2024-02.raw
+6|F|1|10359182725|1|41|2024-03.raw
+6|F|1|1333952643|1|3|2024-04.raw
+6|F|1|9380088129|1|20|2024-05.raw
+6|F|1|10273247471|1|20|2024-06.raw
+6|S|11|3287676264|544|3|544 smaller files
+5|D|11|0|0|20|2025
+6|F|1|491180745|1|77|2025-01.raw
+6|F|1|999534558|1|0|2025-02.raw
+6|F|1|2323217081|1|20|2025-03.raw
+6|F|1|1004368558|1|130|2025-04.raw
+6|F|1|668799535|1|130|2025-05.raw
+6|F|1|808704032|1|0|2025-06.raw
+6|S|11|547461261|527|77|527 smaller files
+5|D|11|0|0|1|2026
+6|F|1|598338296|1|210|2026-01.raw
+6|F|1|267935826|1|9|2026-02.raw
+6|F|1|535582525|1|3|2026-03.raw
+6|F|1|211341542|1|77|2026-04.raw
+6|F|1|414167142|1|41|2026-05.raw
+6|F|1|194023801|1|365|2026-06.raw
+6|S|11|193164272|193|365|193 smaller files
+4|D|11|0|0|0|Screenshots
+5|S|1|2040109465|1840|41|1,840 smaller files
+4|D|11|0|0|130|Wallpapers
+5|F|1|8395469|1|3|dunes.png
+5|F|1|8445672|1|210|harbor-night.png
+5|F|1|25512708|1|130|aurora.jpg
+3|D|11|0|0|9|Documents
+4|F|3|2359558|1|1|Taxes 2025.pdf
+4|F|3|31304180|1|41|Manual (scan).pdf
+4|F|3|111333181|1|3|Lease.pdf
+4|F|3|35233351|1|9|Garden plan.pptx
+4|D|11|0|0|130|Archive
+5|S|3|3328599654|4120|20|4,120 smaller files
+4|D|11|0|0|3|Mail
+5|F|3|7945689497|1|3|alex.pst
+3|D|11|0|0|1|Downloads
+4|F|5|6120328396|1|77|ubuntu-24.04.iso
+4|F|4|12025908428|1|210|meadow-maps-full.zip
+4|F|6|148897792|1|0|quillcode-setup.exe
+4|F|4|922746880|1|1|fonts-pack.7z
+4|F|4|19971597926|1|77|dataset-birds.tar.gz
+4|F|0|6764573491|1|365|demo-reel.mkv
+4|S|11|3650722201|310|41|310 smaller files
+3|D|11|0|0|3|Music
+4|D|11|0|0|365|Albums
+5|D|11|0|0|700|Night Ferry
+6|F|2|163968505|1|1|night-ferry-01.flac
+6|F|2|379969702|1|41|night-ferry-02.flac
+6|F|2|739056965|1|700|night-ferry-03.flac
+6|F|2|1108473849|1|1|night-ferry-04.flac
+6|F|2|332671914|1|130|night-ferry-05.flac
+6|F|2|553556726|1|1|night-ferry-06.flac
+6|S|11|285017188|14|130|14 smaller files
+5|D|11|0|0|130|Paper Lanterns
+6|F|2|1746325142|1|210|paper-lanterns-01.flac
+6|F|2|10695896863|1|41|paper-lanterns-02.flac
+6|S|11|1081932348|494|700|494 smaller files
+5|D|11|0|0|20|The Quiet Mile
+6|F|2|3961073572|1|77|the-quiet-mile-01.flac
+6|F|2|874595148|1|9|the-quiet-mile-02.flac
+6|F|2|2020786998|1|1|the-quiet-mile-03.flac
+6|F|2|1228167596|1|20|the-quiet-mile-04.flac
+6|F|2|2705865302|1|20|the-quiet-mile-05.flac
+6|S|11|938303358|681|9|681 smaller files
+5|D|11|0|0|77|Ostinato
+6|F|2|98979868|1|20|ostinato-01.flac
+6|F|2|84244431|1|3|ostinato-02.flac
+6|F|2|22369081|1|9|ostinato-03.flac
+6|F|2|19144709|1|0|ostinato-04.flac
+6|F|2|31055210|1|1|ostinato-05.flac
+6|F|2|74615406|1|700|ostinato-06.flac
+6|F|2|94655036|1|130|ostinato-07.flac
+6|F|2|126984532|1|1|ostinato-08.flac
+6|F|2|75283622|1|3|ostinato-09.flac
+6|S|11|54550599|730|365|730 smaller files
+5|D|11|0|0|20|Field Notes
+6|F|2|489105986|1|41|field-notes-01.flac
+6|F|2|352862534|1|210|field-notes-02.flac
+6|F|2|399979836|1|130|field-notes-03.flac
+6|F|2|252146909|1|77|field-notes-04.flac
+6|F|2|87490169|1|210|field-notes-05.flac
+6|F|2|331745607|1|9|field-notes-06.flac
+6|S|11|166376612|614|3|614 smaller files
+5|D|11|0|0|20|Copper Sun
+6|F|2|302186039|1|41|copper-sun-01.flac
+6|F|2|594148312|1|9|copper-sun-02.flac
+6|F|2|535386357|1|9|copper-sun-03.flac
+6|F|2|786879924|1|1|copper-sun-04.flac
+6|F|2|1075285596|1|9|copper-sun-05.flac
+6|F|2|1198830544|1|20|copper-sun-06.flac
+6|F|2|687648354|1|9|copper-sun-07.flac
+6|F|2|1283159904|1|9|copper-sun-08.flac
+6|F|2|803594205|1|1|copper-sun-09.flac
+6|S|11|631923412|823|20|823 smaller files
+5|D|11|0|0|1|Low Tide
+6|F|2|438166031|1|700|low-tide-01.flac
+6|F|2|466784836|1|77|low-tide-02.flac
+6|F|2|314872825|1|365|low-tide-03.flac
+6|S|11|106071625|101|3|101 smaller files
+4|S|2|2254857830|402|20|402 smaller files
+3|D|11|0|0|9|Projects
+4|D|11|0|0|0|lantern
+5|D|11|0|0|9|node_modules
+6|S|7|2040109465|48210|210|48,210 smaller files
+6|D|11|0|0|700|esbuild
+7|F|6|9856614|1|365|esbuild.exe
+7|S|7|2097152|12|0|12 smaller files
+5|D|11|0|0|1|dist
+6|S|7|220200960|640|9|640 smaller files
+5|D|11|0|0|3|.git
+6|D|11|0|0|700|objects
+7|F|7|1395864371|1|365|pack-7f3a.pack
+7|S|7|46137344|3300|41|3,300 smaller files
+5|S|7|18874368|412|9|412 smaller files
+4|D|11|0|0|0|tidepool
+5|D|11|0|0|41|node_modules
+6|S|7|3435973836|71004|210|71,004 smaller files
+5|D|11|0|0|365|target
+6|D|11|0|0|700|release
+7|F|6|39845888|1|210|tidepool.exe
+7|F|7|432013312|1|1|tidepool.pdb
+7|S|7|6335076761|8200|700|8,200 smaller files
+4|D|11|0|0|130|orchard
+5|D|11|0|0|41|node_modules
+6|S|7|2576980377|57396|210|57,396 smaller files
+5|S|7|63963136|1207|3|1,207 smaller files
+4|D|11|0|0|9|notebooks
+5|F|7|63292236|1|9|birdsong.ipynb
+5|F|7|4935934|1|77|tides.ipynb
+3|D|11|0|0|130|.models
+4|F|8|4238095240|1|41|wren-7b-q4.gguf
+4|F|8|5476055401|1|130|wren-13b-q5.gguf
+4|F|8|15020759313|1|130|finch-vision.safetensors
+4|F|8|5889173384|1|365|whisperling-large.bin
+3|D|11|0|0|20|AppData
+4|D|11|0|0|3|Local
+5|D|11|0|0|1|Temp
+6|S|11|6871947673|14210|0|14,210 smaller files
+5|D|11|0|0|1|Kestrel
+6|D|11|0|0|365|Cache
+7|S|11|2254857830|30110|1|30,110 smaller files
+6|D|11|0|0|210|Profile
+7|F|11|220200960|1|77|History.db
+7|S|11|985661440|7002|130|7,002 smaller files
+5|D|11|0|0|700|npm-cache
+6|S|4|4294967296|91822|130|91,822 smaller files
+5|D|11|0|0|365|Murmur
+6|S|6|1395864371|2210|41|2,210 smaller files
+5|D|11|0|0|130|D3DSCache
+6|S|11|2362232012|1980|365|1,980 smaller files
+5|D|11|0|0|1|Pond
+6|F|5|68719476736|1|210|ext4.vhdx
+5|D|11|0|0|41|Packages
+6|S|11|6227702579|21040|3|21,040 smaller files
+4|D|11|0|0|0|Roaming
+5|D|11|0|0|1|Quill Code
+6|S|11|1503238553|9804|365|9,804 smaller files
+5|D|11|0|0|20|Slate Notes
+6|F|11|671088640|1|210|notes.sqlite
+6|S|11|230686720|811|41|811 smaller files
+5|S|11|734003200|5100|3|5,100 smaller files
+3|F|10|12582912|1|41|NTUSER.DAT
+3|S|11|4194304|31|9|31 smaller files
+2|D|11|0|0|20|Public
+3|D|11|0|0|365|Videos
+4|F|0|100663296|1|0|sample.mp4
+3|S|11|2097152|9|0|9 smaller files
+2|X|11|0|0|3|pond
+1|D|11|0|0|210|Program Files (x86)
+2|D|11|0|0|365|Steamwheel
+3|D|11|0|0|41|games
+4|D|11|0|0|20|Aurora Drift
+5|F|9|22212978089|1|365|data0.pak
+5|F|9|10606533907|1|41|data1.pak
+5|F|9|2586453176|1|3|data2.pak
+5|F|9|6808474951|1|9|data3.pak
+5|F|9|7154710714|1|0|data4.pak
+5|D|11|0|0|9|movies
+6|F|0|1013677403|1|41|intro.bk2
+6|F|0|266231992|1|130|credits.bk2
+5|F|9|50331648|1|77|Aurora Drift.exe
+5|S|9|1181116006|860|700|860 smaller files
+4|D|11|0|0|0|Paper Kingdoms
+5|F|9|6506476911|1|130|data0.pak
+5|F|9|4837197335|1|210|data1.pak
+5|D|11|0|0|700|movies
+6|F|0|396636205|1|1|intro.bk2
+6|F|0|219264686|1|210|credits.bk2
+5|F|9|50331648|1|20|Paper Kingdoms.exe
+5|S|9|1181116006|860|130|860 smaller files
+4|D|11|0|0|77|Deep Current
+5|F|9|8620396423|1|9|data0.pak
+5|F|9|23300347569|1|1|data1.pak
+5|F|9|13474488276|1|3|data2.pak
+5|F|9|4029977849|1|365|data3.pak
+5|D|11|0|0|9|movies
+6|F|0|1977516780|1|0|intro.bk2
+6|F|0|338729212|1|365|credits.bk2
+5|F|9|50331648|1|365|Deep Current.exe
+5|S|9|1181116006|860|0|860 smaller files
+4|D|11|0|0|41|Rook and Ruin
+5|F|9|2762332584|1|1|data0.pak
+5|F|9|14678095431|1|210|data1.pak
+5|F|9|10023717725|1|0|data2.pak
+5|F|9|8743977654|1|3|data3.pak
+5|D|11|0|0|130|movies
+6|F|0|629236217|1|130|intro.bk2
+6|F|0|561173122|1|1|credits.bk2
+5|F|9|50331648|1|130|Rook and Ruin.exe
+5|S|9|1181116006|860|9|860 smaller files
+4|D|11|0|0|41|Hollow Lantern
+5|F|9|13418085987|1|77|data0.pak
+5|F|9|9175893581|1|210|data1.pak
+5|F|9|12060410320|1|77|data2.pak
+5|F|9|21155593546|1|130|data3.pak
+5|F|9|10381690663|1|9|data4.pak
+5|F|9|15846914641|1|130|data5.pak
+5|D|11|0|0|3|movies
+6|F|0|257108220|1|210|intro.bk2
+6|F|0|1555090159|1|1|credits.bk2
+5|F|9|50331648|1|9|Hollow Lantern.exe
+5|S|9|1181116006|860|210|860 smaller files
+4|D|11|0|0|130|Starling Station
+5|F|9|4324881923|1|3|data0.pak
+5|F|9|4284618106|1|77|data1.pak
+5|D|11|0|0|9|movies
+6|F|0|238049906|1|130|intro.bk2
+6|F|0|598321737|1|77|credits.bk2
+5|F|9|50331648|1|9|Starling Station.exe
+5|S|9|1181116006|860|41|860 smaller files
+3|S|6|817889280|1920|365|1,920 smaller files
+2|D|11|0|0|9|Common Files
+3|S|6|325058560|940|20|940 smaller files
+2|S|6|650117120|2002|3|2,002 smaller files
+1|D|11|0|0|20|Program Files
+2|D|11|0|0|41|Kestrel Browser
+3|F|6|301989888|1|9|kestrel.dll
+3|S|6|452984832|410|41|410 smaller files
+2|D|11|0|0|700|Quill Code
+3|F|6|192937984|1|130|Quill Code.exe
+3|S|6|289406976|2210|210|2,210 smaller files
+2|D|11|0|0|41|Nightingale DB
+3|F|6|381681664|1|130|nightingaled.exe
+3|S|6|572522496|1804|9|1,804 smaller files
+2|D|11|0|0|9|Harbor Backup
+3|S|6|150994944|312|3|312 smaller files
+2|D|11|0|0|77|Tempo Player
+3|F|6|159383552|1|3|tempo.dll
+3|S|6|239075328|220|700|220 smaller files
+2|D|11|0|0|3|nodejs
+3|F|6|40265318|1|210|node.exe
+3|S|6|60397977|2100|77|2,100 smaller files
+2|D|11|0|0|3|Git
+3|S|6|245366784|5210|1|5,210 smaller files
+2|D|11|0|0|0|Darkroom Suite
+3|F|6|2920577761|1|20|darkroom.exe
+3|S|6|4380866641|8104|20|8,104 smaller files
+2|D|11|0|0|700|Meadow Studio
+3|F|6|4896262717|1|365|meadow.dll
+3|S|6|7344394076|12044|20|12,044 smaller files
+2|D|11|0|0|700|PowerShell
+3|S|6|169869312|980|9|980 smaller files
+2|D|11|0|0|365|7-Zip
+3|F|6|2516582|1|41|7z.dll
+3|S|6|3774873|90|0|90 smaller files
+2|X|11|0|0|130|WindowsApps
+2|S|6|92274688|190|210|190 smaller files
+1|D|11|0|0|365|Windows
+2|D|11|0|0|365|WinSxS
+3|S|10|12670153523|98110|3|98,110 smaller files
+2|D|11|0|0|210|System32
+3|F|10|70354934|1|210|mrt.exe
+3|F|10|20505804|1|9|imageres.dll
+3|F|10|75584237|1|130|shell32.dll
+3|D|11|0|0|41|DriverStore
+4|S|10|5583457484|7402|77|7,402 smaller files
+3|S|10|4724464025|18230|0|18,230 smaller files
+2|D|11|0|0|1|SoftwareDistribution
+3|D|11|0|0|1|Download
+4|S|10|10415295692|5120|365|5,120 smaller files
+2|D|11|0|0|1|Installer
+3|F|6|171445391|1|365|1a7c02.msi
+3|F|6|928413001|1|20|9be311.msp
+3|F|6|626157544|1|0|44d0ea.msi
+3|S|6|1825361100|410|77|410 smaller files
+2|D|11|0|0|9|Fonts
+3|S|10|408944640|1104|365|1,104 smaller files
+2|D|11|0|0|1|assembly
+3|S|10|2254857830|6011|210|6,011 smaller files
+2|D|11|0|0|9|Temp
+3|S|11|851443712|640|365|640 smaller files
+2|S|10|566231040|3010|365|3,010 smaller files
+1|D|11|0|0|77|Windows.old
+2|D|11|0|0|9|Windows
+3|S|10|16320875724|120400|9|120,400 smaller files
+2|D|11|0|0|365|Program Files
+3|S|6|6657199308|63820|41|63,820 smaller files
+1|D|11|0|0|365|ProgramData
+2|D|11|0|0|130|Nightingale
+3|D|11|0|0|20|data
+4|F|11|24051816857|1|41|base.dat
+4|F|11|1073741824|1|365|wal-000113.log
+4|S|11|1288490188|2210|3|2,210 smaller files
+2|D|11|0|0|9|Package Cache
+3|S|6|3543348019|910|365|910 smaller files
+2|D|11|0|0|210|Harbor
+3|F|4|3818895160|1|130|index-01.hbk
+3|F|4|4637304353|1|130|index-02.hbk
+3|F|4|1798781492|1|700|index-03.hbk
+2|S|11|985661440|4100|130|4,100 smaller files
+1|X|11|0|0|77|Recovery
+1|X|11|0|0|77|System Volume Information
+1|D|11|0|0|41|$Recycle.Bin
+2|D|11|0|0|700|S-1-5-21
+3|S|11|34037615820|2184|20|2,184 smaller files
+1|F|10|20401094656|1|0|pagefile.sys
+1|F|10|27487790694|1|1|hiberfil.sys
+1|F|10|16777216|1|365|swapfile.sys
+1|S|11|6291456|14|130|14 smaller files

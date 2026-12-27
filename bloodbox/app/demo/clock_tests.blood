@@ -1,0 +1,12 @@
+namespace win
+
+test "dates in UTC" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let noon: u64 = 1_700_049_600 // 15 November 2023, 12:00
+        assert format_start_utc(0, noon) == "Unknown"
+        assert format_start_utc(noon - 3600, noon) == "Today 11:00 AM"
+        assert format_start_utc(noon, noon) == "Today 12:00 PM"
+        assert format_start_utc(noon - 86_400 - 12 * 3600, noon) == "Yesterday 12:00 AM"
+        assert !format_start_utc(noon - 10 * 86_400, noon).starts_with("Today")
+    } }
+}

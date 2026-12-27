@@ -1,0 +1,169 @@
+/// Fictional GPU data (an RTX-class card plus an integrated GPU) and the edge cases the real backend can
+/// produce, for `app.lab` and screenshots. The released program never calls it, so it isn't in the file.
+/// Port of `GpuView::demo` in `src/gpu/model.rs` and of `reshape` and `adopt_pids` in `src/gpuui/mod.rs`.
+namespace gpu
+
+priv const DEMO_BIG: u64 = 0xD1C6
+priv const DEMO_SMALL: u64 = 0xE2A0
+priv const DEMO_AMD: u64 = 0xA3D0
+priv const DEMO_GB: u64 = 1 << 30
+priv const DEMO_MB: u64 = 1 << 20
+
+/// The C library's sine, which Rust's `f32::sin` also uses on Windows: the same value to the last bit.
+priv fn sine(x: f32) -> f32 needs { os.Crt } { os.Crt.sinf(x) }
+
+/// Sample `i` of a history at `t` seconds.
+priv fn demo_sample(t: f32, phase: f32, base: f32, amp: f32, i: u64) -> f32 needs { os.Crt } {
+    let x = i.to_f32() * 0.21 + t * 0.9 + phase
+    std.f32.clamp(base + amp * (sine(x) * 0.6 + sine(x * 2.7) * 0.4), 0.0, 100.0)
+}
+
+priv fn engine_at(t: f32, name: str, phase: f32, base: f32, amp: f32) -> Engine needs { os.Crt } {
+    let hist = [demo_sample(t, phase, base, amp, i) for i in 0..HIST]
+    Engine { name: name.clone(), util: hist[HIST - 1], hist: move hist }
+}
+
+/// The busiest engine at each moment.
+priv fn overall(engines: [Engine]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(HIST, 0.0f32)
+    for e in engines { for i in 0..HIST { out[i] = std.f32.max(out[i], e.hist[i]) } }
+    out
+}
+
+priv fn demo_big(t: f32) -> Gpu needs { os.Crt } {
+    let engines: Vec<Engine> = [
+        engine_at(t, "3D", 0.0, 38.0, 30.0)
+        engine_at(t, "Copy", 1.3, 6.0, 5.0)
+        engine_at(t, "Video Decode", 2.1, 12.0, 8.0)
+        engine_at(t, "Video Encode", 0.7, 3.0, 3.0)
+        engine_at(t, "Compute", 3.3, 2.0, 2.0)
+    ]
+    let util_hist = overall(engines)
+    let temp_hist = [52.0f32 + demo_sample(t, 0.4, 40.0, 20.0, i) * 0.2 for i in 0..HIST]
+    let power_hist = [90.0f32 + u * 2.4 for u in util_hist]
+    Gpu {
+        key: DEMO_BIG, name: "NVIDIA GeForce RTX 4080", vendor: .Nvidia, kind: .Discrete
+        driver_version: .Some("32.0.15.6614"), vendor_driver: .Some("566.14"), driver_date: .Some("2026-10-21")
+        location: .Some("PCI bus 1, device 0, function 0"), wddm: .Some("WDDM 3.2")
+        util: util_hist[HIST - 1]
+        dedicated_used: .Some(5 * DEMO_GB + 400 * DEMO_MB), dedicated_total: .Some(16 * DEMO_GB)
+        shared_used: .Some(180 * DEMO_MB), shared_total: .Some(16 * DEMO_GB)
+        mem_hist: [33.0f32 + demo_sample(t, 1.0, 50.0, 10.0, i) * 0.05 for i in 0..HIST]
+        sensors: Sensors {
+            temp_c: .Some(temp_hist[HIST - 1]), power_w: .Some(power_hist[HIST - 1]), power_limit_w: .Some(320.0)
+            fan_pct: .Some(38.0), core_mhz: .Some(2610), core_max_mhz: .Some(3105), mem_mhz: .Some(11201), mem_max_mhz: .Some(11201)
+            pstate: .Some(0), throttle: ["Power limit"], pcie: .Some((4, 16)), pcie_max: .Some((4, 16))
+            encoder_pct: .Some(3.0), decoder_pct: .Some(12.0)
+        }
+        sensors_from: .Some("NVIDIA driver (NVML)")
+        util_hist: move util_hist, engines: move engines, temp_hist: move temp_hist, power_hist: move power_hist
+    }
+}
+
+priv fn demo_small(t: f32) -> Gpu needs { os.Crt } {
+    let engines: Vec<Engine> = [engine_at(t, "3D", 0.5, 4.0, 3.0), engine_at(t, "Copy", 1.8, 1.0, 1.0), engine_at(t, "Video Decode", 2.6, 0.5, 0.5)]
+    let util_hist = overall(engines)
+    Gpu {
+        key: DEMO_SMALL, name: "Intel(R) UHD Graphics 770", vendor: .Intel, kind: .Integrated
+        driver_version: .Some("32.0.101.6299"), driver_date: .Some("2026-08-12")
+        location: .Some("PCI bus 0, device 2, function 0"), wddm: .Some("WDDM 3.1")
+        util: util_hist[HIST - 1]
+        dedicated_used: .Some(0), dedicated_total: .Some(128 * DEMO_MB), shared_used: .Some(420 * DEMO_MB), shared_total: .Some(16 * DEMO_GB)
+        mem_hist: Vec.filled(HIST, 2.6f32), temp_hist: nan_hist(), power_hist: nan_hist()
+        util_hist: move util_hist, engines: move engines
+    }
+}
+
+/// The demo data `t` seconds in, as sampled at `now`, reshaped into `scenario` (GLASSBOX_GPU_SCENARIO: one | three |
+/// long | error | reading | nogpu | nan | idle | measuring | noprocs; anything else changes nothing).
+pub fn demo_view(t: f32, scenario: str, now: os.Instant) -> GpuView needs { os.Crt } {
+    let v = GpuView {
+        gpus: [demo_big(t), demo_small(t)]
+        procs: [
+            GpuProc { pid: 14220, gpu: DEMO_BIG, util: 31.0, engine: "3D", dedicated: 2100 * DEMO_MB, shared: 60 * DEMO_MB }
+            GpuProc { pid: 9832, gpu: DEMO_BIG, util: 12.0, engine: "Video Decode", dedicated: 640 * DEMO_MB, shared: 22 * DEMO_MB }
+            GpuProc { pid: 1512, gpu: DEMO_BIG, util: 4.2, engine: "3D", dedicated: 410 * DEMO_MB, shared: 30 * DEMO_MB }
+            GpuProc { pid: 11308, gpu: DEMO_BIG, util: 1.1, engine: "3D", dedicated: 260 * DEMO_MB, shared: 12 * DEMO_MB }
+            GpuProc { pid: 6120, gpu: DEMO_SMALL, util: 0.6, engine: "3D", dedicated: 0, shared: 96 * DEMO_MB }
+        ]
+        procs_ready: true, updated: .Some(now), measured: .Some(now), run: std.u64.MAX
+    }
+    match std.text.ascii_lower_str(scenario.trim()) {
+        "error" => { v = GpuView { error: .Some("Windows didn’t list any graphics adapters (D3DKMTEnumAdapters2 failed)."), updated: .Some(now) } }
+        "reading" => { v = GpuView {} }
+        "nogpu" => { v = GpuView { updated: .Some(now) } }
+        "noprocs" => {
+            v.procs = []
+            v.procs_ready = false
+            v.procs_error = .Some("Windows isn’t reporting GPU use per app: its GPU performance counters can’t be read.")
+        }
+        "one" => {
+            v.gpus.truncate(1)
+            v.procs.retain { p => p.gpu == DEMO_BIG }
+        }
+        "long" => { v.gpus[0].name = "NVIDIA GeForce RTX 4080 SUPER Founders Edition Laptop GPU with Max-Q Technologies" }
+        "three" => {
+            let small = v.gpus.try_pop()
+            v.gpus.push(demo_amd(v.gpus[0]))
+            if move small is .Some(g) { v.gpus.push(move g) }
+            // A process that uses two GPUs appears once per GPU.
+            v.procs.push(GpuProc { pid: 14220, gpu: DEMO_AMD, util: 8.0, engine: "Compute", dedicated: 1300 * DEMO_MB, shared: 60 * DEMO_MB })
+        }
+        "nan" => {
+            lose_readings(mut v.gpus[0])
+            v.procs_ready = false
+        }
+        "idle" => { v.procs = [] }
+        "measuring" => {
+            v.procs = []
+            v.procs_ready = false
+        }
+        _ => {}
+    }
+    v
+}
+
+/// A second card, with the sensors Windows reports instead of NVML's.
+priv fn demo_amd(big: Gpu) -> Gpu {
+    let g = big.clone()
+    g.key = DEMO_AMD
+    g.name = "AMD Radeon RX 7900 XTX"
+    g.vendor = .Amd
+    g.vendor_driver = .Some("Adrenalin 24.12.1")
+    g.dedicated_total = .Some(24 * DEMO_GB)
+    g.dedicated_used = .Some(9 * DEMO_GB)
+    g.sensors.power_w = .None
+    g.sensors.power_limit_w = .None
+    g.sensors.power_pct = .Some(41.0)
+    g.sensors.fan_pct = .None
+    g.sensors.fan_rpm = .Some(1380)
+    g.sensors.throttle = []
+    g.sensors_from = .Some("Windows")
+    for w in mut g.power_hist { w = w / 4.0 }
+    g
+}
+
+/// Gaps in the histories and most readings missing.
+priv fn lose_readings(mut g: Gpu) {
+    g.util = std.f32.NAN
+    for i in 0..HIST { if i < 70 || i == 80 { g.util_hist[i] = std.f32.NAN } }
+    for e in mut g.engines { for i in 0..70u64 { e.hist[i] = std.f32.NAN } }
+    g.dedicated_used = .None
+    g.temp_hist = nan_hist()
+    // Without watts the history is in percent of max power.
+    for x in mut g.power_hist { x = x / 3.2 }
+    g.sensors = Sensors { temp_c: .None, power_w: .None, power_limit_w: .None, power_pct: .Some(23.0), fan_pct: .None, pcie: .None, throttle: [], ..g.sensors }
+    g.driver_date = .None
+    g.vendor_driver = .None
+}
+
+/// GLASSBOX_GPU_PIDS=1: gives the demo's made-up processes the PIDs of real running ones, so names, icons and
+/// "Show in Processes" can be tried with demo data.
+pub fn adopt_pids(mut v: GpuView, real: [u32]) {
+    let seen: Vec<u32> = []
+    for p in mut v.procs {
+        let i = seen.find_index { x => x == p.pid } ?? seen.len()
+        if i == seen.len() { seen.push(p.pid) }
+        if i < real.len() { p.pid = real[i] }
+    }
+}

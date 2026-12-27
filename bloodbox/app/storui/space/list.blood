@@ -1,0 +1,408 @@
+/// The right half of a result: the open folder, the largest files or the types of files, and what can be done with the
+/// selected item. Port of "list pane" in src/storui/space.rs.
+namespace storui.space
+
+priv const ROW_H: f32 = 34.0
+priv const FILE_ROW_H: f32 = 44.0
+priv const TYPE_ROW_H: f32 = 50.0
+
+/// Where the columns of the folder list are: from, to.
+@derive(Copy)
+priv struct FCols { name: (f32, f32), bar: Option<(f32, f32)>, size: (f32, f32), items: Option<(f32, f32)> }
+
+priv fn fcols(r: gui.Rect) -> FCols {
+    let w = r.width()
+    let right = r.right() - 30.0
+    let items: Option<(f32, f32)> = .None
+    if w >= 470.0 { items = .Some((right - 78.0, right)); right -= 78.0 + 14.0 }
+    let size = (right - 68.0, right)
+    right -= 68.0 + 16.0
+    let bar: Option<(f32, f32)> = .None
+    if w >= 380.0 {
+        let bw = std.f32.clamp(w * 0.2, 60.0, 150.0)
+        bar = .Some((right - bw, right))
+        right -= bw + 16.0
+    }
+    FCols { name: (r.left() + 14.0, right + 16.0), bar, size, items }
+}
+
+/// What a click or a key asks for. It happens once the pane is painted.
+@derive(Copy)
+pub enum Act {
+    Select(u32)
+    Open(u32)
+    Reveal(u32)
+    ShowInFolder(u32)
+    Filter(storage.Category)
+    ClearFilter
+    Sort(SortKey)
+}
+
+priv fn list_pane(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, mut cx: pages.Cx, root_label: str) needs { os.Host, desk.All } {
+    netui.widgets.panel(mut ui, r)
+    let inner = r.shrink2(14.0, 14.0)
+    let seg = gui.rect_at(inner.min, std.f32.min(inner.width(), 390.0), 30.0)
+    let labels: [str; 3] = if seg.width() >= 330.0 { ["Folders", "Largest files", "File types"] } else { ["Folders", "Files", "Types"] }
+    let tab: u64 = match st.tab { .Folders => 0, .Largest => 1, .Types => 2 }
+    if glass.segmented(mut ui, gui.id("space-tab"), seg, labels, mut tab) {
+        st.tab = if tab == 0 { .Folders } else if tab == 1 { .Largest } else { .Types }
+        st.scroll_to = .None
+        st.confirm = .None
+    }
+    let tight = inner.height() < 400.0
+    let strip = gui.ltrb(inner.left(), inner.bottom() - if tight { 70.0 } else { 98.0 }, inner.right(), inner.bottom())
+    let content = gui.ltrb(r.left(), seg.bottom() + 8.0, r.right(), strip.top() - 10.0)
+    let acts = std.mem.take(mut st.acts)
+    acts.clear()
+    let rows: Vec<u32> = []
+    let tab = st.tab
+    match tab {
+        .Folders => {
+            folders_view(mut ui, content, mut st, tree, root_label, cx.is_admin, mut acts)
+            std.mem.swap(mut rows, mut st.rows)
+        }
+        .Largest => {
+            largest_view(mut ui, content, mut st, tree, mut acts)
+            std.mem.swap(mut rows, mut st.largest)
+        }
+        .Types => types_view(mut ui, content, tree, mut st, mut acts)
+    }
+    netui.widgets.hline(mut ui, r.left() + 14.0, r.right() - 14.0, strip.top() - 5.0)
+    action_strip(mut ui, strip, mut st, tree, mut cx, root_label, tight)
+    keys(mut ui, mut st, tree, mut cx, rows, mut acts)
+    match tab { .Folders => std.mem.swap(mut rows, mut st.rows), .Largest => std.mem.swap(mut rows, mut st.largest), .Types => {} }
+    for a in acts { obey(mut ui, mut st, tree, a) }
+    acts.clear()
+    st.acts = move acts
+}
+
+priv fn obey(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, a: Act) needs { os.Host, desk.All } {
+    match a {
+        .Select(id) => {
+            if st.selected != .Some(id) { st.confirm = .None }
+            st.selected = .Some(id)
+        }
+        .Open(id) => go(mut ui, mut st, tree, id, .None)
+        .Reveal(id) => desk.Pc.reveal(tree.path(id))
+        .ShowInFolder(id) => {
+            let parent = parent_of(tree, id)
+            if parent != storage.NO_NODE { go(mut ui, mut st, tree, parent, .Some(id)) }
+        }
+        .Filter(c) => {
+            st.cat_filter = .Some(c)
+            st.tab = .Largest
+            st.selected = .None
+            st.scroll_to = .None
+        }
+        .ClearFilter => st.cat_filter = .None
+        .Sort(k) => if st.sort == k { st.desc = !st.desc } else {
+            st.sort = k
+            st.desc = k != .Name
+        }
+    }
+}
+
+/// Stands for the parts of the way that don't fit.
+priv const DOTS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn crumbs_width(st: State) -> f32 {
+    let w: f32 = 0.0
+    for s in st.show { w += if s == DOTS { 14.0 } else { st.widths[s] } }
+    w + 18.0 * std.f32.max(st.show.len().to_f32() - 1.0, 0.0)
+}
+
+/// The way to the open folder, to click on; the middle becomes "…" when space runs out.
+priv fn crumbs(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, root_label: str, mut acts: Vec<Act>) {
+    let font = gui.font_sb(12.5)
+    let chain = std.mem.take(mut st.scratch.chain)
+    chain_to(mut chain, tree, st.current)
+    let name = taken(mut st.scratch)
+    st.widths.clear()
+    st.show.clear()
+    for i in 0..chain.len() {
+        name.clear()
+        push_label(mut name, tree, chain[i], root_label)
+        st.widths.push(std.f32.min(ui.line_of(name, font, glass.TEXT).size().x, 180.0))
+        st.show.push(i)
+    }
+    while st.show.len() > 2 && crumbs_width(st) > r.width() {
+        // From the second one on, so that the root and the open folder stay.
+        if st.show[1] != DOTS { st.show[1] = DOTS; continue }
+        // The root, "…" and the open folder always stay; past that, the open folder's name is cut off.
+        if st.show.len() <= 3 { break }
+        let _ = st.show.try_remove(2)
+    }
+    let x = r.left()
+    let cy = r.center().y
+    for k in 0..st.show.len() {
+        if k > 0 {
+            glass.chevron(mut ui, gui.pos2(x + 9.0 - 1.0, cy), 3.0, false, glass.text3())
+            x += 18.0
+        }
+        let i = st.show[k]
+        if i == DOTS {
+            let _ = ui.text(gui.pos2(x, cy), .LeftCenter, "…", font, glass.text3())
+            x += 14.0
+            continue
+        }
+        let last = k + 1 == st.show.len()
+        let max_w = if last { std.f32.max(r.right() - x, 40.0) } else { st.widths[i] }
+        let resp = ui.interact(gui.ltrb(x - 4.0, r.top(), x + max_w + 4.0, r.bottom()), gui.id("space-crumb").with_n(chain[i].to_u64()), .Click)
+        name.clear()
+        push_label(mut name, tree, chain[i], root_label)
+        let g = glass.elided(mut ui, name, max_w, font, if last { glass.TEXT } else if resp.hovered { netui.widgets.LINK } else { glass.text2() })
+        let gw = g.size().x
+        ui.galley(gui.pos2(x, cy - g.size().y / 2.0), g)
+        if !last && resp.hovered {
+            ui.segment(gui.pos2(x, cy + 9.0), gui.pos2(x + gw, cy + 9.0), gui.stroke(1.0, netui.widgets.LINK))
+            ui.set_cursor(.PointingHand)
+        }
+        if !last && resp.clicked { acts.push(.Open(chain[i])) }
+        x += gw
+    }
+    give(mut st.scratch, move name)
+    st.scratch.chain = move chain
+}
+
+/// Where a list has to scroll to so that the row `st.scroll_to` shows, if it has to.
+priv fn offset_for(mut st: State, rows: u64, row_h: f32) -> Option<f32> {
+    let .Some(target) = std.mem.take(mut st.scroll_to) else { return .None }
+    if target >= rows { return .None }
+    let top = target.to_f32() * row_h
+    if top < st.scrolled { .Some(top) } else if st.list_h > row_h && top + row_h > st.scrolled + st.list_h { .Some(top + row_h - st.list_h) } else { .None }
+}
+
+/// Which row is selected.
+priv fn selected_row(st: State, rows: [u32]) -> Option<u64> {
+    let .Some(s) = st.selected else { return .None }
+    for i in 0..rows.len() { if rows[i] == s { return .Some(i) } }
+    .None
+}
+
+/// The blue glass on the selected row. It slides there on a spring.
+priv fn selection(mut ui: gui.Ui, spring: gui.Id, row: u64, top: f32, row_h: f32) {
+    let (y, v) = glass.spring(mut ui, spring, row.to_f32())
+    netui.widgets.selection_pill(mut ui, ui.max_rect().left(), ui.available_width(), top + y * row_h, row_h, std.f32.min(std.f32.abs(v) * 0.9, 10.0))
+}
+
+priv fn head_cell(mut ui: gui.Ui, name: str, col: (f32, f32), header: gui.Rect, label: str, right: bool, key: SortKey, st: State, mut acts: Vec<Act>) {
+    if netui.widgets.header_cell(mut ui, gui.id(name), gui.ltrb(col.0, header.top(), col.1, header.bottom()), label, right, st.sort == key, st.desc) { acts.push(.Sort(key)) }
+}
+
+priv fn folders_view(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, root_label: str, is_admin: bool, mut acts: Vec<Act>) needs { os.Host } {
+    let cr = gui.ltrb(r.left() + 16.0, r.top(), r.right() - 16.0, r.top() + 26.0)
+    crumbs(mut ui, cr, mut st, tree, root_label, mut acts)
+    let cols = fcols(r)
+    let header = gui.ltrb(r.left(), cr.bottom() + 2.0, r.right(), cr.bottom() + 26.0)
+    head_cell(mut ui, "space-h-name", cols.name, header, "Name", false, .Name, st, mut acts)
+    head_cell(mut ui, "space-h-size", cols.size, header, "Size", true, .Size, st, mut acts)
+    if cols.items is .Some(c) { head_cell(mut ui, "space-h-items", c, header, "Items", true, .Items, st, mut acts) }
+    netui.widgets.hline(mut ui, r.left() + 12.0, r.right() - 12.0, header.bottom() + 2.0)
+    let body = gui.ltrb(r.left(), header.bottom() + 4.0, r.right(), r.bottom())
+
+    refresh_rows(mut st, tree)
+    if st.rows.len() == 0 {
+        let denied = if tree.node(st.current) is .Some(n) { n.denied } else { false }
+        if !denied {
+            netui.widgets.empty_state(mut ui, body, "This folder is empty", "Nothing here takes up space.")
+            return
+        }
+        let (title, detail) = (taken(mut st.scratch), taken(mut st.scratch))
+        title.push(brand.NAME)
+        title.push(" couldn't read this folder")
+        detail.push("Windows denied access")
+        if is_admin { detail.push(" to it.") } else {
+            detail.push(". Run ")
+            detail.push(brand.NAME)
+            detail.push(" as administrator to include it.")
+        }
+        netui.widgets.empty_state(mut ui, body, title, detail)
+        give(mut st.scratch, move title)
+        give(mut st.scratch, move detail)
+        return
+    }
+    let max: u64 = 1
+    for id in st.rows { max = std.num.max(max, size_of(tree, id)) }
+    let chosen = selected_row(st, st.rows)
+    let to = offset_for(mut st, st.rows.len(), ROW_H)
+    let spring = gui.id("space-sel").with_n(st.current.to_u64())
+    if chosen is .None { glass.forget_spring(mut ui, spring) }
+    let under: Option<u32> = .None
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, end) = ui.begin_scroll_rows(ui.id().with("space-folders").with_n(st.current.to_u64()), ROW_H, st.rows.len(), offset: to)
+    let top = ui.cursor_rect().top() - from.to_f32() * ROW_H
+    if chosen is .Some(i) { selection(mut ui, spring, i, top, ROW_H) }
+    for i in from..end {
+        let id = st.rows[i]
+        let (rr, resp) = ui.allocate(ui.available_width(), ROW_H, .Click)
+        let .Some(n) = tree.node(id) else { continue }
+        let sel = chosen == .Some(i)
+        if resp.hovered { under = .Some(id) }
+        if !sel && (resp.hovered || st.sun_hover == .Some(id)) { netui.widgets.row_hover(mut ui, rr) }
+        let color = match n.kind {
+            .File => storui.glyphs.category_color(cat_of(n.name))
+            .SmallFiles => SMALL_GREY
+            .Dir => ring_color(st, id) ?? AGG_GREY
+        }
+        folder_row(mut ui, rr, n, cols, color, max, resp.hovered || sel)
+        if resp.clicked { acts.push(.Select(id)) }
+        if resp.double_clicked { match n.kind { .Dir => acts.push(.Open(id)), .File => acts.push(.Reveal(id)), .SmallFiles => {} } }
+        if resp.hovered && n.kind is .Dir { ui.set_cursor(.PointingHand) }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = out.offset
+    st.list_h = out.inside.height()
+    if under != st.list_hover {
+        st.list_hover = under
+        ui.request_repaint()
+    }
+}
+
+/// The colour of a node's segment in the first ring.
+priv fn ring_color(st: State, id: u32) -> Option<gui.Color> { if st.sun is .Some(s) { s.colors.get_cloned(id) } else { .None } }
+
+priv fn folder_row(mut ui: gui.Ui, r: gui.Rect, n: storage.Node, cols: FCols, color: gui.Color, max: u64, hot: bool) needs { os.Host } {
+    let cy = r.center().y
+    let x = cols.name.0
+    let gc = gui.pos2(x + 10.0, cy)
+    let light = glass.rgba(glass.lerp_color(color, gui.WHITE, 0.35), 255)
+    let few = n.kind is .SmallFiles
+    match n.kind {
+        .Dir => storui.glyphs.folder(mut ui, gc, 18.0, light)
+        .File => storui.glyphs.category(mut ui, gc, 18.0, cat_of(n.name), light)
+        .SmallFiles => small_files_glyph(mut ui, gc, 18.0, glass.text2())
+    }
+    let tx = x + 28.0
+    let end = cols.name.1 - 4.0
+    if n.denied && end - tx > 92.0 + 60.0 { end -= 92.0 }
+    let room = std.f32.max(end - tx, 20.0)
+    let g = if few { glass.elided(mut ui, "${util.thousands(n.files.to_u64())} small files", room, gui.font(13.5), glass.text2()) } else { glass.elided(mut ui, n.name, room, gui.font(13.5), glass.TEXT) }
+    let gw = g.size().x
+    ui.galley(gui.pos2(tx, cy - g.size().y / 2.0), g)
+    if n.denied && cols.name.1 - (tx + gw) > 90.0 { let _ = netui.widgets.chip(mut ui, gui.pos2(tx + gw + 8.0, cy), "No access", glass.ORANGE, false) }
+    if cols.bar is .Some(b) { glow_bar(mut ui, gui.ltrb(b.0, cy - 3.0, b.1, cy + 3.0), n.size.to_f32() / max.to_f32(), color, if hot { 1.3 } else { 0.9 }) }
+    let _ = ui.text(gui.pos2(cols.size.1, cy), .RightCenter, fmt.bytes(n.size), gui.font(12.5), glass.TEXT)
+    if cols.items is .Some(c) {
+        let (t, ink): (str, gui.Color) = match n.kind {
+            .Dir => if n.denied { ("—", glass.text3()) } else { (plural(items_of(n), "item", "items"), glass.text2()) }
+            .File => (fmt.ago(n.modified), glass.text3())
+            .SmallFiles => (plural(n.files.to_u64(), "file", "files"), glass.text3())
+        }
+        let _ = ui.text(gui.pos2(c.1, cy), .RightCenter, t, gui.font(12.0), ink)
+    }
+    if n.kind is .Dir && hot { glass.chevron(mut ui, gui.pos2(r.right() - 16.0, cy), 3.4, false, glass.text2()) }
+}
+
+priv fn largest_view(mut ui: gui.Ui, r: gui.Rect, mut st: State, tree: storage.SpaceTree, mut acts: Vec<Act>) needs { os.Host } {
+    let head = gui.ltrb(r.left() + 16.0, r.top(), r.right() - 16.0, r.top() + 28.0)
+    refresh_largest(mut st, tree)
+    if st.cat_filter is .Some(c) {
+        let cr = netui.widgets.chip(mut ui, gui.pos2(head.left(), head.center().y), "${c.label()}   ✕", storui.glyphs.category_color(c), true)
+        let resp = ui.interact(cr, gui.id("space-filter-chip"), .Click)
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        if resp.clicked { acts.push(.ClearFilter) }
+    } else { let _ = glass.caps(mut ui, gui.pos2(head.left(), head.center().y - 7.0), "Largest files", glass.text2()) }
+    let n = st.largest.len()
+    let _ = ui.text(gui.pos2(head.right(), head.center().y), .RightCenter, if n == 1 { "1 file" } else { "${util.thousands(n)} files" }, gui.font(12.0), glass.text3())
+    netui.widgets.hline(mut ui, r.left() + 12.0, r.right() - 12.0, head.bottom() + 2.0)
+    let body = gui.ltrb(r.left(), head.bottom() + 4.0, r.right(), r.bottom())
+    if n == 0 {
+        netui.widgets.empty_state(mut ui, body, if st.cat_filter is .Some(_) { "No large files of this type" } else { "No files found" }, "")
+        return
+    }
+    let chosen = selected_row(st, st.largest)
+    let to = offset_for(mut st, n, FILE_ROW_H)
+    let spring = gui.id("space-sel-largest")
+    if chosen is .None { glass.forget_spring(mut ui, spring) }
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, end) = ui.begin_scroll_rows(ui.id().with("space-largest").with_n(if st.cat_filter is .Some(c) { c.index() + 1 } else { 0 }), FILE_ROW_H, n, offset: to)
+    let top = ui.cursor_rect().top() - from.to_f32() * FILE_ROW_H
+    if chosen is .Some(i) { selection(mut ui, spring, i, top, FILE_ROW_H) }
+    for i in from..end {
+        let id = st.largest[i]
+        let (rr, resp) = ui.allocate(ui.available_width(), FILE_ROW_H, .Click)
+        let .Some(f) = tree.node(id) else { continue }
+        if chosen != .Some(i) && resp.hovered { netui.widgets.row_hover(mut ui, rr) }
+        file_row(mut ui, mut st.scratch, rr, tree, f)
+        if resp.clicked { acts.push(.Select(id)) }
+        if resp.double_clicked { acts.push(.ShowInFolder(id)) }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = out.offset
+    st.list_h = out.inside.height()
+}
+
+/// A large file: its name over the folder it is in.
+priv fn file_row(mut ui: gui.Ui, mut t: Scratch, r: gui.Rect, tree: storage.SpaceTree, f: storage.Node) needs { os.Host } {
+    let cy = r.center().y
+    let cat = cat_of(f.name)
+    storui.glyphs.category(mut ui, gui.pos2(r.left() + 24.0, cy), 20.0, cat, glass.rgba(glass.lerp_color(storui.glyphs.category_color(cat), gui.WHITE, 0.3), 255))
+    let tx = r.left() + 44.0
+    let tw = std.f32.max(r.right() - 16.0 - 92.0 - tx, 40.0)
+    let g = glass.elided(mut ui, f.name, tw, gui.font(13.5), glass.TEXT)
+    ui.galley(gui.pos2(tx, cy - 9.0 - g.size().y / 2.0), g)
+    let folder = taken(mut t)
+    push_path(mut folder, mut t, tree, f.parent)
+    let g = elide_middle(mut ui, mut t, folder, tw, gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(tx, cy + 9.0 - g.size().y / 2.0), g)
+    give(mut t, move folder)
+    let _ = ui.text(gui.pos2(r.right() - 16.0, cy - 9.0), .RightCenter, fmt.bytes(f.size), gui.font_sb(12.5), glass.TEXT)
+    let _ = ui.text(gui.pos2(r.right() - 16.0, cy + 9.0), .RightCenter, fmt.ago(f.modified), gui.font(11.5), glass.text3())
+}
+
+priv fn types_view(mut ui: gui.Ui, r: gui.Rect, tree: storage.SpaceTree, mut st: State, mut acts: Vec<Act>) {
+    let head = gui.ltrb(r.left() + 16.0, r.top(), r.right() - 16.0, r.top() + 28.0)
+    let total: u64 = 0
+    st.show.clear()
+    for i in 0..tree.categories.len() {
+        let b = tree.categories[i].bytes
+        if b > 0 { st.show.push(i); total = total.saturating_add(b) }
+    }
+    let _ = glass.caps(mut ui, gui.pos2(head.left(), head.center().y - 7.0), "By file type", glass.text2())
+    let _ = ui.text(gui.pos2(head.right(), head.center().y), .RightCenter, "Click a type to see its largest files", gui.font(12.0), glass.text3())
+    netui.widgets.hline(mut ui, r.left() + 12.0, r.right() - 12.0, head.bottom() + 2.0)
+    let body = gui.ltrb(r.left(), head.bottom() + 4.0, r.right(), r.bottom())
+    let n = st.show.len()
+    if n == 0 {
+        netui.widgets.empty_state(mut ui, body, "No files found", "")
+        return
+    }
+    let max = tree.categories[st.show[0]].bytes
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, end) = ui.begin_scroll_rows(ui.id().with("space-types"), TYPE_ROW_H, n)
+    for i in from..end {
+        let c = tree.categories[st.show[i]]
+        let (rr, resp) = ui.allocate(ui.available_width(), TYPE_ROW_H, .Click)
+        type_row(mut ui, rr, c, max, total, resp.hovered)
+        if resp.clicked { acts.push(.Filter(c.category)) }
+    }
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+priv fn type_row(mut ui: gui.Ui, r: gui.Rect, c: storage.CategoryTotal, max: u64, total: u64, hot: bool) {
+    if hot {
+        netui.widgets.row_hover(mut ui, r)
+        ui.set_cursor(.PointingHand)
+    }
+    let cy = r.center().y
+    let color = storui.glyphs.category_color(c.category)
+    let badge = gui.rect_around(gui.pos2(r.left() + 32.0, cy), 32.0, 32.0)
+    glass.glow(mut ui, badge, 16.0, glass.rgba(color, if hot { 90 } else { 50 }), 12.0)
+    glass.capsule(mut ui, badge, if hot { 0.6 } else { 0.0 }, .Some((color, 0.36)))
+    storui.glyphs.category(mut ui, badge.center(), 18.0, c.category, glass.TEXT)
+    let tx = badge.right() + 12.0
+    let right_w: f32 = 86.0
+    let _ = ui.text(gui.pos2(tx, cy - 8.0), .LeftCenter, c.category.label(), gui.font_sb(13.5), glass.TEXT)
+    let _ = ui.text(gui.pos2(tx, cy + 10.0), .LeftCenter, plural(c.files, "file", "files"), gui.font(11.5), glass.text3())
+    let bx0 = tx + std.f32.clamp((r.width() - 64.0 - right_w) * 0.36, 90.0, 180.0)
+    let bx1 = r.right() - 16.0 - right_w
+    if bx1 - bx0 > 30.0 { glow_bar(mut ui, gui.ltrb(bx0, cy - 4.0, bx1, cy + 4.0), c.bytes.to_f32() / max.to_f32(), color, if hot { 1.4 } else { 1.0 }) }
+    let _ = ui.text(gui.pos2(r.right() - 16.0, cy - 8.0), .RightCenter, fmt.bytes(c.bytes), gui.font_sb(13.0), glass.TEXT)
+    let _ = ui.text(gui.pos2(r.right() - 16.0, cy + 10.0), .RightCenter, pct(c.bytes, total), gui.font(11.5), glass.text2())
+}

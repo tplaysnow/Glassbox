@@ -1,0 +1,267 @@
+/// Tests of the storage hub (`hub`, `space`, `clean` and `watch`). None starts the worker: that would ask the
+/// real drives.
+namespace storage
+
+/// Root (0) holding n files of 10 bytes each (ids 1..=n).
+priv fn small_tree(n: u32) -> SpaceTree {
+    let nodes: Vec<Node> = [Node { name: "", kind: .Dir, size: 10 * n.to_u64(), files: n, children: [i for i in 1..n + 1] }]
+    for i in 1..n + 1 { nodes.push(Node { name: "f$i.bin", kind: .File, size: 10, files: 1, parent: 0 }) }
+    SpaceTree { root_path: "X:\\glassbox-test", nodes, scanned_at: 1 }
+}
+
+priv fn hub_with(move t: SpaceTree) -> StorHub needs { os.Host } {
+    let h = StorHub.new(os.Waker.none())
+    install(h, move t)
+    h
+}
+
+/// Which files are removed, the root's size and its children.
+priv fn state_of(h: StorHub) -> (Vec<u32>, u64, Vec<u32>) needs { os.Host } {
+    let seen = h.with_tree { t => ([i.to_u32() for i in 0..t.nodes.len() if t.nodes[i].removed], t.nodes[0].size, t.nodes[0].children.clone()) }
+    seen ?? ([], 0, [])
+}
+
+/// Recycles finishing out of order (or at once) all land in the tree.
+test "recycles compose" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(small_tree(3))
+        let v = StorView {}
+        h.sync(mut v)
+        assert v.space.scan == 1 && v.space.tree == .Some(1)
+        remove_from_tree(h, 1, 2) // B finishes first
+        remove_from_tree(h, 1, 1) // A finishes second
+        assert state_of(h) == ([1, 2], 10, [3])
+        h.sync(mut v)
+        assert v.space.tree == .Some(3) && v.space.scan == 1
+        // Removing again changes nothing.
+        remove_from_tree(h, 1, 1)
+        h.sync(mut v)
+        assert v.space.tree == .Some(3)
+
+        // Many at once, from many threads.
+        let h = hub_with(small_tree(64))
+        let threads: Vec<std.sys.Thread<()>> = []
+        for i in 0..32u32 {
+            let made = std.sys.Thread.spawn((h, i * 2 + 1), os.named("test")) { move job => remove_from_tree(job.0, 1, job.1) }
+            match move made { .Ok(t) => threads.push(t), .Err(_) => assert false }
+        }
+        for t in move threads { std.sys.Thread.join(move t) }
+        let (removed, size, children) = state_of(h)
+        assert removed.len() == 32 && size == 320 && children.len() == 32
+    } }
+}
+
+/// Ids belong to one scan: a recycle finishing after a new scan doesn't touch the new tree.
+test "recycle after new scan is ignored" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(small_tree(3))
+        install(h, small_tree(3))
+        remove_from_tree(h, 1, 1)
+        assert state_of(h) == ([], 30, [1, 2, 3])
+        assert h.with_scan { t, scan => (t.nodes.len(), scan) } == .Some((4, 2))
+        // The user picked from the first one: told so, and nothing is recycled.
+        h.recycle_node(1, 1)
+        assert h.take_notices() == [Notice { text: "The scan was just updated — select the item again.", error: true }]
+        assert h.take_notices().is_empty()
+        // Neither the scanned folder itself nor nothing.
+        assert pick_of(Scanned { tree: small_tree(1), have: true }, 0, 0) is .Nothing
+        assert pick_of(Scanned { tree: small_tree(1), have: true }, 0, 9) is .Nothing
+        assert pick_of(Scanned { tree: small_tree(1), have: true }, 0, 1) is .Node(_, _, _)
+    } }
+}
+
+priv fn id_of(t: SpaceTree, name: str) -> u32 { (t.nodes.find_index({ n => n.name == name }) ?? 0).to_u32() }
+
+@skip("moves two files it makes to the Recycle Bin, and needs the analyzer: only when the user asks for it")
+test "recycles end to end" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some(dir) = os.env("GLASSBOX_TEST_DIR") else { assert false; return }
+        let root = "${util.trim_end_matches(dir, "\\")}\\glassbox-overlap-${os.Kernel.current_thread_id()}"
+        std.sys.Fs.make_dir_all(root)?
+        let mib: u64 = 1 << 20
+        for (name, size) in [("glassbox-test-a.bin", mib + 1), ("glassbox-test-b.bin", mib + 2), ("keep.bin", mib + 3)] {
+            std.sys.Fs.write_atomic("$root\\$name", std.text.repeat("7", size))?
+        }
+        let h = StorHub.new(os.Waker.none())
+        let bin = item("recycle-bin", false, .Some(1))
+        bin.action = .EmptyRecycleBin
+        with(h) { mut s => s.cleanup.items = [bin.clone()] }
+        run_analyzer(h, root, 0)
+        let v = h.view()
+        let ids = h.with_tree { t => (id_of(t, "glassbox-test-a.bin"), id_of(t, "glassbox-test-b.bin")) }
+        let (a, b) = ids ?? (0, 0)
+        // The second one is picked from the same tree: it is still that scan once the first one is gone.
+        assert h.recycle_now(v.space.scan, a, "$root\\glassbox-test-a.bin") is .Ok(_)
+        assert h.recycle_now(v.space.scan, b, "$root\\glassbox-test-b.bin") is .Ok(_)
+        h.remeasure_bin()
+        assert (h.view().cleanup.items[0].size ?? 0) > 1
+        assert state_of(h).1 == mib + 3
+        assert os.Kernel.file_attributes(os.wide("$root\\glassbox-test-a.bin")) == os.INVALID_FILE_ATTRIBUTES
+        assert os.Kernel.file_attributes(os.wide("$root\\keep.bin")) != os.INVALID_FILE_ATTRIBUTES
+        assert h.view().cleanup.freed == 0
+    } }
+}
+
+priv fn item(id: str, busy: bool, size: Option<u64>) -> CleanItem {
+    CleanItem { id: id.clone(), title: id.clone(), size, action: .DeleteOld, safety: .Safe, busy }
+}
+
+/// A rescan keeps running items running (busy, with the size they showed).
+test "rescan keeps running items" {
+    let old = [item("recycle-bin", true, .Some(5)), item("temp", false, .Some(7)), item("gone", true, .Some(9))]
+    let new: Vec<CleanItem> = [item("recycle-bin", false, .None), item("temp", false, .None)]
+    carry_running(old, mut new)
+    assert new.len() == 3
+    assert new[0].busy && new[0].size == .Some(5)
+    assert !new[1].busy && new[1].size is .None // idle items are measured afresh
+    assert new[2].id == "gone" && new[2].busy
+}
+
+/// Emptying is refused when the bin holds materially more than the user was shown.
+test "bin growth" {
+    let mb: u64 = 1 << 20
+    assert !bin_grew(.Some(300 * mb), .Some(300 * mb))
+    assert !bin_grew(.Some(300 * mb), .Some(100 * mb)) // restored or emptied elsewhere: less is fine
+    assert !bin_grew(.Some(300 * mb), .Some(300 * mb + mb)) // within 1 MB and 1%
+    assert bin_grew(.Some(300 * mb), .Some(300 * mb + 2 * mb)) // > 1 MB
+    assert bin_grew(.Some(300 * mb), .Some(25 * 1024 * mb)) // a 25 GB folder recycled since
+    assert bin_grew(.Some(10_000), .Some(10_200)) // > 1% of a small bin
+    assert !bin_grew(.Some(10_000), .Some(10_100))
+    assert bin_grew(.None, .Some(1)) // never measured / stale
+    assert bin_grew(.Some(5), .None) // can't check
+}
+
+/// Live numbers reach the UI's copy in place, and a quiet frame costs nothing.
+test "samples and copies" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = StorHub.new(os.Waker.none())
+        let v = StorView {}
+        let at = os.now()
+        let list = [Volume { guid_path: "a", letter: .Some('C'), total: 100, free: 40 }, Volume { guid_path: "b", root: "X:\\mnt\\" }]
+        assert with(h) { mut s => take_volumes(mut s, list, .Ok(.All), at) }
+        with(h) { mut s =>
+            let fresh: Vec<Disk> = [Disk { number: 3, model: "Demo SSD" }]
+            take_disks(mut s, mut fresh, at)
+        }
+        let p = storage.perf.PerfSample {
+            disks: [storage.perf.DiskPerf { number: 3, active: 12.0, read_ps: 1000.0, write_ps: 500.0, queue: 1.0, latency_ms: 2.0 }, storage.perf.DiskPerf { number: 9, read_ps: 1.0 }]
+            volumes: [storage.perf.VolPerf { letter: 'C', active: 12.0, read_ps: 1000.0, write_ps: 500.0 }]
+            rates: true
+        }
+        with(h) { mut s => take_rates(mut s, p, at) }
+        h.sync(mut v)
+        assert v.drives.volumes[0].read_ps == 1000.0 && v.drives.volumes[1].read_ps == 0.0
+        assert v.drives.disks[0].active == 12.0 && v.drives.disks[0].read_hist == [1000.0]
+        // The whole machine includes disks that aren't listed.
+        assert v.drives.read_hist == [1001.0] && v.drives.write_hist == [500.0] && v.drives.rates_updated == .Some(at)
+
+        // Free space changes: only numbers are copied.
+        list[0].free = 30
+        assert with(h) { mut s => take_volumes(mut s, list, .Ok(.Space), at) }
+        for _i in 0..100u64 { with(h) { mut s => take_rates(mut s, p, at) }; h.sync(mut v) }
+        assert v.drives.volumes[0].free == 30 && v.drives.disks[0].read_hist.len() == STOR_HIST
+        assert !with(h) { mut s => take_volumes(mut s, list, .Ok(.Same), at) }
+        let before = std.perf.heap_allocs()
+        with(h) { mut s => take_rates(mut s, p, at) }
+        h.sync(mut v)
+        h.sync(mut v)
+        assert std.perf.heap_allocs() == before
+
+        // Listed again, volumes and disks keep their live numbers and histories.
+        assert with(h) { mut s => take_volumes(mut s, list, .Ok(.All), at) }
+        with(h) { mut s =>
+            let fresh: Vec<Disk> = [Disk { number: 1 }, Disk { number: 3, model: "Demo SSD" }]
+            take_disks(mut s, mut fresh, at)
+        }
+        h.sync(mut v)
+        assert v.drives.volumes[0].active == 12.0
+        assert v.drives.disks[0].read_hist.is_empty() && v.drives.disks[1].queue == 1.0 && v.drives.disks[1].read_hist.len() == STOR_HIST
+
+        // An error is told once, and keeps what was known.
+        assert with(h) { mut s => take_volumes(mut s, [], .Err("No drives were found."), at) }
+        assert !with(h) { mut s => take_volumes(mut s, [], .Err("No drives were found."), at) }
+        h.sync(mut v)
+        assert v.drives.error == .Some("No drives were found.") && v.drives.volumes.len() == 2
+        assert h.view().drives.disks.len() == 2
+    } }
+}
+
+/// What the worker is asked for, page by page.
+test "plans" {
+    let s = State { wanted: demand.Demand.new(4) }
+    let t = os.Instant { ns: 1_000_000_000 }
+    s.disks_now = true
+    // Hidden: nothing, and the request waits.
+    assert !plan_of(mut s, t).active && s.disks_now
+    s.shown = .Some(.Space)
+    let p = plan_of(mut s, t)
+    assert p.active && p.shown && p.disks_now && !p.rates && p.disks_every == DISKS_EVERY && !s.disks_now
+    s.shown = .Some(.Disks)
+    let p = plan_of(mut s, t)
+    assert p.rates && p.disks_every == DISKS_OFTEN && !p.disks_now
+    // Only an AI app wants the overview, for five seconds.
+    s.shown = .None
+    s.wanted.want(Page.Overview.index(), 5.0, t)
+    let p = plan_of(mut s, t)
+    assert p.active && !p.shown && p.rates && p.disks_every == DISKS_EVERY
+    assert !plan_of(mut s, t.plus(6.0)).active
+}
+
+test "used space of a drive that is scanned" {
+    let d = Drives { volumes: [Volume { root: "E:\\", total: 100, free: 40 }] }
+    assert used_of(d, "e:\\") == 60
+    assert used_of(d, "E:\\Glass") == 0 && used_of(d, "F:\\") == 0
+}
+
+/// The cleanup page reads Storage Sense each time it is shown (reading changes nothing).
+test "showing the cleanup page" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = StorHub.new(os.Waker.none())
+        // Counts as done already, so that neither the worker nor a scan of real folders starts.
+        with(h) { mut s => s.worker_started = true; s.cleanup_scanned = true }
+        h.set_visible(.Some(.Cleanup), true)
+        let start = os.now()
+        let v = StorView {}
+        while start.elapsed() < 10.0 && !v.cleanup.sense_loaded { os.sleep_ms(5); h.sync(mut v) }
+        assert v.cleanup.sense_loaded && !v.cleanup.scanning
+        assert v.cleanup.sense == h.sense_now()
+        h.set_visible(.Some(.Overview), true)
+        assert with(h) { mut s => !s.sense_read }
+    } }
+}
+
+/// A change made before the first read is refused, and what is shown is what Windows has. Writes nothing:
+/// there is nothing to compare the change with.
+test "an edit without a base" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = StorHub.new(os.Waker.none())
+        let edit = storage.sense.read()
+        let real = edit.clone()
+        edit.cadence_days = 7
+        with(h) { mut s => s.sense_gen = 2 }
+        // An older request than the newest does nothing at all.
+        write_sense(h, edit, 1)
+        assert with(h) { mut s => s.sense_done == 0 && !s.cleanup.sense_loaded }
+        write_sense(h, edit, 2)
+        assert h.take_notices() == [Notice { text: "Storage Sense settings are still being read; try again in a moment.", error: true }]
+        let v = h.view()
+        assert v.cleanup.sense_loaded && v.cleanup.sense == real
+    } }
+}
+
+/// What the user reads when the bin isn't emptied after all.
+test "a changed bin is shown again" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = StorHub.new(os.Waker.none())
+        with(h) { mut s => s.cleanup.items = [item("recycle-bin", true, .Some(5))] }
+        refuse_emptying(h, "recycle-bin", .Some((900, 3)))
+        let text = "The Recycle Bin changed — review it and try again"
+        assert h.take_notices() == [Notice { text: text.clone(), error: true }]
+        let x = h.view().cleanup.items[0]
+        assert !x.busy && x.size == .Some(900) && x.files == 3 && x.result == .Some(text) && !x.result_ok
+        // Its size couldn't be read: what was shown stays.
+        refuse_emptying(h, "recycle-bin", .None)
+        assert h.take_notices() == [Notice { text: "${brand.NAME} couldn't check what's in the Recycle Bin, so it wasn't emptied.", error: true }]
+        assert h.view().cleanup.items[0].size == .Some(900)
+    } }
+}

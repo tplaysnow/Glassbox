@@ -1,0 +1,106 @@
+namespace win
+
+const SEC: i64 = 10_000_000
+
+/// A harmless process of our own to end (never anything else): it only waits.
+fn spawn_own() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ping")
+    cmd.args = ["-n", "60", "127.0.0.1"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+fn create_time(pid: u32) -> i64 needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    assert h != 0
+    let (c, x, k, u) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+    assert os.Kernel.process_times(h, mut c, mut x, mut k, mut u) != 0
+    let _ = os.Kernel.close(h)
+    c.ticks()
+}
+
+test "same create is exact unless recorded in whole seconds" {
+    let t: i64 = 134_100_000_001_234_567
+    assert same_create(t, t)
+    assert !same_create(t, t + 1)
+    assert !same_create(t + SEC, t)
+    let whole = t - t % SEC
+    assert same_create(t, whole)
+    assert !same_create(t + SEC, whole)
+    assert !same_create(whole - 1, whole)
+}
+
+test "start times read like a person would say them" {
+    let day = os.SystemTime { year: 2026, month: 12, day: 25, hour: 7, minute: 3 }
+    let before = os.SystemTime { day: 24, ..day }
+    assert start_text(day, day, before) == "Today 7:03 AM"
+    assert start_text(os.SystemTime { hour: 19, minute: 1, ..before }, day, before) == "Yesterday 7:01 PM"
+    assert start_text(os.SystemTime { day: 12, hour: 0, minute: 15, ..day }, day, before) == "Dec 12, 12:15 AM"
+}
+
+test "this program has an icon-sized picture and a start time" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = os.env("WINDIR") ?? "C:\\Windows"
+        let .Some(icon) = file_icon("$dir\\explorer.exe") else { assert false; return }
+        assert icon.w == icon.h && icon.w >= 16 && icon.rgba.len() == icon.w * icon.h * 4
+        let solid: u64 = 0
+        for i in 0..icon.w * icon.h { if icon.rgba[i * 4 + 3] == 255 { solid += 1 } }
+        assert solid > 50
+        assert format_start(os.unix_now()).starts_with("Today ")
+        assert format_start(0) == "Unknown"
+    } }
+}
+
+/// How a process we ended says it ended, once it has.
+fn end_of(mut child: std.sys.IoChild) -> Option<std.sys.Exit> { (try child.wait_within(5_000_000_000)).ok() ?? .None }
+
+test "kill refuses a different process on the same pid, and ends the right one" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_own()?
+        let pid = child.pid()
+        let created = create_time(pid)
+        // As if the PID had been reused: the recorded CreateTime is someone else's.
+        for wrong in [created + 1, created - SEC, created - created % SEC - SEC, 0] {
+            assert kill(pid, wrong) == .Err("That process has already exited.")
+            assert ((try child.try_wait()).ok() ?? .None) is .None
+        }
+        // The right identity ends it.
+        assert kill(pid, created) == .Ok(())
+        assert end_of(mut child) == .Some(std.sys.Exit.Code(1))
+        std.sys.IoChild.abort(move child)
+        // Exited: refused, nothing else is touched.
+        assert kill(pid, created) is .Err(_)
+
+        // A record in whole seconds still matches within that second.
+        let other = spawn_own()?
+        let when = create_time(other.pid())
+        assert kill(other.pid(), when - when % SEC) == .Ok(())
+        assert end_of(mut other) == .Some(std.sys.Exit.Code(1))
+        std.sys.IoChild.abort(move other)
+    } }
+}
+
+test "a date from a damaged file is unknown, not the end of the program" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let absurd: [u64; 3] = [1 << 38, 1 << 60, u64.MAX]
+        for t in absurd { assert win.format_start(t) == "Unknown" }
+    } }
+}
+
+test "a program starts with its arguments exactly as they are, and a missing one is no trouble" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let system = "${storage.actions.windows_dir()}\\System32"
+        let out = "${os.env("GLASSBOX_TEST_SCRATCH") ?? os.env("TEMP") ?? "."}\\glassbox-start-${os.Kernel.current_process_id()}"
+        defer { let _ = try std.sys.Fs.remove(out) }
+        // What Explorer gets, said back by a hidden cmd.exe.
+        let args = "/select,\"X:\\Two words & more, 50% (1)\\it's.txt\""
+        assert start(system, "cmd.exe", "/d /c echo $args>\"$out\"")
+        let said = ""
+        for _ in 0..100 {
+            said = match try std.sys.Fs.read(out) { .Ok(bytes) => std.text.from_utf8_lossy(bytes), .Err(_) => "" }
+            if said.ends_with("\n") { break }
+            os.sleep_ms(50)
+        }
+        assert std.text.trim(said) == args
+        assert !start(system, "no such program.exe", "")
+    } }
+}

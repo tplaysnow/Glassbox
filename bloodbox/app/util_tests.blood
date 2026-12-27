@@ -1,0 +1,30 @@
+namespace util
+
+test "string helpers match Rust's" {
+    assert split_once("a=b=c", "=") == .Some(("a", "b=c")) && split_once("abc", "=") is .None
+    assert after("_http._tcp", "_http") == .Some("._tcp") && after("x", "y") is .None && before("a.local", ".local") == .Some("a")
+    assert trim_end_matches("C:\\\\", "\\") == "C:" && trim_end_matches("", "x") == "" && trim_end_matches("aaa", "a") == ""
+    assert thousands(0) == "0" && thousands(999) == "999" && thousands(65534) == "65,534" && thousands(1234567) == "1,234,567"
+    assert contains_fold("Explorer.EXE", "exe") && contains_fold("x", "") && !contains_fold("x", "y")
+}
+
+test "white space of any script is trimmed" {
+    assert trim("\u{a0}\u{3000} a b \u{2009}\r\n\u{85}") == "a b" && trim_end("\u{a0}é \u{3000}\u{1680}") == "\u{a0}é"
+    for s in ["", " ", "\u{3000}", " \t\u{2028}\u{a0}"] { assert trim(s) == "" && trim_end(s) == "" }
+    // Not white space, though it can't be seen either.
+    for s in ["x", "é", "日本", "\u{200b}", "\u{feff}x\u{200b}"] { assert trim(s) == s && trim_end(s) == s }
+}
+
+test "ordering floats" {
+    let v: Vec<f32> = [2.0, std.f32.NAN, -1.0, 7.5]
+    v.sort_by { a, b => total_cmp_f32(a, b) }
+    assert v[0] == -1.0 && v[2] == 7.5 && std.f32.is_nan(v[3])
+    assert cmp_f32(std.f32.NAN, 1.0) is .Equal && clamp(9.0, 0.0, 2.0) == 2.0
+}
+
+test "data goes to our own folder" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let dir = brand.data_dir()
+        assert dir == (os.env("BLOODBOX_DATA") ?? "") || dir.ends_with("\\Bloodbox")
+    } }
+}

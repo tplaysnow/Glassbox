@@ -1,0 +1,72 @@
+/// Storage calls that only the storage tab uses, and small tools for its device queries.
+namespace os
+
+pub shareable extern service Storage {
+    fn free_space(@ptr root: [u16], mut caller: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn clusters(@ptr root: [u16], mut sectors: u32, mut bytes: u32, mut free: u32, mut total: u32) -> i32 = "GetDiskFreeSpaceW"
+    fn mount_paths(@ptr volume: [u16], @ptr mut out: [u16], n: u32, mut need: u32) -> i32 = "GetVolumePathNamesForVolumeNameW"
+    fn net_connection(@ptr local: [u16], @ptr mut remote: [u16], mut n: u32) -> u32 = "WNetGetConnectionW"
+    /// Reports whether a disk is spun up, without waking it.
+    fn device_power(h: u64, mut on: i32) -> i32 = "GetDevicePowerState"
+
+    // Performance counters
+    fn open_query(source: Option<Ptr>, data: u64, mut query: u64) -> u32 = "PdhOpenQueryW"
+    fn add_counter(query: u64, @ptr path: [u16], data: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW"
+    fn collect(query: u64) -> u32 = "PdhCollectQueryData"
+    fn counter_array(counter: u64, format: u32, mut bytes: u32, mut n: u32, items: Option<Ptr>) -> u32 = "PdhGetFormattedCounterArrayW"
+    fn close_query(query: u64) -> u32 = "PdhCloseQuery"
+
+    // `Kernel.lock`'s other half: many at once.
+    fn lock_shared(at: Option<Ptr>) = "AcquireSRWLockShared"
+    fn unlock_shared(at: Option<Ptr>) = "ReleaseSRWLockShared"
+}
+
+/// Rust's `RwLock<()>`: any number of readers, or one writer. It may be held for as long as work takes,
+/// so only worker threads use it. It lives until the program ends.
+@derive(Copy)
+pub struct RwLock { priv at: u64 }
+
+pub fn RwLock.new() -> RwLock needs { Kernel } { RwLock { at: alloc(8) } }
+pub fn RwLock.read(l: RwLock) needs { Storage } { Storage.lock_shared(ptr(l.at)) }
+pub fn RwLock.end_read(l: RwLock) needs { Storage } { Storage.unlock_shared(ptr(l.at)) }
+pub fn RwLock.write(l: RwLock) needs { Kernel } { Kernel.lock(ptr(l.at)) }
+pub fn RwLock.end_write(l: RwLock) needs { Kernel } { Kernel.unlock(ptr(l.at)) }
+
+/// Keeps Windows from showing "There is no disk in the drive" boxes for this thread. Returns the mode to
+/// give back to `loud_errors`.
+pub fn quiet_errors() -> u32 needs { Kernel } {
+    let old: u32 = 0
+    let _ = Kernel.set_thread_error_mode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, mut old)
+    old
+}
+
+pub fn loud_errors(mode: u32) needs { Kernel } {
+    let was: u32 = 0
+    let _ = Kernel.set_thread_error_mode(mode, mut was)
+}
+
+/// Opens a device ("\\.\PhysicalDrive0", "\\?\Volume{…}", "\\.\C:") for queries, or gives Windows' error.
+/// `access` 0 asks for no data access at all, which anyone is allowed for queries. Close it with
+/// `os.Kernel.close`.
+pub fn open_device(path: str, access: u32) -> Result<u64, u32> needs { Kernel } {
+    let h = Kernel.create_file(wide(path), access, FILE_SHARE_READ | FILE_SHARE_WRITE, .None, OPEN_EXISTING, 0, 0)
+    if h == INVALID_HANDLE || h == 0 { .Err(Kernel.last_error()) } else { .Ok(h) }
+}
+
+/// `DeviceIoControl` with room for `cap` bytes of answer: the bytes it gave, or Windows' error. `partial`
+/// also gets the first bytes of an answer that didn't fit.
+pub fn ioctl(h: u64, code: u32, input: [u8], cap: u64, mut partial: [u8]) -> Result<Vec<u8>, u32> needs { Kernel } {
+    // One block: the answer, then the question.
+    let at = alloc(cap + input.len())
+    defer free(at)
+    put_bytes(at + cap, input)
+    let got: u32 = 0
+    let question = if input.len() == 0 { ptr(0) } else { ptr(at + cap) }
+    if Kernel.device_io(h, code, question, input.len().to_u32(), ptr(at), cap.to_u32(), mut got, .None) == 0 {
+        let error = Kernel.last_error()
+        let n = std.num.min(partial.len(), cap)
+        if n > 0 { let _ = Kernel.copy_out(mut partial, ptr(at), std.ffi.CSize.from_u64(n)) }
+        return .Err(error)
+    }
+    .Ok(bytes_at(at, std.num.min(got.to_u64(), cap)))
+}

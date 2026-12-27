@@ -1,0 +1,130 @@
+namespace net
+
+priv fn at(a: u8, b: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([192, 168, a, b]) }
+priv fn dev(key: str, ip: std.sys.Ipv4Addr, online: bool) -> Device { Device { key: key.clone(), ip, online } }
+/// The table of a hub that does nothing.
+fn idle_sink() -> ScanSink needs { os.Host } { ScanSink { hub: NetHub.new(os.Waker.none()) } }
+/// How many threads the hub's crew has, once its jobs are done.
+fn ScanSink.resting(s: ScanSink) -> u64 needs { os.Host } { os.resting<Job>(s.hub.crew) }
+
+test "hub: a live ping counts only for the watched device" {
+    let ip = at(1, 20)
+    let reply: Option<probe.PingReply> = .Some(probe.PingReply { rtt_ms: 3.0, ttl: 128 })
+    // Phone A left (offline); its address now answers for someone the table doesn't have yet.
+    let t = DeviceTable { devices: [dev("aa", ip, false), dev("bb", at(1, 9), true)] }
+    assert record_watch(mut t, "aa", ip, reply)
+    assert !t.devices[0].online && t.devices[0].rtt_ms is .None && t.devices[0].ttl is .None && t.devices[0].last_seen == 0
+    assert t.devices[0].ping_hist.len() == 1
+    // The new holder got its own (online) row: watching A never touches it, watching it does.
+    let _ = try t.devices.insert(0, dev("cc", ip, true))
+    assert record_watch(mut t, "aa", ip, reply)
+    assert t.devices[0].ping_hist.is_empty() && t.devices[0].rtt_ms is .None
+    assert record_watch(mut t, "cc", ip, reply)
+    assert t.devices[0].rtt_ms == .Some(3.0) && t.devices[0].ttl == .Some(128) && t.devices[0].ping_hist.len() == 1
+    // A stale target (the device moved to another address) is ignored.
+    assert !record_watch(mut t, "bb", ip, reply)
+    assert t.devices[2].ping_hist.is_empty()
+    // No answer leaves a gap.
+    assert record_watch(mut t, "cc", ip, .None) && std.f32.is_nan(t.devices[0].ping_hist[1]) && t.devices[0].rtt_ms == .Some(3.0)
+}
+
+test "hub: Stop is for the port scans that run now" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = NetHub.new(os.Waker.none())
+        let a = at(1, 10)
+        let flag = os.Flag.new()
+        with(h) { mut s => s.port_jobs.push((a, flag)) }
+        assert h.ports_scanning(a)
+        h.cancel_ports()
+        assert flag.is_set()
+        // Starting another scan right after Stop leaves A stopped. (A public address: port_scan refuses it, so nothing
+        // is sent.)
+        let b = std.sys.Ipv4Addr.from_octets([203, 0, 113, 7])
+        h.scan_ports(b)
+        assert flag.is_set()
+        let start = os.now()
+        while h.ports_scanning(b) && start.elapsed() < 5.0 { os.sleep_ms(10) }
+        assert !h.ports_scanning(b) && h.ports_scanning(a) && flag.is_set()
+    } }
+}
+
+test "hub: only what was asked for is read" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = NetHub.new(os.Waker.none())
+        let v = NetView {}
+        h.set_visible(.None)
+        h.sync(mut v)
+        assert v.gens == [0; 4] && v.overview.updated is .None
+        h.want(.Interfaces, 1.5)
+        let start = os.now()
+        while v.overview.updated is .None && start.elapsed() < 5.0 { os.sleep_ms(10); h.sync(mut v) }
+        assert !v.overview.adapters.is_empty() && v.overview.rx_hist.len() == 1 && v.conns.updated is .None && v.overview.pinged is .None && !h.is_scanning()
+        // The next sample comes a second later and only changes numbers; then nobody wants it any more.
+        let first = v.gens[0]
+        while v.gens[0] == first && start.elapsed() < 5.0 { os.sleep_ms(10); h.sync(mut v) }
+        assert v.overview.rx_hist.len() == 2 && v.gens[0] / TEXTS == first / TEXTS
+        os.sleep_ms(1800)
+        h.sync(mut v)
+        let last = v.gens[0]
+        os.sleep_ms(1300)
+        h.sync(mut v)
+        assert v.gens[0] == last
+        // A copy brought up to date step by step is the same as a new one.
+        let whole = h.view()
+        assert whole.overview.adapters == v.overview.adapters && whole.overview.rx_hist == v.overview.rx_hist && whole.gens == v.gens
+        h.want(.Connections, 0.5)
+        while v.conns.updated is .None && start.elapsed() < 12.0 { os.sleep_ms(10); h.sync(mut v) }
+        assert !v.conns.conns.is_empty() && v.conns.error is .None
+    } }
+}
+
+test "hub: device table changes and names reach the page" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Only with the data folder moved: renaming saves.
+        if os.env("BLOODBOX_DATA") is .None { return }
+        let h = NetHub.new(os.Waker.none())
+        let sink = ScanSink { hub: h }
+        sink.with() { mut t => t.devices.push(dev("02:00:00:00:00:01", at(1, 7), true)) }
+        let v = h.view()
+        assert v.devices.devices.len() == 1 && v.devices.devices[0].custom_name is .None
+        h.rename("02:00:00:00:00:01", .Some("  Lamp\u{a0}"))
+        h.sync(mut v)
+        assert v.devices.devices[0].custom_name == .Some("Lamp")
+        assert h.known.with({ mut b => b.name("02:00:00:00:00:01") }) == .Some("Lamp")
+        h.rename("02:00:00:00:00:01", .Some("  "))
+        h.sync(mut v)
+        assert v.devices.devices[0].custom_name is .None
+        // Let the writers end before the folder goes.
+        os.sleep_ms(300)
+        let _ = try std.sys.Fs.remove("${brand.data_dir()}\\devices.tsv")
+    } }
+}
+
+test "hub: whom a round of pings asks" {
+    let r = Round { gateway: .Some(at(1, 1)), if_index: 7, dns: .Some(.V4(at(1, 2))), need_mac: false }
+    let ips = [t.ip for t in r.targets()]
+    assert ips == [.V4(INTERNET_PROBE), .V4(at(1, 2)), .V4(at(1, 1))]
+    assert r.targets()[1].if_index == 7
+    assert Round { dns: .None, ..r }.targets().len() == 2 && Round { dns: .None, gateway: .None, ..r }.targets().len() == 1
+}
+
+test "hub: a thousand jobs need one thread" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let sink = idle_sink()
+        let h = sink.hub
+        // Without a watched device in the table a ping changes nothing. Nobody is at 0.0.0.0, so none is sent.
+        for _i in 0..1000u64 {
+            assert h.begin(.Watch("", std.sys.Ipv4Addr.UNSPECIFIED))
+            let start = os.now()
+            while sink.resting() < 1 && start.elapsed() < 20.0 { os.sleep_ms(0) }
+        }
+        assert sink.resting() == 1
+        // Asking for the router's address comes back with an answer, here that there is none.
+        assert h.begin(.RouterMac(std.sys.Ipv4Addr.UNSPECIFIED, 1)) && h.router_known.wait(20.0)
+        assert with(h, { mut s => s.router_mac }) is .None
+    } }
+}
+
+test "hub: the last address of a network" {
+    assert broadcast(at(0, 0), 22) == at(3, 255) && broadcast(at(1, 5), 32) == at(1, 5) && broadcast(at(0, 0), 0) == std.sys.Ipv4Addr.from_bits(std.u32.MAX)
+}

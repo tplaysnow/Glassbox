@@ -1,0 +1,203 @@
+/// How the GPU tab, the GPU card of the Processes tab and the AI tools say things: memory, sensors, and the colours that go
+/// with them. Port of the wording half of src/gpuui/mod.rs.
+///
+/// Texts of 23 bytes or less never allocate. What gets longer than that is added to the caller's text (`add_…`), so a page that
+/// rests costs no memory.
+namespace gpuui
+
+/// The GPU accent (graphs, the Processes tab's card).
+pub const ACCENT: gui.Color = glass.PINK
+
+/// "16 GB", "15.9 GB", "512 MB": a size without a trailing ".0".
+pub fn size(b: u64) -> str {
+    let p = fmt.bytes_parts(b)
+    "${trim0(p.value)} ${p.unit}"
+}
+
+priv fn trim0(n: str) -> str { util.before(n, ".00") ?? (util.before(n, ".0") ?? n.clone()) }
+
+priv fn unit_bytes(unit: str) -> f64 {
+    let k: f64 = 1024.0
+    match unit { "KB" => k, "MB" => k * k, "GB" => k * k * k, "TB" => k * k * k * k, _ => 1.0 }
+}
+
+/// "5.4 of 16 GB": the used part in the total's unit; "60 MB of 16 GB" when it is too small for that.
+pub fn used_of(used: u64, total: u64) -> str {
+    let (t, u) = (fmt.bytes_parts(total), fmt.bytes_parts(used))
+    if u.unit == t.unit || used == 0 { return "${trim0(u.value)} of ${trim0(t.value)} ${t.unit}" }
+    let v = used.to_f64() / unit_bytes(t.unit)
+    if v >= 0.095 && v < 1024.0 { "${trim0(fmt.fixed(v, if v >= 100.0 { 0 } else { 1 }))} of ${trim0(t.value)} ${t.unit}" } else { "${trim0(u.value)} ${u.unit} of ${trim0(t.value)} ${t.unit}" }
+}
+
+/// The memory line of a GPU: "5.4 of 16 GB" (used of total), or just the total or the used amount when only that
+/// is known. The second text is "VRAM" or "shared" for discrete and integrated GPUs, so callers can say what it is.
+pub fn memory_line(g: gpu.Gpu) -> Option<(str, str)> {
+    let which = if is_shared(g) { "shared" } else { "VRAM" }
+    match g.main_memory() {
+        (.Some(u), .Some(t)) if t > 0 => .Some((used_of(u, t), which))
+        (.None, .Some(t)) if t > 0 => .Some((size(t), which))
+        (.Some(u), _) => .Some(("${size(u)} in use", which))
+        _ => .None
+    }
+}
+
+/// The GPU's main memory is the shared system memory (integrated GPUs, or no dedicated memory reported).
+pub fn is_shared(g: gpu.Gpu) -> bool { g.kind == .Integrated || (g.dedicated_total ?? 0) == 0 }
+
+/// Main memory in use as a fraction 0..=1, when known.
+pub fn memory_frac(g: gpu.Gpu) -> Option<f32> {
+    match g.main_memory() {
+        (.Some(u), .Some(t)) if t > 0 => .Some(std.f64.clamp(u.to_f64() / t.to_f64(), 0.0, 1.0).to_f32())
+        _ => .None
+    }
+}
+
+/// "58 °C".
+pub fn temp(c: f32) -> str { if std.f32.is_finite(c) { "${fmt.f0(c)} °C" } else { "—" } }
+
+/// "37%"; a dash when not measured yet.
+pub fn pct(v: f32) -> str { if std.f32.is_finite(v) { "${fmt.f0(std.f32.clamp(v, 0.0, 100.0))}%" } else { "—" } }
+
+/// "2.61 GHz", "11.2 GHz", "405 MHz".
+pub fn clock(mhz: u32) -> str {
+    if mhz < 1000 { return "$mhz MHz" }
+    let g = mhz.to_f32() / 1000.0
+    if g < 10.0 { "${fmt.f2(g)} GHz" } else { "${fmt.f1(g)} GHz" }
+}
+
+/// "4.0 ×16": generation and lanes of a link, those that are known.
+priv fn link(l: (u8, u8)) -> str { if l.0 == 0 { "×${l.1}" } else if l.1 == 0 { "${l.0}.0" } else { "${l.0}.0 ×${l.1}" } }
+
+/// "PCIe 4.0 ×16".
+pub fn pcie(l: (u8, u8)) -> str { "PCIe ${link(l)}" }
+
+/// The PCIe link now, and its maximum when the card is running below it (GPUs drop the link speed when idle).
+pub fn pcie_line(now: Option<(u8, u8)>, max: Option<(u8, u8)>) -> Option<str> {
+    let s = ""
+    add_pcie_line(mut s, now, max)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// The same added to `s`; nothing when it isn't known.
+pub fn add_pcie_line(mut s: str, now: Option<(u8, u8)>, max: Option<(u8, u8)>) {
+    match (now, max) {
+        (.Some(n), .Some(m)) if n != m => { s.push(pcie(n)); s.push(" · max "); s.push(link(m)) }
+        (.Some(n), _) => { s.push(pcie(n)) }
+        (.None, .Some(m)) => { s.push(pcie(m)); s.push(" max") }
+        _ => {}
+    }
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// "October 21, 2026" from "2026-10-21"; anything else as given.
+pub fn date(iso: str) -> str {
+    let s: view str = iso.trim_view()
+    if (try s.find("-")).ok() is .Some(i) && (try s.find_from("-", i + 1)).ok() is .Some(k) {
+        match (number(s[0..i]), number(s[i + 1..k]), number(s[k + 1..])) {
+            (.Some(y), .Some(m), .Some(d)) if m >= 1 && m <= 12 && d >= 1 && d <= 31 && y <= 0xFFFF_FFFF => { return "${MONTHS[m - 1]} $d, $y" }
+            _ => {}
+        }
+    }
+    s.to_owned()
+}
+
+priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// How hot a temperature feels for a GPU, with its color.
+pub fn temp_word(c: f32) -> str { if !std.f32.is_finite(c) { "" } else if c < 50.0 { "Cool" } else if c < 76.0 { "Normal" } else if c < 86.0 { "Warm" } else { "Hot" } }
+
+priv const STOPS: [(f32, gui.Color); 5] = [(35.0, gui.rgb(90, 200, 250)), (55.0, gui.rgb(48, 209, 88)), (72.0, gui.rgb(255, 204, 0)), (82.0, gui.rgb(255, 159, 10)), (92.0, gui.rgb(255, 69, 58))]
+
+/// Temperature ramp: teal when cool, green in the normal range, then yellow, orange and red as it heats up.
+pub fn temp_color(c: f32) -> gui.Color {
+    if !std.f32.is_finite(c) || c <= STOPS[0].0 { return STOPS[0].1 }
+    for i in 1..STOPS.len() {
+        let (a, b) = (STOPS[i - 1], STOPS[i])
+        if c <= b.0 { return glass.lerp_color(a.1, b.1, (c - a.0) / (b.0 - a.0)) }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// `word` is somewhere in `name`, in capitals or not.
+pub fn has_word(name: str, word: str) -> bool { (try std.text.find_fold_from(name, word, 0)).ok() is .Some(_) }
+
+/// Accent color of an engine type, shared by the Overview's engine graphs and the Processes page.
+pub fn engine_color(name: str) -> gui.Color {
+    if name.starts_with("3d") || name.starts_with("3D") || name.len() == 8 && has_word(name, "graphics") { return ACCENT }
+    if has_word(name, "copy") { return glass.TEAL }
+    if has_word(name, "decode") { return glass.PURPLE }
+    if has_word(name, "encode") { return glass.ORANGE }
+    if has_word(name, "compute") || has_word(name, "cuda") { return glass.BLUE }
+    if has_word(name, "video") { gui.rgb(94, 92, 230) } else { glass.GREEN }
+}
+
+/// The busiest engine right now, ignoring engines that haven't been measured.
+pub fn busiest(g: gpu.Gpu) -> Option<view gpu.Engine> {
+    let best: Option<u64> = .None
+    // Of equals the last one, as Rust's `max_by` picks.
+    for i in 0..g.engines.len() {
+        let u = g.engines[i].util
+        if std.f32.is_finite(u) && (if best is .Some(b) { u >= g.engines[b].util } else { true }) { best = .Some(i) }
+    }
+    if best is .Some(b) { g.engines.get_view(b) } else { .None }
+}
+
+/// The first of `variants` (longest wording first) that fits in `w`; the last one, elided, when none does.
+pub fn fit(mut ui: gui.Ui, variants: [str], w: f32, font: gui.Font, color: gui.Color) -> gui.Galley {
+    for v in variants {
+        let g = ui.line_of(v, font, color)
+        if g.size().x <= w { return g }
+    }
+    let n = variants.len()
+    if n == 0 { glass.elided(mut ui, "", w, font, color) } else { glass.elided(mut ui, variants[n - 1], w, font, color) }
+}
+
+/// Shortens `head` (with "…") so that `head + tail` fits in `max_w`; the tail always stays whole.
+pub fn elide_head(mut ui: gui.Ui, head: str, tail: str, max_w: f32, font: gui.Font) -> str {
+    let s = head.clone()
+    s.push(tail)
+    if width_of(mut ui, s, font) <= max_w { return s }
+    let (lo, hi) = (0u64, head.char_count())
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        cut_head(mut s, head, mid, tail)
+        if width_of(mut ui, s, font) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    if lo == 0 {
+        let rest: view str = tail
+        while rest.starts_with(" · ") { rest = rest[" · ".len()..] }
+        return rest.to_owned()
+    }
+    cut_head(mut s, head, lo, tail)
+    s
+}
+
+priv fn width_of(mut ui: gui.Ui, s: str, font: gui.Font) -> f32 { ui.line_of(s, font, gui.WHITE).size().x }
+
+/// `s` becomes the first `n` characters of `head`, "…" and `tail`.
+priv fn cut_head(mut s: str, head: str, n: u64, tail: str) {
+    let at: u64 = 0
+    for _ in 0..n { at += std.text.scalar_len(head.byte(at)) }
+    let start: view str = head[0..at]
+    s.clear()
+    s.push(util.trim_end(start))
+    s.push("…")
+    s.push(tail)
+}
+
+/// `Gpu.short_name` of every GPU, by its place in `GpuView.gpus`. Worked out again only when a name changes.
+pub struct ShortNames { priv full: Vec<str> = [], priv short: Vec<str> = [] }
+
+pub fn ShortNames.new() -> ShortNames { ShortNames {} }
+
+pub fn ShortNames.sync(mut n: ShortNames, gpus: [gpu.Gpu]) {
+    let same = n.full.len() == gpus.len()
+    for i in 0..gpus.len() { same = same && n.full[i] == gpus[i].name }
+    if same { return }
+    n.full.clear()
+    n.short.clear()
+    for g in gpus { n.full.push(g.name.clone()); n.short.push(g.short_name()) }
+}
+
+pub fn ShortNames.at(n: ShortNames, i: u64) -> view str { n.short[i] }

@@ -1,0 +1,140 @@
+/// Port of the tests of `src/mcp/connect/toml.rs`.
+namespace mcp.connect.toml
+
+priv fn parsed(t: str) -> mcp.json.Json { match mcp.json.parse(t) { .Ok(j) => j, .Err(_) => .Str("not JSON: $t") } }
+priv fn entry() -> mcp.json.Json { parsed(r#"{"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]}"#) }
+
+/// What came of it, or what is wrong.
+priv fn text_of(r: Result<str, mcp.connect.Fail>) -> str { match r { .Ok(s) => s.clone(), .Err(e) => "$e" } }
+
+priv fn there_and_back(t: str) -> str {
+    let new = text_of(try add(t, entry()))
+    assert (try get(new)) == .Ok(.Some(entry()))
+    assert text_of(try cut(new)) == t
+    new
+}
+
+test "goes to the end" {
+    let block = "[mcp_servers.bloodbox]\ncommand = 'C:\\Apps\\Bloodbox.exe'\nargs = [\"--mcp\"]"
+    let crlf = std.text.replace(block, "\n", "\r\n")
+    assert there_and_back("model = \"x\"\n") == "model = \"x\"\n\n$block\n"
+    assert there_and_back("model = \"x\"") == "model = \"x\"\n\n$block"
+    assert there_and_back("") == "$block\n"
+    assert (add(" \n", entry())?) == "$block\n"
+    assert (add("\u{FEFF}\r\n", entry())?) == "$crlf\r\n"
+    assert there_and_back("a = 1\r\n[b]\r\nc = 2\r\n") == "a = 1\r\n[b]\r\nc = 2\r\n\r\n$crlf\r\n"
+    // An apostrophe needs the other kind of string.
+    assert (add("", parsed(r#"{"command": "C:\\Alex's PC\\Bloodbox.exe"}"#))?) == "[mcp_servers.bloodbox]\ncommand = \"C:\\\\Alex's PC\\\\Bloodbox.exe\"\n"
+}
+
+test "leaves no trace" {
+    for t in [
+        "\n", "a = 1\n\n", "a = 1\n\n\n", "a = 1\n# the end", "a = 1\n# the end\n", "\u{FEFF}a = 1\r\n", "[a]", "[mcp_servers]\n", "[mcp_servers]\nother = 1\n",
+        "mcp_servers.other.command = \"x\"\n",
+        "[mcp_servers.other]\ncommand = \"x\"\n\n[mcp_servers.other.env]\nKEY = \"secret\"\n",
+        "[mcp_servers.bloodbox2]\ncommand = \"x\"\n",
+        "[[mcp_servers2]]\na = 1\n[[mcp_servers2]]\na = 2",
+        "[x.mcp_servers.bloodbox]\ncommand = \"not ours\"\n",
+        // Not headers, only strings that look like some.
+        "a = \"\"\"\n[mcp_servers.bloodbox]\ncommand = 'x'\n\"\"\"\n",
+        "a = '''\n[mcp_servers.bloodbox]\n'''\nb = [\n  \"x\", # [y]\n  [\"z\"],\n]\n",
+        "a = \"\"\"x\\\n   y\"\"\"\"\"\nb = ''''a''''\n",
+        "d = 1979-05-27 07:32:00 # a date\nn = [1_000, 0xFF, +1.5, -inf, nan, 1e3]\nt = { a.b = 1, 'c d' = { e = [] } }\n",
+        "\"quoted key\".'x' = \"\\u00e9\\t\\\"\" # \"é\"\n",
+    ] {
+        if mcp.connect.text.blank(t) { continue }
+        let _ = there_and_back(t)
+        if !t.contains("\r") { let _ = there_and_back(std.text.replace(t, "\n", "\r\n")) }
+    }
+}
+
+test "cuts only ours" {
+    // In the middle, with tables of its own here and there; the comments are about what comes next.
+    let t = "# mine\n[a]\nx = 1\n\n[mcp_servers.bloodbox] # bb\ncommand = 'x' # y\n\n# still ours, but only a comment\nargs = [\n  \"--mcp\",\n]\n\n# the other one\n[mcp_servers.other]\ncommand = 'y'\n\n[mcp_servers.bloodbox.env]\nA = 'b'\n[[mcp_servers.bloodbox.tools]]\nn = 1\n[z]\n"
+    assert (cut(t)?) == "# mine\n[a]\nx = 1\n\n# the other one\n[mcp_servers.other]\ncommand = 'y'\n\n[z]\n"
+    assert (cut("[mcp_servers.bloodbox]\ncommand = 'x'\n\n[b]\n")?) == "\n[b]\n"
+    assert (cut("[mcp_servers . \"bloodbox\"]\ncommand = 'x'\n[mcp_servers.bloodbox.env]\nA = 'b'")?) == ""
+    assert (cut("a = 1\n[mcp_servers.bloodbox]\ncommand = 'x'\n[mcp_servers.bloodbox.env]\nA = 'b'")?) == "a = 1\n"
+    assert (cut("a = 1\n")?) == "a = 1\n"
+    // The order servers are first named in may change with ours gone. That is fine.
+    assert (cut("[mcp_servers.bloodbox]\nx = 1\n[a]\n[mcp_servers.b]\n")?) == "[a]\n[mcp_servers.b]\n"
+}
+
+test "changes one value in place" {
+    let t = "[mcp_servers.bloodbox]\ncommand = \"C:\\\\Old\\\\Bloodbox.exe\" # moved\nstartup_timeout_sec = 20\n\n[mcp_servers.bloodbox.tools.end_process]\napproval_mode = \"approve\"\n"
+    assert (set(t, "command", .Str(r"C:\New\Bloodbox.exe"))?) == std.text.replace(t, "\"C:\\\\Old\\\\Bloodbox.exe\"", r"'C:\New\Bloodbox.exe'")
+    assert (set(t, "args", .Arr([.Str("--mcp")]))?) == std.text.replace(t, "sec = 20\n", "sec = 20\nargs = [\"--mcp\"]\n")
+    assert (set("[mcp_servers.bloodbox]", "a", .Int(1))?) == "[mcp_servers.bloodbox]\na = 1"
+    for t in ["", "[mcp_servers]\nbloodbox = { command = 'x' }\n", "[mcp_servers.bloodbox.env]\nA = 'b'\n", "[mcp_servers]\nbloodbox.command = 'x'\n"] {
+        assert (try set(t, "command", .Str("y"))) == .Err(.Shape)
+    }
+}
+
+test "refuses what it cannot change safely" {
+    for t in [
+        "mcp_servers = {}\n",
+        "mcp_servers = { other = { command = 'x' } }\n",
+        "[[mcp_servers]]\nname = 'x'\n",
+        "mcp_servers = 1\n",
+        // Ours, but not as a table of its own.
+        "mcp_servers.bloodbox.command = 'x'\n",
+        "[mcp_servers]\nbloodbox = { command = 'x' }\n",
+        "[mcp_servers]\nbloodbox.command = 'x'\n",
+    ] { assert (try add(t, entry())) == .Err(.Shape) }
+    // It can still see that it is there …
+    let x = parsed(r#"{"command": "x"}"#)
+    assert (get("[mcp_servers]\nbloodbox.command = 'x'\n")?) == .Some(x.clone())
+    assert (get("mcp_servers = { bloodbox = { command = 'x' } }")?) == .Some(x.clone())
+    // … but not take it out.
+    assert (try cut("mcp_servers.bloodbox.command = 'x'\n")) == .Err(.Shape)
+    assert (try cut("mcp_servers = { bloodbox = { command = 'x' } }")) == .Err(.Shape)
+    for t in [
+        "a", "a =", "a = \n", "= 1", "a = 1 b = 2", "a = 'x", "a = \"x\ny\"", "a = \"\\q\"", "a = \"\\u12\"", "a = \"\\ud800\"", "a = \"\"\"x", "a = '''x''", "[a", "[a]]", "[[a]", "[]", "[a.]", "a. = 1",
+        "a = [1, 2", "a = [1 2]", "a = [,]", "a = { b = 1", "a = { b }", "a = {,}", "a = tru", "a = x", "a = 1 # \u{7}", "a = 1\rb = 2", "{\"a\": 1}", "\u{0}\u{0}",
+        // The same thing twice.
+        "a = 1\na = 2", "[a]\n[a]", "a = 1\n[a]", "[a]\nb = 1\n[a.b]", "a.b = 1\n[a]", "a = {}\n[a.b]", "[[a]]\n[a]", "[a]\n[[a]]", "a = { b = 1, b = 2 }", "[a.b]\n[a]\nb.c = 1", "[[a.b]]\n[a]\nb.c = 1",
+    ] {
+        assert (try add(t, entry())) == .Err(.Broken)
+        assert (try cut(t)) == .Err(.Broken)
+    }
+    assert (try add("a = ${std.text.repeat("[", 100_000)}", entry())) == .Err(.Broken)
+    assert (try add("a = ${std.text.repeat("{ b = ", 100_000)}", entry())) == .Err(.Broken)
+}
+
+test "reads like everyone else" {
+    for (t, says) in [
+        ("a = 1\nb.c = \"x\"\n[d.e]\nf = [1, 'two', [true]]\n[d]\ng = 1.5\n[[h]]\ni = 1\n[[h]]\n[h.j]\nk = 2\n", r#"{"a": 1, "b": {"c": "x"}, "d": {"e": {"f": [1, "two", [true]]}, "g": 1.5}, "h": [{"i": 1}, {"j": {"k": 2}}]}"#)
+        ("a = \"\"\"\nx\r\n  \\\"y\\\\\\\n\n   z\"\"\"\"\n", r#"{"a": "x\n  \"y\\z\""}"#)
+        ("a = '''\n\\x''y''''\nb = \"\"\nc = ''\nd = \"\"\"\"\"\"\n", r#"{"a": "\\x''y'", "b": "", "c": "", "d": ""}"#)
+        (r#"a = "\u00e9\U0001F600\x41\e\t""#, r#"{"a": "é😀A\u001b\t"}"#)
+        ("a = { b.c = 1, b.d = 2, \"e f\" = {}, }\n", r#"{"a": {"b": {"c": 1, "d": 2}, "e f": {}}}"#)
+        ("a = 1979-05-27 07:32:00Z\nb = 07:32:00\nc = 1_000\nd = 0xff\n", r#"{"a": "1979-05-27 07:32:00Z", "b": "07:32:00", "c": 1000, "d": "0xff"}"#)
+        ("a = [ # x\n  1, # y\n\n  2\n  # z\n]\n", r#"{"a": [1, 2]}"#)
+    ] { assert table_json(read(t)?, 0) == parsed(says) }
+}
+
+test "never traps" {
+    let t = "\u{FEFF}# é\r\na.\"b\" = [1, { c = 'x' }, \"\"\"\r\n[y]\\\r\n é\"\"\"]\r\n\r\n[mcp_servers.bloodbox]\r\ncommand = 'C:\\x' # 😀\r\nd = 1979-05-27 07:32:00\r\n[[e.f]]\r\n"
+    let _ = there_and_back(cut(t)?)
+    let z: mcp.json.Json = .Str("z")
+    for i in 0..=t.len() {
+        if !t.is_char_boundary(i) { continue }
+        let head = t[0..i].clone()
+        let tail = t[i..].clone()
+        let _ = try add(head, entry())
+        let _ = try cut(head)
+        let _ = try set(head, "command", z)
+        let _ = try get(tail)
+        for junk in ["\"", "'", "'''", "\"\"\"", "\\", "{", "}", "[", "]", "[[", ",", "=", ".", "#", "\r", "\n", "é", "1", "\u{0}"] {
+            let bad = "$head$junk$tail"
+            if (try cut(bad)) is .Ok(new) {
+                assert (get(new)?) == .None
+                if !mcp.connect.text.blank(new) && (try add(new, entry())) is .Ok(more) { assert (cut(more)?) == new }
+            }
+            if (try set(bad, "command", z)) is .Ok(new) {
+                let .Some(ours) = get(new)? else { assert false; continue }
+                assert ours.get("command") == .Some(z)
+            }
+        }
+    }
+}

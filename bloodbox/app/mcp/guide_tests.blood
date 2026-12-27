@@ -1,0 +1,46 @@
+/// Port of the tests in src/mcp/guide.rs.
+namespace mcp.guide
+
+priv fn text(p: Option<mcp.json.Json>) -> str {
+    let .Some(p) = p else { return "" }
+    if p.get("messages") is .Some(m) && m is .Arr(list) && list.len() == 1 && list[0].at("content", "text") is .Some(t) && t is .Str(s) { s.clone() } else { "" }
+}
+
+test "resources and prompts are whole" {
+    assert resource_list().len() == 7
+    for r in resource_list() {
+        let .Some((tool, _)) = resource("${brand.ID}://${r.path}") else { assert false; return }
+        // Attaching data must not change anything.
+        assert tool.risk == .Look
+    }
+    assert resource("${brand.ID}://nope") is .None
+    let d = mcp.json.Json.Obj([("drive", .Str("D"))])
+    assert text(prompt("free_up_space", .Some(d))).contains("drive D.")
+    assert text(prompt("free_up_space", .None)).contains("fullest drive")
+    for p in prompt_list() {
+        let t = text(prompt(p.name, .None))
+        assert t != "" && !t.contains("{}")
+    }
+    assert prompt("nope", .None) is .None
+    // Every tool the texts send an AI to exists.
+    let words: u64 = 0
+    let w: str = ""
+    for b in mcp.bytes("${instructions()} ") {
+        if (b >= 'a' && b <= 'z') || b == '_' {
+            w.push_byte(b)
+            continue
+        }
+        if w.contains("_") && w != "waiting_for_user" {
+            words += 1
+            assert mcp.tools.find(w) is .Some(_)
+        }
+        w = ""
+    }
+    assert words == 3
+}
+
+test "the icon is a small png" {
+    let i = icon()
+    assert i.starts_with("data:image/png;base64,iVBOR") && i.len() < 20_000
+    assert mcp.base64.decode(mcp.ICON) is .Some(_)
+}

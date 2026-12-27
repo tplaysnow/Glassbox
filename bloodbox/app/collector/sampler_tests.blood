@@ -1,0 +1,185 @@
+namespace collector
+
+test "live keeps a short history" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let live = Sampler.idle(os.Waker.none())
+        assert live.latest() is .None && live.loads().0.is_empty() && live.cpu_past().len() == 0
+        for i in 0u32..100 {
+            let s = tasks.sample([(8, 0, "a.exe", 1), (9, 0, "b.exe", 1)])
+            s.cpu_total = i.to_f32()
+            s.procs[0].cpu = if i == 99 { 50.0 } else { 5.0 }
+            live.publish(move s)
+        }
+        let loads = live.loads().0
+        assert loads.len() == RECENT && loads[0].cpu == 10.0 && loads[89].cpu == 99.0
+        let past = live.cpu_past().get(8)?
+        assert past.peak == 50.0 && std.f32.abs(past.avg - 5.5) < 0.01
+        // The PID went to another process, and 9 exited: neither keeps the old history.
+        let s = tasks.sample([(8, 0, "c.exe", 7)])
+        s.procs[0].cpu = 1.0
+        live.publish(move s)
+        assert live.cpu_past().len() == 1 && live.cpu_past().get(8)? == CpuPast { avg: 1.0, peak: 1.0 }
+        let .Some((snap, age)) = live.latest() else { assert false; return }
+        assert snap.procs[0].name == "c.exe" && age < 5.0
+    } }
+}
+
+test "a ui that was away gets every sample, in order, and one it gave back is as good as new" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let live = Sampler.idle(os.Waker.none())
+        assert live.take().snapshot is .None
+        live.publish(tasks.sample([(8, 0, "a.exe", 1), (9, 8, "b.exe", 2), (10, 8, "c.exe", 3)]))
+        let second = tasks.sample([(8, 0, "a.exe", 1), (10, 8, "c.exe", 3), (9, 8, "new.exe", 4)])
+        second.procs[1].mem = 77
+        live.publish(move second)
+        let .Some(first) = live.take().snapshot else { assert false; return }
+        assert first.id == 1 && first.procs.len() == 3 && first.procs[1].name == "b.exe"
+        let .Some(then) = live.take().snapshot else { assert false; return }
+        assert then.id == 2 && [p.name.clone() for p in then.procs] == ["a.exe", "c.exe", "new.exe"] && then.procs[1].mem == 77
+        assert live.take().snapshot is .None
+        // The next sample goes into the oldest one.
+        live.give_back(move first)
+        let third = tasks.sample([(9, 8, "new.exe", 4), (11, 9, "d.exe", 5)])
+        third.per_core = [1.0, 2.0]
+        third.cpu_brand = "Another CPU"
+        live.publish(move third)
+        let .Some(last) = live.take().snapshot else { assert false; return }
+        let .Some((want, _)) = live.latest() else { assert false; return }
+        assert last.id == 3 && last.cpu_brand == "Another CPU" && last.per_core == [1.0f32, 2.0]
+        assert [p.name.clone() for p in last.procs] == ["new.exe", "d.exe"]
+        for i in 0..2 {
+            let a = last.procs[i]
+            let b = want.procs[i]
+            assert a.pid == b.pid && a.create == b.create && a.exe == b.exe && a.cmd == b.cmd && a.user == b.user && a.ppid == b.ppid
+            assert a.cpu == b.cpu && a.mem == b.mem && a.start_time == b.start_time && a.cpu_time_ms == b.cpu_time_ms
+        }
+    } }
+}
+
+fn keys(pids: [u32]) -> Vec<Key> { [Key { pid: p, create: p.to_i64() * 3 } for p in pids] }
+
+test "processes are found again wherever they moved" {
+    let from: Vec<u32> = []
+    assert trace(keys([1, 2, 3]), keys([1, 2, 3]), mut from) && from.is_empty()
+    assert !trace(keys([1, 2, 3, 4]), keys([1, 3, 4, 9]), mut from) && from == [0u32, 2, 3, NEW]
+    assert !trace(keys([1, 2, 3]), keys([3, 7, 1, 2]), mut from) && from == [2u32, NEW, 0, 1]
+    assert !trace([], keys([5]), mut from) && from == [NEW]
+    // The same PID, another start.
+    assert !trace([Key { pid: 5, create: 1 }], [Key { pid: 5, create: 2 }], mut from) && from == [NEW]
+    let v: Vec<u32> = [10, 20, 30]
+    regroup(mut v, [2, NEW, 0], 0)
+    assert v == [30u32, 0, 10]
+    v = [10, 20, 30, 40]
+    regroup(mut v, [1, 3, NEW, NEW, NEW], 0)
+    assert v == [20u32, 40, 0, 0, 0]
+    regroup(mut v, [], 0)
+    assert v.is_empty()
+}
+
+test "rates come from the real time between samples" {
+    // 8 processors, 2 seconds: one second of processor time is half a core, 6.25 % of the machine.
+    let s = State {}
+    let w = Work { cores: Cores { each: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], total: 12.5 } }
+    w.raws = [Raw { pid: 5, ppid: 1, create: 134_000_000_000_000_000, cpu: 25_000_000, read: 5_000, write: 100, mem: 4096 }, Raw { pid: 6, create: 7 }]
+    w.from = [0, NEW]
+    w.prev = [Prev { cpu: 15_000_000, read: 1_000, write: 200 }]
+    w.fresh = [Identity { name: "new.exe" }]
+    s.latest.procs = [ProcInfo { name: "old.exe" }]
+    apply(mut s, mut w, false, 2.0, (3, 10), 60)
+    let p = s.latest.procs[0]
+    assert p.name == "old.exe" && p.pid == 5 && p.ppid == .Some(1) && p.cpu == 6.25 && p.cores == 0.5 && p.mem == 4096
+    assert p.read_ps == 2000.0 && p.write_ps == 0.0 && p.cpu_time_ms == 2500 && p.start_time == 1_755_526_400
+    let q = s.latest.procs[1]
+    assert q.name == "new.exe" && q.pid == 6 && q.ppid is .None && q.cpu == 0.0 && q.start_time == 0
+    assert s.latest.io_read_ps == 2000.0 && s.latest.logical == 8 && s.latest.cpu_total == 12.5 && s.latest.mem_total == 10
+    // Never more than every core.
+    keep_counters(mut w, true)
+    w.raws[0].cpu += 10_000_000_000
+    w.from = []
+    apply(mut s, mut w, true, 2.0, (3, 10), 62)
+    assert s.latest.procs[0].cpu == 100.0 && s.latest.procs[0].cores == 8.0
+}
+
+test "software layers over one card don't count twice" {
+    let c = [Candidate { luid: 1, head: 7, tail: 7 }, Candidate { luid: 2, head: 7, tail: 7 }, Candidate { luid: 3, head: 8, tail: 7 }]
+    assert !is_single(c, c[0]) && is_single(c, c[2])
+    let n = Networks {}
+    count(mut n, Wire { luid: 3, received: 1_000, sent: 50 })
+    assert n.received == 0 && n.sent == 0
+    count(mut n, Wire { luid: 3, received: 1_500, sent: 40 })
+    // A counter that went back has moved nothing.
+    assert n.received == 500 && n.sent == 0 && n.wires.len() == 1
+}
+
+test "idle time never reads as more than all of it" {
+    assert busy(100.4) == 0.0 && busy(25.0) == 75.0 && busy(0.0) == 100.0
+}
+
+test "accounts every windows has" {
+    assert well_known("S-1-5-18") == .Some("SYSTEM") && well_known("S-1-5-19") == .Some("LOCAL SERVICE") && well_known("S-1-5-20") == .Some("NETWORK SERVICE")
+    assert well_known("S-1-5-90-0-1") == .Some("DWM") && well_known("S-1-5-96-0-0") == .Some("UMFD") && well_known("S-1-5-180") is .None
+}
+
+test "the account list knows who runs this" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some((sid, name)) = own_account() else { assert false; return }
+        assert sid.starts_with("S-1-") && !name.is_empty()
+        let all = list_accounts()
+        assert all.get_view(sid) == .Some(name)
+        let ids = Identities {}
+        assert user_of(mut ids, sid) == name && ids.accounts is .None
+        assert user_of(mut ids, "S-1-5-21-1-2-3-4") == "S-1-5-21-1-2-3-4"
+    } }
+}
+
+/// What the window does with every sample.
+fn reuse(h: Sampler) needs { os.Host } {
+    let news = h.take()
+    if std.mem.take(mut news.snapshot) is .Some(s) { h.give_back(move s) }
+}
+
+test "a running sampler measures, follows its speed, and allocates nothing for a routine sample" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = Sampler.idle(os.Waker.none())
+        let w = warm_up(h)
+        tick(h, mut w)
+        let .Some(s) = h.take().snapshot else { assert false; return }
+        assert s.procs.len() > 8 && s.logical >= 1 && s.per_core.len() == s.logical && s.mem_used > 0 && s.mem_used < s.mem_total
+        assert s.physical is .Some(_) && !s.cpu_brand.is_empty() && s.uptime > 0
+        let me = s.procs[s.find(os.Kernel.current_process_id()) ?? 0]
+        assert me.exe == .Some(os.exe_path()) && me.user is .Some(_) && !me.cmd.is_empty()
+        // Two more, so that every buffer has its size; then look at samples where no process came or went.
+        for _ in 0..2 { tick(h, mut w); reuse(h) }
+        let (quiet, calm): (u64, u64) = (0, 0)
+        for _ in 0..40 {
+            if quiet == 5 { break }
+            let before = std.perf.heap_allocs()
+            tick(h, mut w)
+            let made = std.perf.heap_allocs() - before
+            if w.from.is_empty() { quiet += 1; if made == 0 { calm += 1 } }
+            reuse(h)
+        }
+        std.sys.Stdio.eprintln("$calm of $quiet samples without a new process allocated nothing")
+        assert calm == quiet
+    } }
+}
+
+test "the thread samples when asked, and rests while paused" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = Sampler.start(os.Waker.none())
+        h.set_interval_ms(0)
+        let seen: u64 = 0
+        for _ in 0..200 { if h.latest() is .Some((s, _)) { seen = s.id; break }; os.sleep_ms(50) }
+        assert seen == 1 && h.interval_ms() == 0
+        os.sleep_ms(1200)
+        assert (h.latest() ?? (Snapshot {}, 0.0)).0.id == 1
+        h.refresh_now()
+        os.sleep_ms(600)
+        assert (h.latest() ?? (Snapshot {}, 0.0)).0.id == 2
+        h.set_interval_ms(200)
+        os.sleep_ms(1500)
+        let n = (h.latest() ?? (Snapshot {}, 0.0)).0.id
+        assert n >= 5 && n <= 12
+        h.set_interval_ms(0)
+    } }
+}

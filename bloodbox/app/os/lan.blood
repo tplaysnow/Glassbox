@@ -1,0 +1,40 @@
+/// What LAN discovery needs beyond `Sockets` and `Net`: datagrams, sockets that say on an event when something
+/// happened, and pings that don't wait. Where `std` declares the same function, the parameters have the same shapes.
+namespace os
+
+/// `WSANETWORKEVENTS`: what happened, and the error of each kind (by bit number).
+@derive(Copy)
+@repr(C)
+pub struct NetEvents { pub what: i32 = 0, pub errors: [i32; 10] = [0; 10] }
+
+pub const FD_READ: i32 = 1
+pub const FD_CONNECT: i32 = 0x10
+pub const FD_CLOSE: i32 = 0x20
+pub const FD_CONNECT_BIT: u64 = 4
+
+pub shareable extern service Lan {
+    fn bind(s: u64, to: SockAddr, len: i32) -> i32 = "bind"
+    fn send_to(s: u64, @ptr bytes: [u8], n: i32, flags: i32, to: SockAddr, len: i32) -> i32 = "sendto"
+    fn recv_from(s: u64, @ptr mut into: [u8], n: i32, flags: i32, mut from: SockAddr, mut len: i32) -> i32 = "recvfrom"
+    fn control(s: u64, code: u32, mut input: u32, in_len: u32, output: Option<Ptr>, out_len: u32, mut returned: u32, overlapped: Option<Ptr>, done: Option<Ptr>) -> i32 = "WSAIoctl"
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown"
+    /// Sets `event` whenever one of `what` (`FD_*`) happens, and makes the socket's calls return at once.
+    fn report(s: u64, event: u64, what: i32) -> i32 = "WSAEventSelect"
+    fn reported(s: u64, reset: u64, mut out: NetEvents) -> i32 = "WSAEnumNetworkEvents"
+    /// Pings `to`. Returns at once and sets `event` when the reply is at `reply` (or won't come), ready for `icmp_parse`.
+    fn icmp_start(h: u64, event: u64, apc: Option<Ptr>, context: Option<Ptr>, to: u32, payload: Option<Ptr>, n: u16, options: Option<Ptr>, reply: Option<Ptr>, bytes: u32, ms: u32) -> u32 = "IcmpSendEcho2"
+    fn icmp_parse(reply: Option<Ptr>, bytes: u32) -> u32 = "IcmpParseReplies"
+    fn icmp6_start(h: u64, event: u64, apc: Option<Ptr>, context: Option<Ptr>, from: SockAddr, to: SockAddr, payload: Option<Ptr>, n: u16, options: Option<Ptr>, reply: Option<Ptr>, bytes: u32, ms: u32) -> u32 = "Icmp6SendEcho2"
+    fn icmp6_parse(reply: Option<Ptr>, bytes: u32) -> u32 = "Icmp6ParseReplies"
+    fn wait_any(n: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn message(flags: u32, source: Option<Ptr>, code: u32, language: u32, @ptr mut out: [u16], n: u32, args: Option<Ptr>) -> u32 = "FormatMessageW"
+}
+
+/// The last Winsock error the way Rust words it: "Only one usage of … is normally permitted. (os error 10048)".
+pub fn net_error() -> str needs { Sockets, Lan } {
+    let code = Sockets.last_error()
+    let out: Vec<u16> = Vec.filled(2048, 0u16)
+    // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
+    let _ = Lan.message(0x1200, .None, code.to_u32(), 0, mut out, 2048, .None)
+    "${from_wide(out).trim()} (os error $code)"
+}

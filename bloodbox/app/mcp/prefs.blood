@@ -1,0 +1,88 @@
+/// The user's choices for AI apps, kept in `mcp.ini`. Port of `Prefs` in src/mcp/mod.rs.
+///
+/// GLASSBOX_MCP_DIR=<folder> keeps them (and the key) there. Otherwise they are in our data folder; on the first run
+/// they are taken over from the Rust app, so AI apps that connect by address find the same key.
+namespace mcp
+
+const FILE: str = "mcp.ini"
+
+@derive(Eq, Show)
+pub struct Prefs {
+    pub on: bool = true
+    pub access: Access = .Ask
+    /// What an AI app must send with every message. Only this Windows user can read it.
+    pub key: str = ""
+    /// The port used last (the bridge looks here for a running server).
+    pub port: u16 = PORT
+}
+
+/// None if there is no file, or no usable key in it.
+pub fn Prefs.load() -> Option<Prefs> needs { os.Host } {
+    if os.env("GLASSBOX_MCP_DIR") is .Some(dir) {
+        return Prefs.parse(os.read_text("$dir\\$FILE") ?? "")
+    }
+    if brand.read_data(FILE) is .Some(text) { Prefs.parse(text) } else { .None }
+}
+
+/// Is there a file of our own, not just the Rust app's?
+pub fn Prefs.have_own() -> bool needs { os.Host } {
+    let dir = os.env("GLASSBOX_MCP_DIR") ?? brand.data_dir()
+    os.read_text("$dir\\$FILE") is .Some(_)
+}
+
+/// Our first choices, with a key nobody has seen.
+pub fn Prefs.fresh() -> Prefs needs { os.Host } { Prefs { key: random_hex(24) } }
+
+pub fn Prefs.parse(text: str) -> Option<Prefs> {
+    let p = Prefs {}
+    for line in lines(text) {
+        let .Some((k, value)) = cut(line, '=') else { continue }
+        let v = trim(value)
+        let k = trim(k)
+        if k == "on" { p.on = v != "0" }
+        if k == "access" {
+            p.access = .Ask
+            for a in ACCESSES { if a.word() == v { p.access = a } }
+        }
+        if k == "key" { p.key = v.clone() }
+        if k == "port" {
+            let n = number(v, 65535) ?? 0
+            p.port = if n >= 1024 { n.to_u16() } else { PORT }
+        }
+    }
+    if p.key.len() < 32 { return .None }
+    for b in mcp.bytes(p.key) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None } }
+    .Some(move p)
+}
+
+pub fn Prefs.text(p: Prefs) -> str { "on=${if p.on { "1" } else { "0" }}\naccess=${p.access.word()}\nport=${p.port}\nkey=${p.key}\n" }
+
+/// Whole or not at all: the bridge may be reading it.
+pub fn Prefs.save(p: Prefs) needs { os.Host } {
+    if os.env("GLASSBOX_MCP_DIR") is .Some(dir) {
+        os.make_folders(dir)
+        let _ = os.replace_file("$dir\\$FILE", p.text())
+        return
+    }
+    let _ = brand.write_data(FILE, p.text())
+}
+
+/// A whole number up to `max` the way Rust reads an unsigned one: an optional plus sign, then digits only.
+pub fn number(s: str, max: u64) -> Option<u64> {
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if s.len() == from { return .None }
+    let v: u64 = 0
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+        if v > max { return .None }
+    }
+    .Some(v)
+}
+
+/// GLASSBOX_MCP_PORT=<port> uses only that port (testing).
+pub fn forced_port() -> Option<u16> needs { os.Host } {
+    let .Some(text) = os.env("GLASSBOX_MCP_PORT") else { return .None }
+    if number(trim(text), 65535) is .Some(n) { .Some(n.to_u16()) } else { .None }
+}

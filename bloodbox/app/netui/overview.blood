@@ -1,0 +1,274 @@
+/// Network, Overview: the network this PC is on at a glance. The hero (link, name, addresses), then live cards
+/// (download, upload, latency, devices), then the connection's details, Wi‑Fi and the other adapters in use.
+/// Port of src/netui/overview.rs.
+namespace netui.overview
+
+pub struct State { priv words: Words = Words {} }
+
+pub fn State.new() -> State { State {} }
+
+priv const HERO_H: f32 = 152.0
+priv const CARD_H: f32 = 124.0
+priv const GAP: f32 = 12.0
+priv const PAD: f32 = 18.0
+/// Height of a `netui.widgets.kv` row.
+priv const KV: f32 = 24.0
+priv const OTHER_ROW: f32 = 36.0
+priv const HEAD: f32 = 50.0
+priv const FOOT: f32 = 12.0
+priv const WIFI_BLOCK: f32 = 66.0
+priv const WIFI_OFF_BLOCK: f32 = 112.0
+
+/// What the Interfaces page opens or scrolls to when this page sends the user there: `ui.kept`.
+pub const FOCUS_ADAPTER: str = "net-if-focus"
+pub const FOCUS_WIFI: str = "net-if-wifi"
+
+// ------------------------------------------------------------------ toolbar
+
+/// The right side of the row with the pages.
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let w: f32 = 122.0
+    if v.overview.updated is .None || rect.width() < w + 8.0 { return }
+    refresh(mut st.words, v)
+    let button = gui.rect_at(gui.pos2(rect.right() - w, rect.top() + 2.0), w, rect.height() - 4.0)
+    if glass.pill_button(mut ui, gui.id("net-ov-copy"), button, "Copy details", .Glass, false).clicked {
+        ui.copy_text(summary(v))
+        cx.toast("Network details copied", false)
+    }
+    let room = button.left() - 14.0 - rect.left()
+    if room > 110.0 && !v.overview.adapters.is_empty() {
+        let g = glass.elided(mut ui, st.words.count, room, gui.font(12.5), glass.text2())
+        ui.galley(gui.pos2(button.left() - 14.0 - g.size().x, rect.center().y - g.size().y / 2.0), g)
+    }
+}
+
+// ------------------------------------------------------------------ body
+
+@derive(Copy)
+priv struct Plan {
+    /// Four cards in a row, or two and two.
+    four: bool
+    /// The panels are below each other.
+    stacked: bool
+    /// Width of the left panel.
+    left_w: f32
+    /// The Connection panel has two columns.
+    two_col: bool
+    conn_h: f32
+    side_h: f32
+}
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    refresh(mut st.words, v)
+    let w = rect.width()
+    let four = w >= 956.0
+    let stacked = w < 860.0
+    let cards_h = if four { CARD_H } else { CARD_H * 2.0 + GAP }
+    let top_h = HERO_H + GAP + cards_h + GAP
+    let left_w = if stacked { w } else { std.f32.round((w - GAP) * 0.57) }
+    let right_w = if stacked { w } else { w - GAP - left_w }
+
+    let two_col = left_w - 2.0 * PAD >= 500.0
+    let (n, m) = (st.words.addresses.len(), st.words.config.len())
+    let conn_h = if !is_connected(v) { 180.0 } else if two_col { HEAD + 22.0 + std.num.max(n, m).to_f32() * KV + FOOT } else { HEAD + 22.0 + n.to_f32() * KV + 13.0 + 22.0 + m.to_f32() * KV + FOOT }
+    let side_h = side_height(mut ui, st.words, v, right_w - 2.0 * PAD)
+    let plan = Plan { four, stacked, left_w, two_col, conn_h, side_h }
+
+    let lower = rect.height() - top_h
+    if !stacked && lower >= std.f32.min(std.f32.max(conn_h, side_h), 250.0) { page(mut ui, rect, st.words, v, mut cx, plan, lower); return }
+    // Too short or too narrow: the whole page scrolls, and the panels are as high as they need.
+    lower = if stacked { conn_h + GAP + side_h } else { std.f32.max(conn_h, side_h) }
+    ui.begin_scope(rect)
+    ui.begin_scroll(ui.id().with("net-ov-page"))
+    let (r, _) = ui.allocate(ui.available_width(), top_h + lower, .Hover)
+    page(mut ui, r, st.words, v, mut cx, plan, lower)
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+/// There is a network, and it has been read.
+priv fn is_connected(v: net.NetView) -> bool { v.overview.updated is .Some(_) && v.overview.primary_adapter() is .Some(_) }
+
+priv fn page(mut ui: gui.Ui, r: gui.Rect, w: Words, v: net.NetView, mut cx: pages.Cx, plan: Plan, lower: f32) needs { os.Host, desk.All } {
+    let hero_r = gui.rect_at(r.min, r.width(), HERO_H)
+    hero(mut ui, hero_r, w, v, mut cx)
+    let cards_h = if plan.four { CARD_H } else { CARD_H * 2.0 + GAP }
+    let cards_r = gui.rect_at(gui.pos2(r.left(), hero_r.bottom() + GAP), r.width(), cards_h)
+    cards(mut ui, cards_r, w, v, mut cx, plan.four)
+    let top = cards_r.bottom() + GAP
+    if plan.stacked {
+        let c = gui.rect_at(gui.pos2(r.left(), top), r.width(), plan.conn_h)
+        conn_panel(mut ui, c, w, v, mut cx, plan)
+        side_panel(mut ui, gui.rect_at(gui.pos2(r.left(), c.bottom() + GAP), r.width(), plan.side_h), w, v, mut cx)
+    } else {
+        conn_panel(mut ui, gui.rect_at(gui.pos2(r.left(), top), plan.left_w, lower), w, v, mut cx, plan)
+        side_panel(mut ui, gui.ltrb(r.left() + plan.left_w + GAP, top, r.right(), top + lower), w, v, mut cx)
+    }
+}
+
+// ------------------------------------------------------------------ the panels below
+
+/// A panel with a title, and a quiet line at its right. Returns where its content goes.
+priv fn panel_frame(mut ui: gui.Ui, r: gui.Rect, title: str, sub: str) -> gui.Rect {
+    netui.widgets.panel(mut ui, r)
+    let t = ui.text(gui.pos2(r.left() + PAD, r.top() + 16.0), .LeftTop, title, gui.font_sb(15.0), glass.TEXT)
+    if !sub.is_empty() {
+        let g = glass.elided(mut ui, sub, r.right() - PAD - t.right() - 20.0, gui.font(12.0), glass.text3())
+        ui.galley(gui.pos2(r.right() - PAD - g.size().x, t.center().y - g.size().y / 2.0), g)
+    }
+    gui.ltrb(r.left() + PAD, r.top() + HEAD, r.right() - PAD, r.bottom() - FOOT)
+}
+
+/// Starts content `h` high in `r`, which scrolls if `r` is lower than that. Returns where the content goes, and
+/// whether it scrolls: `end_scrolled` wants to know.
+priv fn begin_scrolled(mut ui: gui.Ui, r: gui.Rect, name: str, h: f32) -> (gui.Rect, bool) {
+    ui.begin_scope(r)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    if !(h > r.height() + 0.5) { return (gui.rect_at(r.min, r.width(), h), false) }
+    ui.begin_scroll(ui.id().with(name))
+    let (content, _) = ui.allocate(r.width(), h, .Hover)
+    (content, true)
+}
+
+priv fn end_scrolled(mut ui: gui.Ui, scrolls: bool) {
+    if scrolls { let _ = ui.end_scroll() }
+    let _ = ui.end_scope()
+}
+
+priv fn conn_panel(mut ui: gui.Ui, r: gui.Rect, w: Words, v: net.NetView, mut cx: pages.Cx, plan: Plan) {
+    let known = v.overview.updated is .Some(_)
+    let name: view str = if known && v.overview.primary_adapter() is .Some(a) { a.name } else { "" }
+    let content = panel_frame(mut ui, r, "Connection", name)
+    if !known { return }
+    if !is_connected(v) {
+        netui.widgets.empty_state(mut ui, content, "No active connection", "Details about your network appear here once an adapter is connected.")
+        return
+    }
+    let copied: Option<Copied> = .None
+    let (c, scrolls) = begin_scrolled(mut ui, content, "ov-conn", plan.conn_h - HEAD - FOOT)
+    if plan.two_col {
+        let cw = (c.width() - 40.0) / 2.0
+        kv_column(mut ui, gui.rect_at(c.min, cw, c.height()), "Addresses", w.addresses, mut copied)
+        kv_column(mut ui, gui.rect_at(gui.pos2(c.left() + cw + 40.0, c.top()), cw, c.height()), "Configuration", w.config, mut copied)
+        let x = c.left() + cw + 20.0
+        let bottom = c.top() + 22.0 + std.num.max(w.addresses.len(), w.config.len()).to_f32() * KV - 4.0
+        ui.segment(gui.pos2(x, c.top() + 4.0), gui.pos2(x, bottom), gui.stroke(1.0, glass.white(14)))
+    } else {
+        let h = 22.0 + w.addresses.len().to_f32() * KV
+        kv_column(mut ui, gui.rect_at(c.min, c.width(), h), "Addresses", w.addresses, mut copied)
+        let y = c.top() + h + 6.5
+        ui.segment(gui.pos2(c.left(), y), gui.pos2(c.right(), y), gui.stroke(1.0, glass.white(18)))
+        kv_column(mut ui, gui.ltrb(c.left(), c.top() + h + 13.0, c.right(), c.bottom()), "Configuration", w.config, mut copied)
+    }
+    end_scrolled(mut ui, scrolls)
+    copy(mut ui, mut cx, copied)
+}
+
+/// What Windows has to say about the Wi‑Fi connection, or "".
+priv fn wifi_note(s: net.WifiStatus) -> view str { if s.connected && s.note is .Some(n) { n } else { "" } }
+
+priv fn side_height(mut ui: gui.Ui, w: Words, v: net.NetView, width: f32) -> f32 {
+    let rows = w.others.len().to_f32() * OTHER_ROW
+    let .Some(s) = v.overview.wifi else { return HEAD + 0.0 + std.f32.max(rows, 70.0) + FOOT }
+    if v.overview.updated is .None { return HEAD + 0.0 + std.f32.max(rows, 70.0) + FOOT }
+    let wifi: f32 = WIFI_OFF_BLOCK
+    if s.connected {
+        let note: f32 = if wifi_note(s).is_empty() { 0.0 } else { wrap(mut ui, wifi_note(s), width, gui.font(11.5), glass.text3(), 4).size().y + 10.0 }
+        wifi = WIFI_BLOCK + w.wifi.len().to_f32() * KV + note
+    }
+    HEAD + wifi + (if w.others.is_empty() { 0.0 } else { 36.0 + rows }) + FOOT
+}
+
+/// Wi‑Fi if this PC has it, and the other adapters in use.
+priv fn side_panel(mut ui: gui.Ui, r: gui.Rect, w: Words, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let known = v.overview.updated is .Some(_)
+    let has_wifi = known && v.overview.wifi is .Some(_)
+    let sub: view str = if known { w.side } else { "" }
+    let content = panel_frame(mut ui, r, if has_wifi { "Wi‑Fi" } else { "Other connections" }, sub)
+    if !known { return }
+    let copied: Option<Copied> = .None
+    let nearby = false
+    let chosen: Option<u32> = .None
+    let height = side_height(mut ui, w, v, content.width())
+    let (c, scrolls) = begin_scrolled(mut ui, content, "ov-side", height - HEAD - FOOT)
+    let y = c.top()
+    if v.overview.wifi is .Some(s) {
+        if s.connected {
+            wifi_signal(mut ui, gui.pos2(c.left(), y), c.width(), w, s)
+            y += WIFI_BLOCK
+            let rows_h = w.wifi.len().to_f32() * KV
+            kv_column(mut ui, gui.rect_at(gui.pos2(c.left(), y), c.width(), rows_h), "", w.wifi, mut copied)
+            y += rows_h
+            if !wifi_note(s).is_empty() {
+                let g = wrap(mut ui, wifi_note(s), c.width(), gui.font(11.5), glass.text3(), 4)
+                ui.galley(gui.pos2(c.left(), y + 6.0), g)
+                y += g.size().y + 10.0
+            }
+        } else {
+            let _ = ui.text(gui.pos2(c.left(), y + 2.0), .LeftTop, "Wi‑Fi is on but not connected", gui.font_sb(14.0), glass.TEXT)
+            let wired = v.overview.primary_adapter() is .Some(a) && a.kind != .WiFi
+            let g = wrap(mut ui, if wired { "Your wired connection carries the traffic. You can still see what's around." } else { "Join a network from the Windows quick settings." }, c.width(), gui.font(12.0), glass.text3(), 2)
+            ui.galley(gui.pos2(c.left(), y + 25.0), g)
+            let button = gui.rect_at(gui.pos2(c.left(), y + 66.0), std.f32.min(170.0, c.width()), 30.0)
+            nearby = glass.pill_button(mut ui, gui.id("ov-nearby"), button, "See nearby networks", .Accent, false).clicked
+            y += WIFI_OFF_BLOCK
+        }
+        if !w.others.is_empty() {
+            ui.segment(gui.pos2(c.left(), y + 6.0), gui.pos2(c.right(), y + 6.0), gui.stroke(1.0, glass.white(18)))
+            let _ = glass.caps(mut ui, gui.pos2(c.left(), y + 17.0), "Other connections", glass.text2())
+            y += 36.0
+        }
+    } else if w.others.is_empty() { netui.widgets.empty_state(mut ui, gui.rect_at(c.min, c.width(), 70.0), "No other active connections", "") }
+    for i in 0..w.others.len() {
+        if other_row(mut ui, gui.rect_at(gui.pos2(c.left() - 8.0, y), c.width() + 16.0, OTHER_ROW), w.others[i], i) { chosen = .Some(w.others[i].index) }
+        y += OTHER_ROW
+    }
+    end_scrolled(mut ui, scrolls)
+    if nearby { show_nearby(mut ui, mut cx) }
+    if chosen is .Some(index) {
+        ui.keep(gui.id(FOCUS_ADAPTER), index.to_f64())
+        cx.to_net = .Some(.Interfaces)
+    }
+    copy(mut ui, mut cx, copied)
+}
+
+/// Goes to the networks around this PC and looks for them.
+priv fn show_nearby(mut ui: gui.Ui, mut cx: pages.Cx) needs { desk.Net } {
+    ui.keep(gui.id(FOCUS_WIFI), 1.0)
+    desk.Net.wifi_scan()
+    cx.to_net = .Some(.Interfaces)
+}
+
+/// Bars, the signal's quality in percent and in a word, then its strength and the band.
+priv fn wifi_signal(mut ui: gui.Ui, at: gui.Pos2, w: f32, words: Words, s: net.WifiStatus) {
+    let (word, color) = quality_label(s.signal)
+    let bars = gui.rect_at(at.add(2.0, 6.0), 32.0, 32.0)
+    signal_bars(mut ui, bars, s.signal, color)
+    let r = glass.big_value(mut ui, gui.pos2(bars.right() + 16.0, at.y + 2.0), words.signal, "%", 26.0)
+    let x = r.right() + 14.0
+    let _ = ui.text(gui.pos2(x, r.top() + 4.0), .LeftTop, word, gui.font_sb(13.0), glass.lerp_color(color, gui.WHITE, 0.3))
+    if words.signal_bits.is_empty() { return }
+    let g = glass.elided(mut ui, words.signal_bits, std.f32.max(at.x + w - x, 20.0), gui.font(12.0), glass.text3())
+    ui.galley(gui.pos2(x, r.top() + 22.0), g)
+}
+
+/// An adapter in "Other connections". True when it is clicked.
+priv fn other_row(mut ui: gui.Ui, r: gui.Rect, a: Other, i: u64) -> bool {
+    let resp = ui.interact(r, gui.id("ov-other").with_n(i), .Click)
+    if resp.hovered {
+        netui.widgets.row_hover(mut ui, r)
+        ui.set_cursor(.PointingHand)
+    }
+    let cy = r.center().y
+    badge(mut ui, gui.pos2(r.left() + 8.0 + 13.0, cy), 26.0, a.kind, true)
+    let x = r.left() + 8.0 + 26.0 + 12.0
+    let ip = ui.line_of(a.ip, gui.font(12.5), glass.text2())
+    let ip_w = ip.size().x
+    ui.galley(gui.pos2(r.right() - 8.0 - ip_w, cy - ip.size().y / 2.0), ip)
+    let name_w = std.f32.max(r.right() - 8.0 - ip_w - 16.0 - x, 30.0)
+    let g = glass.elided(mut ui, a.name, name_w, gui.font(13.0), glass.TEXT)
+    ui.galley(gui.pos2(x, cy - g.size().y + 1.0), g)
+    let g = glass.elided(mut ui, a.sub, name_w, gui.font(11.0), glass.text3())
+    ui.galley(gui.pos2(x, cy + 1.0), g)
+    resp.clicked
+}

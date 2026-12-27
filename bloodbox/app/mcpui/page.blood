@@ -1,0 +1,403 @@
+/// The AI page: the hero with the switch, what AI apps may do, and where the two lists go. Port of src/mcpui/page.rs.
+///
+/// From 900 px the hero sits above two columns (what AI apps may do and the apps on the left, the activity on the
+/// right) and each list scrolls in its own panel. Narrower, everything is one column that scrolls as a whole.
+namespace mcpui.page
+
+priv const WIDE: f32 = 900.0
+priv const HERO_H: f32 = 104.0
+priv const ORB: f32 = 64.0
+/// An app counts as at work until this long after its last call (like the light on the tab), in ns.
+priv const BUSY: u64 = 2_500_000_000
+priv const GAP: f32 = mcpui.widgets.GAP
+priv const PAD: f32 = mcpui.widgets.PAD
+
+pub struct State {
+    pub connect: mcpui.connect.State = mcpui.connect.State {}
+    log: mcpui.activity.State = mcpui.activity.State {}
+    settle: Settle = Settle {}
+    // Made again in every frame, in the same memory.
+    says: Words = Words {}
+    may: AccessPlan = AccessPlan {}
+    text: str = ""
+}
+
+/// Clicks on things that change what is under the pointer: a chip goes away and the next one takes its place,
+/// "Connect" becomes "Disconnect", "New key" asks for a second click. The rest of a double-click, or a key that is
+/// held down, must not hit the new thing.
+@derive(Copy)
+pub struct Settle { at: Option<f64> = .None }
+
+pub fn Settle.takes(mut s: Settle, ui: gui.Ui, resp: gui.Response) -> bool needs { desk.Pc } {
+    if !resp.clicked { return false }
+    let soon = std.f32.clamp(desk.Pc.double_click_secs(), 0.45, 1.0).to_f64()
+    let rest = resp.double_clicked || resp.triple_clicked
+    for e in ui.events { if e is .Key { key: .Space | .Enter, pressed: true, repeat: true, .. } { rest = true } }
+    if s.at is .Some(t) && ui.time - t < soon { rest = true }
+    if !rest { s.at = .Some(ui.time) }
+    !rest
+}
+
+pub fn show(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: mcp.McpView, mut cx: mcpui.Cx) needs { os.Host, desk.Pc } {
+    // Minimized, the window is tiny: laid out for that, everything would glide back into place when it returns.
+    if ui.minimized { return }
+    wake(mut ui, v)
+    if area.width() >= WIDE {
+        let hero_r = gui.rect_at(area.min, area.width(), HERO_H)
+        hero(mut ui, hero_r, mut st.says, mut st.text, v, mut cx)
+        let top = hero_r.bottom() + GAP
+        let left_w = std.f32.round(std.f32.clamp(area.width() * 0.44, 400.0, 620.0))
+        let left = gui.ltrb(area.left(), top, area.left() + left_w, area.bottom())
+        let log = gui.rect(gui.pos2(left.right() + GAP, top), area.max)
+        mcpui.connect.plan(mut ui, left_w, mut st.connect, v, cx)
+        st.may.lay_out(mut ui, left_w, v, mut st.text)
+        let may_h = glide(mut ui, "ai-access-h", st.may.h)
+        if left.height() - may_h - GAP >= st.connect.plan.least() { left_column(mut ui, left, may_h, mut st, v, mut cx) } else {
+            // Too low for both: the column scrolls, and the list is as long as it wants to be.
+            let all = begin_scrolling(mut ui, left, "ai-left", may_h + GAP + st.connect.plan.height())
+            left_column(mut ui, all, may_h, mut st, v, mut cx)
+            end_scrolling(mut ui)
+        }
+        mcpui.activity.show(mut ui, log, true, mut st.log, v, mut cx)
+    } else {
+        let w = area.width()
+        mcpui.connect.plan(mut ui, w, mut st.connect, v, cx)
+        st.may.lay_out(mut ui, w, v, mut st.text)
+        let may_h = glide(mut ui, "ai-access-h", st.may.h)
+        let list_h = glide(mut ui, "ai-connect-h", st.connect.plan.height())
+        let log_h = mcpui.activity.height(v)
+        let total = HERO_H + GAP + may_h + GAP + list_h + GAP + log_h
+        let r = begin_scrolling(mut ui, area, "ai-page", std.f32.max(total, area.height()))
+        hero(mut ui, gui.rect_at(r.min, w, HERO_H), mut st.says, mut st.text, v, mut cx)
+        let top = r.top() + HERO_H + GAP
+        left_column(mut ui, gui.rect_at(gui.pos2(r.left(), top), w, may_h + GAP + list_h), may_h, mut st, v, mut cx)
+        let log = gui.ltrb(r.left(), top + may_h + GAP + list_h + GAP, r.left() + w, r.bottom())
+        mcpui.activity.show(mut ui, log, false, mut st.log, v, mut cx)
+        end_scrolling(mut ui)
+    }
+}
+
+priv fn left_column(mut ui: gui.Ui, r: gui.Rect, may_h: f32, mut st: State, v: mcp.McpView, mut cx: mcpui.Cx) needs { os.Host, desk.Pc } {
+    let upper = gui.rect_at(r.min, r.width(), may_h)
+    access(mut ui, upper, mut st, v, mut cx)
+    mcpui.connect.show(mut ui, gui.rect(gui.pos2(r.left(), upper.bottom() + GAP), r.max), mut st.connect, mut st.settle, mut cx)
+}
+
+/// A vertical scroll area over `r` with content `h` high. Returns where the content goes.
+priv fn begin_scrolling(mut ui: gui.Ui, r: gui.Rect, id: str, h: f32) -> gui.Rect {
+    ui.begin_scope(r)
+    ui.begin_scroll(ui.id().with(id))
+    let (all, _) = ui.allocate(ui.available_width(), h, .Hover)
+    all
+}
+
+priv fn end_scrolling(mut ui: gui.Ui) {
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+/// A height that glides to its new value, so the panels below it do, too.
+priv fn glide(mut ui: gui.Ui, id: str, h: f32) -> f32 { ui.animate_value(gui.id(id), h, 0.18) }
+
+/// Nanoseconds since `t`.
+priv fn since(t: os.Instant) -> u64 needs { os.Host } { os.now().ns.saturating_sub(t.ns) }
+
+/// Times pass and lights go out without anything else happening: when to paint the page again.
+priv fn wake(mut ui: gui.Ui, v: mcp.McpView) needs { os.Host } {
+    if v.running == 0 && v.last_call is .Some(t) {
+        let gone = since(t)
+        if gone <= BUSY { ui.request_repaint_after((BUSY - gone).to_f64() / 1.0e9 + 0.020) }
+    }
+    let newest: Option<u64> = if v.log.len() > 0 { .Some(os.unix_now().saturating_sub(v.log[0].at)) } else { .None }
+    if v.clients.len() > 0 {
+        let c = mcpui.widgets.secs_since(v.clients[0].last)
+        newest = .Some(if newest is .Some(age) { std.num.min(age, c) } else { c })
+    }
+    // A bit over a second: at the usual refresh speed the samples paint the page anyway.
+    if newest is .Some(age) { ui.request_repaint_after(if age < 60 { 1.05 } else { 30.0 }) }
+}
+
+// ------------------------------------------------------------------ hero
+
+/// Which app is at work: one of its calls is running or has just ended.
+priv fn at_work(v: mcp.McpView) -> bool needs { os.Host } {
+    let now = v.running > 0 || (v.last_call is .Some(t) && since(t) < BUSY)
+    now && v.status is .On { .. } && v.clients.len() > 0
+}
+
+/// What the hero says.
+struct Words { status: str = "", color: gui.Color = mcpui.widgets.NEUTRAL, title: str = "", line: str = "" }
+
+fn Words.tell(mut w: Words, v: mcp.McpView) needs { os.Host } {
+    w.status.clear()
+    w.title.clear()
+    w.line.clear()
+    let serving = v.status is .On { .. } || v.status is .Starting
+    if serving {
+        w.title.push("Your AI can use ")
+        w.title.push(brand.NAME)
+        match v.access {
+            .Look => w.line.push("It can look at everything here, but it can’t change anything.")
+            .Ask => w.line.push("It sees what you see here, and asks you before it changes your PC.")
+            .Full => if v.asks_anyway() {
+                w.line.push("It can do everything you can do here. ")
+                w.line.push(brand.NAME)
+                w.line.push(" runs as administrator, so it still asks.")
+            } else { w.line.push("It can do everything you can do here, without asking.") }
+        }
+    }
+    match v.status {
+        .On { .. } => {
+            w.color = glass.GREEN
+            if at_work(v) {
+                w.status.push(v.clients[0].name)
+                w.status.push(" is at work")
+            } else { w.status.push("On") }
+        }
+        .Starting => {
+            w.color = mcpui.widgets.NEUTRAL
+            w.status.push("Starting…")
+        }
+        .Elsewhere => {
+            w.color = glass.ORANGE
+            w.status.push("On in another window")
+            w.title.push("Another ")
+            w.title.push(brand.NAME)
+            w.title.push(" is serving your AI")
+            w.line.push("This window takes over when you close the other one.")
+        }
+        .Failed(why) => {
+            w.color = glass.RED
+            w.status.push("Couldn’t start")
+            w.title.push("AI apps can’t connect right now")
+            let end = why.len()
+            while end > 0 && why.byte(end - 1) == '.' { end -= 1 }
+            w.line.push(why[0..end])
+            w.line.push(". ")
+            w.line.push(brand.NAME)
+            w.line.push(" keeps trying.")
+        }
+        .Off => {
+            w.color = mcpui.widgets.NEUTRAL
+            w.status.push("Off")
+            w.title.push("AI access is off")
+            w.line.push("AI apps can’t see or do anything here.")
+        }
+    }
+}
+
+/// A spring between 0 and 1.
+priv fn lamp(mut ui: gui.Ui, id: str, on: bool) -> f32 {
+    let (x, _) = glass.spring(mut ui, gui.id(id), if on { 1.0 } else { 0.0 })
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+priv fn hero(mut ui: gui.Ui, r: gui.Rect, mut w: Words, mut port_text: str, v: mcp.McpView, mut cx: mcpui.Cx) needs { os.Host } {
+    w.tell(v)
+    let lit = lamp(mut ui, "ai-lit", v.status is .On { .. } || v.status is .Starting)
+    let busy = lamp(mut ui, "ai-busy", at_work(v))
+    let orb_c = gui.pos2(r.left() + 22.0 + ORB / 2.0, r.center().y)
+
+    // Lit from inside by the orb, or by the colour of what is wrong.
+    let wrong = v.status is .Elsewhere || v.status is .Failed(_)
+    let tint = if wrong { w.color } else { mcpui.ACCENT }
+    let glow = if wrong { 0.5 } else { lit * (0.7 + 0.5 * busy) }
+    glass.material(mut ui, r, netui.widgets.RADIUS, glass.Mat {
+        edge_tint: .Some((tint, 0.38 * glow)), band_strength: 1.0 + 0.25 * glow
+        spill: .Some((orb_c, glass.rgba(tint, (58.0 * glow).to_u8()), std.f32.min(r.width(), 900.0) * 0.8))
+    })
+    mcpui.widgets.orb(mut ui, orb_c, ORB, lit, busy)
+
+    let sw = gui.rect_around(gui.pos2(r.right() - 24.0 - 34.0, r.center().y), 68.0, 36.0)
+    if mcpui.widgets.switch(mut ui, gui.id("ai-on"), sw, v.on) {
+        cx.hub.set_on(!v.on)
+        ui.request_repaint()
+    }
+
+    let here = "Only on this PC"
+    let chips_w = mcpui.widgets.quiet_chip_w(mut ui, here)
+    let ported = v.status is .On { .. }
+    if v.status is .On { port } {
+        port_text.clear()
+        port_text.push("Port ")
+        std.text.push_u64(mut port_text, port.to_u64())
+        chips_w += mcpui.widgets.quiet_chip_w(mut ui, port_text)
+        chips_w += 6.0
+    }
+    let chips_l = sw.left() - 22.0 - chips_w
+    let first = mcpui.widgets.quiet_chip(mut ui, gui.pos2(chips_l, r.center().y), here)
+    if ported { let _ = mcpui.widgets.quiet_chip(mut ui, gui.pos2(first.right() + 6.0, r.center().y), port_text) }
+
+    // Three lines beside the orb. The chips are level with the title, so only the title has to end before them.
+    let x = orb_c.x + ORB / 2.0 + 20.0
+    let room = sw.left() - 22.0 - x
+    let sc = if w.color == mcpui.widgets.NEUTRAL { glass.text2() } else { glass.lerp_color(w.color, gui.WHITE, 0.35) }
+    let status = glass.elided(mut ui, w.status, room - 14.0, gui.font_sb(12.5), sc)
+    let title = glass.elided(mut ui, w.title, chips_l - 14.0 - x, gui.font_sb(22.0), glass.TEXT)
+    let line = glass.wrapped(mut ui, w.line, room, gui.font(12.5), glass.text2(), 2)
+    let (hs, ht, hl) = (status.size().y, title.size().y, line.size().y)
+    let top = r.center().y - (hs + ht + hl + 3.0) / 2.0
+    mcpui.widgets.dot(mut ui, gui.pos2(x + 4.0, top + hs / 2.0 + 0.5), w.color)
+    ui.galley(gui.pos2(x + 14.0, top), status)
+    ui.galley(gui.pos2(x - 1.0, top + hs + 1.0), title)
+    let lr = gui.rect_at(gui.pos2(x, top + hs + ht + 3.0), line.size().x, line.size().y)
+    ui.galley(lr.min, line)
+    mcpui.widgets.full_on_hover(mut ui, lr, gui.id("ai-hero-line"), line, w.line)
+}
+
+// ------------------------------------------------------------------ what AI apps may do
+
+priv fn about(a: mcp.Access) -> str {
+    match a {
+        .Look => "AI apps can read what ${brand.NAME} shows. They can’t change anything, not even the page you’re on."
+        .Ask => "Reading is free. Before ending a process, deleting files or opening something, ${brand.NAME} asks you."
+        .Full => "Everything you can do here, without asking. For AI apps you trust to act on their own."
+    }
+}
+
+priv const TILE: f32 = 34.0
+priv const SEG_TOP: f32 = 44.0
+priv const SEG_H: f32 = 31.0
+priv const CHIP_H: f32 = 25.0
+
+/// The panel's content, laid out for its width.
+struct AccessPlan {
+    text: gui.Galley = gui.Galley { rect: gui.ZERO_RECT }
+    admin: Option<gui.Galley> = .None
+    /// The chips of what was always allowed, relative to the panel.
+    chips: Vec<gui.Rect> = []
+    /// Bottom of the description.
+    mid: f32 = 0.0
+    h: f32 = 0.0
+    widths: Vec<f32> = []
+    rows: Vec<mcpui.activity.Run> = []
+    /// What the panel says for `told`.
+    about: str = ""
+    told: Option<mcp.Access> = .None
+    as_admin: str = ""
+    caption: str = ""
+}
+
+priv fn AccessPlan.lay_out(mut a: AccessPlan, mut ui: gui.Ui, w: f32, v: mcp.McpView, mut text: str) {
+    let most = w - 2.0 * PAD
+    let text_w = most - TILE - 13.0
+    if a.told != .Some(v.access) {
+        a.about = about(v.access)
+        a.told = .Some(v.access)
+    }
+    a.text = glass.wrapped(mut ui, a.about, text_w, gui.font(12.5), glass.text2(), 4)
+    a.admin = .None
+    let text_h = a.text.size().y
+    if v.asks_anyway() {
+        if a.as_admin.is_empty() { a.as_admin = "${brand.NAME} runs as administrator, so it asks you anyway." }
+        let g = glass.wrapped(mut ui, a.as_admin, text_w - 18.0, gui.font(12.5), mcpui.widgets.CARE_TEXT, 3)
+        a.admin = .Some(g)
+        text_h += g.size().y + 4.0
+    }
+    a.mid = SEG_TOP + SEG_H + 12.0 + std.f32.max(text_h, TILE)
+    a.h = a.mid + 15.0
+    a.chips.clear()
+    if v.grants.is_empty() { return }
+    if a.caption.is_empty() { a.caption = std.text.upper("Allowed until you close ${brand.NAME}") }
+    a.widths.clear()
+    for g in v.grants {
+        say_grant(mut text, g)
+        a.widths.push(std.f32.min(mcpui.widgets.width(mut ui, text, gui.font_sb(12.0)) + 12.0 + 26.0, most))
+    }
+    let y = a.mid + 12.0 + 13.0 + 7.0
+    mcpui.activity.flow(mut a.rows, a.widths, most, 6.0)
+    for row in a.rows {
+        let x = PAD
+        for i in row.from..row.to {
+            a.chips.push(gui.rect_at(gui.pos2(x, y), a.widths[i], CHIP_H))
+            x += a.widths[i] + 6.0
+        }
+        y += CHIP_H + 6.0
+    }
+    a.h = y - 6.0 + 15.0
+}
+
+/// Makes `s` "Claude Code: End a process".
+priv fn say_grant(mut s: str, g: mcp.Grant) {
+    s.clear()
+    s.push(g.client)
+    s.push(": ")
+    s.push(g.what)
+}
+
+priv fn access(mut ui: gui.Ui, r: gui.Rect, mut st: State, v: mcp.McpView, mut cx: mcpui.Cx) needs { os.Host, desk.Pc } {
+    netui.widgets.panel(mut ui, r)
+    // While the panel's height glides, what doesn't fit yet stays inside.
+    let outside = mcpui.widgets.pen(ui)
+    let clip = ui.clip.intersect(r)
+    let inside = mcpui.widgets.Pen { clip, ..outside }
+    let _ = mcpui.widgets.use_pen(mut ui, inside)
+    let _ = mcpui.widgets.heading(mut ui, r, "What AI apps may do", .None)
+    let _ = mcpui.widgets.use_pen(mut ui, outside)
+
+    let i: u64 = match v.access { .Look => 0, .Ask => 1, .Full => 2 }
+    let seg = gui.rect_at(gui.pos2(r.left() + PAD, r.top() + SEG_TOP), r.width() - 2.0 * PAD, SEG_H)
+    if glass.segmented(mut ui, gui.id("ai-access"), seg, [mcp.Access.Look.label(), mcp.Access.Ask.label(), mcp.Access.Full.label()], mut i) {
+        cx.hub.set_access(mcp.ACCESSES[i])
+        ui.request_repaint()
+    }
+
+    // The description fades in when it changes.
+    let at = ui.animate_value(gui.id("ai-access-at"), i.to_f32(), 0.22)
+    let near = std.f32.clamp(1.0 - std.f32.abs(at - i.to_f32()), 0.0, 1.0)
+    let _ = mcpui.widgets.use_pen(mut ui, inside)
+    ui.multiply_opacity(near * near)
+    let top = seg.bottom() + 12.0
+    let mid = r.top() + st.may.mid
+    let t = gui.rect_at(gui.pos2(seg.left(), top + std.f32.max((mid - top - TILE) / 2.0, 0.0)), TILE, TILE)
+    match v.access {
+        .Look => mcpui.widgets.tile(mut ui, t, glass.BLUE, .Eye)
+        .Ask => mcpui.widgets.tile(mut ui, t, mcpui.ACCENT, .Bubble)
+        .Full => mcpui.widgets.tile(mut ui, t, glass.ORANGE, .Bolt)
+    }
+    let x = t.right() + 13.0
+    let (text, admin) = (st.may.text, st.may.admin)
+    let text_h = text.size().y + (if admin is .Some(a) { a.size().y + 4.0 } else { 0.0 })
+    let y = (top + mid - text_h) / 2.0
+    ui.galley(gui.pos2(x, y), text)
+    if admin is .Some(a) {
+        let below = y + text.size().y + 4.0
+        mcpui.widgets.warning(mut ui, gui.pos2(x + 6.0, below + 8.5), 6.0, mcpui.widgets.CARE_TEXT)
+        ui.galley(gui.pos2(x + 18.0, below), a)
+    }
+
+    let _ = mcpui.widgets.use_pen(mut ui, inside)
+    if st.may.chips.len() > 0 {
+        // `glass.caps`, which would make the capitals again in every frame.
+        let g = ui.spaced(st.may.caption, gui.font_sb(10.5), glass.text2(), 1.1)
+        ui.galley(gui.pos2(seg.left(), mid + 12.0), g)
+    }
+    for k in 0..std.num.min(v.grants.len(), st.may.chips.len()) {
+        let g = v.grants[k]
+        let c = st.may.chips[k].translate(r.min.x, r.min.y)
+        let id = gui.id("ai-grant").with(g.client).with(g.what)
+        let x_r = gui.ltrb(c.right() - 28.0, c.top(), c.right(), c.bottom())
+        let _ = mcpui.widgets.use_pen(mut ui, outside)
+        let resp = ui.interact(x_r.intersect(clip), id, .Click)
+        let _ = mcpui.widgets.use_pen(mut ui, inside)
+        let hot = resp.hovered
+        glass.capsule(mut ui, c, if hot { 0.25 } else { 0.0 }, .Some((glass.ORANGE, 0.16)))
+        say_grant(mut st.text, g)
+        let shown = glass.elided(mut ui, st.text, c.width() - 12.0 - 26.0 + 1.0, gui.font_sb(12.0), glass.white(230))
+        let tr = mcpui.widgets.put(mut ui, c.left() + 12.0, c.center().y - 0.5, shown)
+        let _ = mcpui.widgets.use_pen(mut ui, outside)
+        mcpui.widgets.full_on_hover(mut ui, tr, id.with("text"), shown, st.text)
+        let _ = mcpui.widgets.use_pen(mut ui, inside)
+        let xc = gui.pos2(c.right() - 14.5, c.center().y)
+        if hot {
+            ui.disc(xc, 8.0, glass.white(if resp.down { 60 } else { 34 }))
+            ui.set_cursor(.PointingHand)
+        }
+        glass.cross(mut ui, xc, 3.1, gui.stroke(1.4, if hot { glass.TEXT } else { glass.white(170) }))
+        if st.settle.takes(ui, resp) {
+            cx.hub.revoke(g)
+            ui.request_repaint()
+        }
+    }
+    let _ = mcpui.widgets.use_pen(mut ui, outside)
+}

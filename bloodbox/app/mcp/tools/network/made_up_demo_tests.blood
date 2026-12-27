@@ -1,0 +1,4 @@
+/// For tests: what the made-up network of the demo looks like `t` seconds in.
+namespace demo
+
+pub fn network_at(t: f64) -> net.NetView needs { os.Host } { NetSim {}.view_at(t, os.now()) }

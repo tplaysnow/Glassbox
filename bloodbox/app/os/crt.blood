@@ -1,0 +1,13 @@
+/// Mathematics from Windows' C runtime, which is what the Rust app calls. Where numbers vary, the last bit has to be the
+/// one it gets there: `std.f32` is off by a unit or two, and `std.f64` rounded to an `f32` by one for 1 angle in 800.
+///
+/// For fixed angles (`priv const`) the `f64` way is right as it is: LLVM works them out like that for Rust, or C gives the
+/// same. `tools\angles.py` has checked them all; the two exceptions are marked where they are.
+namespace os
+
+pub shareable extern service Crt {
+    fn sinf(x: f32) -> f32 = "sinf"
+    fn cosf(x: f32) -> f32 = "cosf"
+    fn powf(x: f32, y: f32) -> f32 = "powf"
+    fn expf(x: f32) -> f32 = "expf"
+}

@@ -1,0 +1,53 @@
+/// The Network tab: the switch between its pages, and the page on screen. Port of src/netui/mod.rs.
+///
+/// Each page has `State`, `toolbar` for the right side of the row with the switch, and `body` for the rest.
+namespace netui
+
+pub struct State {
+    pub page: net.Page = .Overview
+    pub overview: netui.overview.State
+    pub devices: netui.devices.State
+    pub conns: netui.conns.State
+    pub interfaces: netui.interfaces.State
+}
+
+/// GLASSBOX_NETPAGE opens a page directly.
+pub fn State.new() -> State needs { os.Host } {
+    let page: net.Page = .Overview
+    if os.env("GLASSBOX_NETPAGE") is .Some(v) {
+        for p in net.PAGES { if p.label().lower() == v.trim().lower() { page = p } }
+    }
+    State { page, overview: netui.overview.State.new(), devices: netui.devices.State.new(), conns: netui.conns.State.new(), interfaces: netui.interfaces.State.new() }
+}
+
+/// This page shows processes: fill `cx.procs` first.
+pub fn State.needs_procs(st: State) -> bool { st.page == .Connections }
+
+/// Paints the tab into `area`: everything below the title bar, inside the window's padding.
+pub fn show(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let at = pages.places(area, std.f32.clamp(area.width() * 0.42, 360.0, 460.0))
+    let i = st.page.index()
+    if glass.segmented(mut ui, gui.id("net-page"), at.seg, ["Overview", "Devices", "Connections", "Interfaces"], mut i) { st.page = net.PAGES[i] }
+    match st.page {
+        .Overview => {
+            netui.overview.toolbar(mut ui, at.right, mut st.overview, v, mut cx)
+            netui.overview.body(mut ui, at.body, mut st.overview, v, mut cx)
+        }
+        .Devices => {
+            netui.devices.toolbar(mut ui, at.right, mut st.devices, v, mut cx)
+            netui.devices.body(mut ui, at.body, mut st.devices, v, mut cx)
+        }
+        .Connections => {
+            netui.conns.toolbar(mut ui, at.right, mut st.conns, v, mut cx)
+            netui.conns.body(mut ui, at.body, mut st.conns, v, mut cx)
+        }
+        .Interfaces => {
+            netui.interfaces.toolbar(mut ui, at.right, mut st.interfaces, v, mut cx)
+            netui.interfaces.body(mut ui, at.body, mut st.interfaces, v, mut cx)
+        }
+    }
+    if std.mem.take(mut cx.to_net) is .Some(p) {
+        st.page = p
+        ui.request_repaint()
+    }
+}

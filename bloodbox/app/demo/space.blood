@@ -1,0 +1,114 @@
+/// The made-up folders and files, as an analysis would report them. `src/lab/stor.rs` has the same in Rust: change both.
+namespace demo
+
+const CATEGORIES: u64 = 12
+
+priv fn number(s: Option<view str>) -> u64 {
+    if s is .Some(v) { std.num.parse_u64(v) ?? 0 } else { 0 }
+}
+
+priv fn category(i: u64) -> storage.Category {
+    let all: [storage.Category; 12] = [.Video, .Image, .Audio, .Document, .Archive, .DiskImage, .App, .Code, .Model, .Game, .System, .Other]
+    all[i]
+}
+
+/// The made-up folders under `root`, as an analysis that ended at `done` would report them.
+pub fn tree(root: str, done: f64) -> storage.SpaceTree {
+    let nodes: Vec<storage.Node> = []
+    let bytes: Vec<u64> = Vec.filled(CATEGORIES, 0u64)
+    let count: Vec<u64> = Vec.filled(CATEGORIES, 0u64)
+    let open: Vec<u32> = []
+    let denied: u32 = 0
+    for line in std.text.split_views(SPACE, "\n") {
+        let f = std.text.split_views(line, "|")
+        let depth = number(.Some(f[0]))
+        let kind = f[1]
+        let cat = number(.Some(f[2]))
+        let size = number(.Some(f[3]))
+        let files = number(.Some(f[4]))
+        let days = number(.Some(f[5]))
+        let id = nodes.len()
+        open.truncate(depth)
+        let parent = if open.is_empty() { storage.NO_NODE } else { open[open.len() - 1] }
+        if parent != storage.NO_NODE { nodes[parent.to_u64()].children.push(id.to_u32()) }
+        let dir = kind == "D" || kind == "X"
+        if dir { open.push(id.to_u32()) } else {
+            bytes[cat] += size
+            count[cat] += files
+        }
+        if kind == "X" { denied += 1 }
+        nodes.push(storage.Node {
+            name: if id == 0 { root.clone() } else { f[6].to_owned() }
+            kind: if dir { .Dir } else if kind == "F" { .File } else { .SmallFiles }
+            size, files: files.to_u32(), parent
+            modified: UNIX - days * 86_400 - id * 61
+            denied: kind == "X"
+        })
+    }
+    // Children come after their parent, so one pass from the end sees finished totals.
+    for back in 0..nodes.len() {
+        let i = nodes.len() - 1 - back
+        if nodes[i].children.is_empty() { continue }
+        let kids = nodes[i].children.clone()
+        by_size(mut kids, nodes)
+        let size: u64 = 0
+        let files: u32 = 0
+        let dirs: u32 = 0
+        let newest: u64 = 0
+        for c in kids {
+            let n = nodes[c.to_u64()]
+            size += n.size
+            files += n.files
+            dirs += n.dirs + if n.kind is .Dir { 1u32 } else { 0u32 }
+            newest = std.num.max(newest, n.modified)
+        }
+        nodes[i].size = size
+        nodes[i].files = files
+        nodes[i].dirs = dirs
+        nodes[i].modified = newest
+        nodes[i].children = move kids
+    }
+    let largest: Vec<u32> = []
+    for i in 0..nodes.len() { if nodes[i].kind is .File { largest.push(i.to_u32()) } }
+    by_size(mut largest, nodes)
+    largest.truncate(200)
+    let categories: Vec<storage.CategoryTotal> = []
+    for i in 0..CATEGORIES { if count[i] > 0 { categories.push(storage.CategoryTotal { category: category(i), bytes: bytes[i], files: count[i] }) } }
+    categories.sort_by { (a: storage.CategoryTotal, b: storage.CategoryTotal) -> Ordering => if a.bytes == b.bytes { b.files.cmp(a.files) } else { b.bytes.cmp(a.bytes) } }
+    storage.SpaceTree {
+        root_path: root.clone(), nodes: move nodes, categories: move categories, largest: move largest
+        denied_dirs: denied, skipped_links: 11, elapsed: ANALYZE, scanned_at: (UNIX.to_i64() + done.to_i64()).to_u64()
+    }
+}
+
+/// Largest first; the same size: the one listed first.
+priv fn by_size(mut ids: Vec<u32>, nodes: Vec<storage.Node>) {
+    ids.sort_by { (a: u32, b: u32) -> Ordering => if nodes[a.to_u64()].size == nodes[b.to_u64()].size { a.cmp(b) } else { nodes[b.to_u64()].size.cmp(nodes[a.to_u64()].size) } }
+}
+
+/// What an analysis of `root` has found after `part` (0 to 1) of its time.
+priv fn progress(root: str, part: f64) -> storage.SpaceProgress {
+    let full = tree(root, 0.0)
+    let done = part * (2.0 - part)
+    let dirs: Vec<u32> = []
+    for i in 1..full.nodes.len() { if full.nodes[i].kind is .Dir { dirs.push(i.to_u32()) } }
+    let cur = dirs[(part * (dirs.len() * 6).to_f64()).to_u64() % dirs.len()]
+    let all = full.nodes[0].size
+    let p = storage.SpaceProgress {
+        files: (full.nodes[0].files.to_f64() * done).to_u64()
+        dirs: (full.nodes[0].dirs.to_f64() * 310.0 * done).to_u64()
+        bytes: (all.to_f64() * done).to_u64()
+        current: full.path(cur)
+        expected_bytes: if root.len() <= 3 { all + (38 << 30) } else { 0 }
+    }
+    let i: u64 = 0
+    for id in full.nodes[0].children {
+        // Each one starts to be read a little after the one before, and grows until it is all there.
+        let own = std.f64.clamp((done - 0.04 * i.to_f64()) / 0.5, 0.0, 1.0)
+        let size = (full.nodes[id.to_u64()].size.to_f64() * own).to_u64()
+        if size > 0 { p.top.push((full.nodes[id.to_u64()].name.clone(), size)) }
+        i += 1
+    }
+    p.top.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => b.1.cmp(a.1) }
+    p
+}

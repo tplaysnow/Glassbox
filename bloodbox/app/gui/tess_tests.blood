@@ -1,0 +1,46 @@
+/// Shapes as triangles. The full comparison with epaint is in the lab; these are the corner cases.
+namespace gui
+
+priv fn tess(ppp: f32) -> Tess { let t = Tess {}; t.begin_frame(ppp); t }
+priv const WIDE: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 500.0, y: 500.0 } }
+
+test "nothing where nothing shows" {
+    let t = tess(1.0)
+    let m = Mesh {}
+    t.rectangle(mut m, WIDE, ltrb(600.0, 0.0, 700.0, 50.0), RectStyle { radius: 4.0, fill: WHITE })
+    t.rectangle(mut m, WIDE, ltrb(10.0, 0.0, 70.0, 50.0), RectStyle { radius: 4.0 })
+    t.circle(mut m, WIDE, [], pos2(-50.0, 20.0), 30.0, WHITE, NO_STROKE)
+    t.segment(mut m, WIDE, pos2(0.0, 5.0), pos2(50.0, 5.0), NO_STROKE)
+    assert m.vertices.len() == 0 && m.indices.len() == 0
+}
+
+test "a rectangle lies on whole pixels" {
+    let t = tess(2.0)
+    let m = Mesh {}
+    t.rectangle(mut m, WIDE, ltrb(10.1, 10.1, 30.2, 20.3), RectStyle { fill: WHITE })
+    // Four corners, each solid and faded out.
+    assert m.vertices.len() == 8 && m.indices.len() == 30
+    let r = NOTHING
+    for v in m.vertices { if v.color == WHITE { r = r.union(rect(v.pos, v.pos)) } }
+    assert r == ltrb(10.25, 10.25, 29.75, 20.25)
+}
+
+test "rounder circles have more points" {
+    let t = tess(1.0)
+    let sizes: Vec<u64> = []
+    for radius in [1.0f32, 4.0, 10.0, 30.0, 90.0] {
+        let m = Mesh {}
+        t.circle(mut m, WIDE, [], pos2(200.0, 200.0), radius, WHITE, NO_STROKE)
+        sizes.push(m.vertices.len() / 2)
+    }
+    for i in 1..5u64 { assert sizes[i] > sizes[i - 1] }
+}
+
+test "a thin line gets fainter, not thinner" {
+    let t = tess(1.0)
+    let m = Mesh {}
+    t.segment(mut m, WIDE, pos2(10.0, 10.0), pos2(40.0, 40.0), stroke(0.5, WHITE))
+    let strongest: u8 = 0
+    for v in m.vertices { strongest = std.num.max(strongest, v.color.a) }
+    assert strongest == 128
+}

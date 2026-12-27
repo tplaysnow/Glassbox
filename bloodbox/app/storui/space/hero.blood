@@ -1,0 +1,234 @@
+/// The Space page before anything is analyzed: a tile for each drive and one for "Choose a folder…". Port of "hero" in
+/// src/storui/space.rs.
+namespace storui.space
+
+priv const PITCH: str = "Pick a drive and ${brand.NAME} maps every folder and file on it, largest first. It only reads sizes — nothing is moved or deleted unless you ask."
+priv const PALE_RED: gui.Color = gui.rgb(255, 176, 168)
+
+/// A small sunburst with two rings.
+priv fn emblem(mut ui: gui.Ui, c: gui.Pos2, r: f32) needs { os.Crt } {
+    let rad = Radii { c, orb: r * 0.36, start: r * 0.36 + 2.0, ring: (r - r * 0.36 - 2.0) / 2.0, rings: 2 }
+    let draws: [Draw; 15] = [Draw { a0: 0.0, a1: 0.0, depth: 1.0, alpha: 1.0, rgb: gui.BLACK }; 15]
+    let shares: [f32; 5] = [0.42, 0.24, 0.16, 0.10, 0.08]
+    let subs: [f32; 2] = [0.6, 0.25]
+    let a: f32 = 0.0
+    for i in 0..5u64 {
+        let span = shares[i] * std.f32.TAU
+        let hue = ROOT_HUE + i.to_f32() * GOLDEN
+        draws[i * 3] = Draw { a0: a, a1: a + span, depth: 1.0, alpha: 1.0, rgb: hsv(hue, 0.62, 0.98) }
+        let b = a
+        for j in 0..2u64 {
+            let s = span * subs[j]
+            draws[i * 3 + 1 + j] = Draw { a0: b, a1: b + s, depth: 2.0, alpha: ALPHA[1], rgb: hsv(hue + jitter(j), SAT[1], 0.98) }
+            b += s
+        }
+        a += span
+    }
+    paint_segs(mut ui, rad, draws, 0.0)
+    let orb = gui.rect_around(c, rad.orb * 2.0 - 4.0, rad.orb * 2.0 - 4.0)
+    glass.material(mut ui, orb, orb.width() / 2.0, glass.Mat { fill: (40, 14), band: 4.0, shadow: .Some((10, 2, 50)), spot: 0 })
+}
+
+/// What a click on the tiles asks for.
+@derive(Copy)
+priv enum Tile { Nothing, Drive(u64), Folder }
+
+priv fn hero(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    netui.widgets.panel(mut ui, rect)
+    let around = ui.clip
+    ui.clip = rect
+    let tile = tiles(mut ui, rect, mut st, v)
+    ui.clip = around
+    match tile {
+        .Nothing => {}
+        .Drive(i) => start(mut st, v, v.drives.volumes[i].root)
+        .Folder => open_picker(mut st, v, mut cx)
+    }
+}
+
+priv fn tiles(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView) -> Tile needs { os.Crt } {
+    if st.vols.len() == 0 {
+        if v.drives.error is .Some(e) { netui.widgets.empty_state(mut ui, rect, "Couldn't list your drives", e) } else { netui.widgets.empty_state(mut ui, rect, "Looking for drives…", "Your drives will appear here in a moment.") }
+        return .Nothing
+    }
+    let outer = rect.shrink2(28.0, 22.0)
+    // The content is a column in the middle, at most about 1120 wide, and not at the very top when there is room.
+    let cw = std.f32.min(outer.width(), 1120.0)
+    let tight = outer.height() < 420.0
+    let er: f32 = if tight { 20.0 } else { 26.0 }
+    let tx_off = er * 2.0 + 16.0
+    let pitch = ui.rows_within(PITCH, std.f32.max(std.f32.max(cw - tx_off, 120.0), 8.0), 2, gui.font(12.5), glass.text2())
+    let sub_h = pitch.size().y
+    let failed = if v.space.error is .Some(e) { !std.text.eq_ignore_ascii_case(e, "cancelled") } else { false }
+    let text_h = std.f32.max((if tight { 30.0f32 } else { 36.0 }) + sub_h + 16.0, er * 2.0 + 14.0)
+    let head_h = text_h + if failed { 42.0 } else { 0.0 }
+    let n = st.vols.len() + 1
+    let gap: f32 = if tight { 10.0 } else { 14.0 }
+    let min_w: f32 = if tight { 208.0 } else { 236.0 }
+    let cols = std.num.min(std.num.clamp(std.f32.floor((cw + gap) / (min_w + gap)).to_u64(), 1, 4), n)
+    let tile_w = (cw - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+    let rows = (n + cols - 1) / cols
+    let hint_h: f32 = if tight { 0.0 } else { 24.0 }
+    let room = outer.height() - hint_h
+    let tile_h = std.f32.clamp((room - head_h - gap * (rows.to_f32() - 1.0)) / rows.to_f32(), 78.0, 150.0)
+    let grid_h = rows.to_f32() * tile_h + (rows.to_f32() - 1.0) * gap
+    let slack = std.f32.max(room - head_h - grid_h - 8.0, 0.0)
+    let inner = gui.ltrb(rect.center().x - cw / 2.0, outer.top() + slack * 0.38, rect.center().x + cw / 2.0, outer.bottom())
+    emblem(mut ui, gui.pos2(inner.left() + er, inner.top() + er + 2.0), er)
+    let tx = inner.left() + tx_off
+    let _ = ui.text(gui.pos2(tx, inner.top() + 2.0), .LeftTop, "What's using your space?", gui.font_sb(if tight { 18.0 } else { 21.0 }), glass.TEXT)
+    ui.galley(gui.pos2(tx, inner.top() + if tight { 26.0 } else { 31.0 }), pitch)
+    let top = inner.top() + text_h
+    if failed && v.space.error is .Some(e) {
+        let s = taken(mut st.scratch)
+        s.push("The last scan stopped: ")
+        s.push(e)
+        let g = glass.elided(mut ui, s, inner.width() - 40.0, gui.font(12.5), PALE_RED)
+        give(mut st.scratch, move s)
+        let r = gui.rect_at(gui.pos2(inner.left(), top), g.size().x + 36.0, 28.0)
+        glass.capsule(mut ui, r, 0.0, .Some((glass.RED, 0.22)))
+        netui.widgets.status_dot(mut ui, gui.pos2(r.left() + 15.0, r.center().y), glass.RED, true)
+        ui.galley(gui.pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g)
+        top = r.bottom() + 14.0
+    }
+    let grid = gui.ltrb(rect.left(), top - 6.0, rect.right(), std.f32.max(outer.bottom() - hint_h, top + 40.0))
+    let out: Tile = .Nothing
+    ui.begin_scope(grid)
+    ui.clip = grid.intersect(rect)
+    ui.begin_scroll(ui.id().with("space-hero"))
+    let (area, _) = ui.allocate(grid.width(), grid_h + 12.0, .Hover)
+    for i in 0..n {
+        let r = gui.rect_at(gui.pos2(inner.left() + (i % cols).to_f32() * (tile_w + gap), area.top() + 6.0 + (i / cols).to_f32() * (tile_h + gap)), tile_w, tile_h)
+        if i < st.vols.len() {
+            let ix = st.vols[i]
+            let vol = v.drives.volumes[ix]
+            let (media, bus) = disk_kind(v.drives, vol)
+            if drive_tile(mut ui, mut st.scratch, r, vol, media, bus, is_root(lent(st.pick), vol.root)) { out = .Drive(ix) }
+        } else if folder_tile(mut ui, r, st.picking) { out = .Folder }
+    }
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+    if !tight {
+        let hint: view str = if inner.width() > 560.0 { "Tip: drill into any ring to explore it. Backspace goes back up; Delete moves the selected item to the Recycle Bin." } else { "Tip: click a ring to drill in; Backspace goes back." }
+        let g = glass.elided(mut ui, hint, outer.width(), gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(rect.center().x - g.size().x / 2.0, outer.bottom() - g.size().y), g)
+    }
+    out
+}
+
+priv fn tile_material(mut ui: gui.Ui, r: gui.Rect, hot: f32, accent: gui.Color, spill: gui.Pos2) {
+    glass.material(mut ui, r, 18.0, glass.Mat {
+        fill: ((18.0 + 12.0 * hot).to_u8(), (5.0 + 6.0 * hot).to_u8()), edge_tint: .Some((accent, 0.16 + 0.26 * hot)), band: 10.0
+        band_strength: 1.0 + 0.4 * hot, rim: 1.0 + 0.3 * hot, shadow: .Some((28, (8.0 + 4.0 * hot).to_i8(), (40.0 + 20.0 * hot).to_u8()))
+        spot: (12.0 + 18.0 * hot).to_u8(), spill: .Some((spill, glass.rgba(accent, (26.0 + 40.0 * hot).to_u8()), r.width() * 0.9))
+    })
+}
+
+/// A drive to analyze. True when it is clicked.
+priv fn drive_tile(mut ui: gui.Ui, mut t: Scratch, place: gui.Rect, v: storage.Volume, media: storage.Media, bus: storage.Bus, selected: bool) -> bool {
+    let id = gui.id("space-tile").with(v.root)
+    let resp = ui.interact(place, id, .Click)
+    let (heat, _) = glass.spring(mut ui, id.with("hot"), if resp.hovered { 1.0 } else if selected { 0.4 } else { 0.0 })
+    let hot = std.f32.clamp(heat, 0.0, 1.2)
+    let r = place.translate(0.0, -2.0 * hot)
+    let fill = v.fill()
+    let col = storui.glyphs.fill_color(fill)
+    let small = r.height() < 104.0
+    let bar = if small { gui.ltrb(r.left() + 16.0, r.bottom() - 19.0, r.right() - 16.0, r.bottom() - 12.0) } else { gui.ltrb(r.left() + 18.0, r.bottom() - 24.0, r.right() - 18.0, r.bottom() - 16.0) }
+    tile_material(mut ui, r, hot, col, bar.center())
+    let gc = if small { gui.pos2(r.left() + 28.0, r.top() + 26.0) } else { gui.pos2(r.left() + 32.0, r.top() + 32.0) }
+    storui.glyphs.drive(mut ui, gc, if small { 24.0 } else { 30.0 }, v.kind, media, bus, if hot > 0.3 { glass.TEXT } else { glass.white(225) })
+    let tx = if small { r.left() + 50.0 } else { r.left() + 60.0 }
+    let tw = r.right() - 16.0 - tx - if resp.hovered { 34.0 } else { 0.0 }
+    let free_col = glass.rgba(glass.lerp_color(col, gui.WHITE, 0.45), 255)
+    let s = taken(mut t)
+    push_drive(mut s, v)
+    if small {
+        let g = glass.elided(mut ui, s, tw, gui.font_sb(13.5), glass.TEXT)
+        s.clear()
+        ui.galley(gui.pos2(tx, r.top() + 11.0), g)
+        let fr = ui.text(gui.pos2(bar.right(), r.top() + 38.0), .RightCenter, "${fmt.bytes(v.free)} free", gui.font(12.0), free_col)
+        let room = fr.left() - 10.0 - tx
+        push_of(mut s, v)
+        if !(ui.line_of(s, gui.font(12.0), glass.text2()).size().x <= room) {
+            s.clear()
+            s.push(fmt.bytes(v.used()))
+            s.push(" used")
+        }
+        let g = glass.elided(mut ui, s, std.f32.max(room, 10.0), gui.font(12.0), glass.text2())
+        ui.galley(gui.pos2(tx, r.top() + 38.0 - g.size().y / 2.0), g)
+    } else {
+        let g = glass.elided(mut ui, s, tw, gui.font_sb(14.5), glass.TEXT)
+        s.clear()
+        ui.galley(gui.pos2(tx, r.top() + 16.0), g)
+        s.push(v.fs)
+        s.push(" · ")
+        if media is .Unknown { s.push(v.kind.label()) } else {
+            s.push(bus.label())
+            s.push(if media is .Ssd { " SSD" } else { " HDD" })
+        }
+        if v.is_system { s.push(" · Windows") }
+        let g = glass.elided(mut ui, s, tw, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(tx, r.top() + 36.0), g)
+        s.clear()
+        if r.height() >= 116.0 {
+            let p = fmt.bytes_parts(v.used())
+            let vr = glass.big_value(mut ui, gui.pos2(r.left() + 17.0, bar.top() - 38.0), p.value, p.unit, 21.0)
+            let _ = ui.text(gui.pos2(vr.right() + 5.0, vr.bottom() - 4.0), .LeftBottom, "of ${fmt.bytes(v.total)}", gui.font(12.0), glass.text2())
+        } else {
+            push_of(mut s, v)
+            let _ = ui.text(gui.pos2(r.left() + 18.0, bar.top() - 9.0), .LeftBottom, s, gui.font_sb(12.5), glass.TEXT)
+        }
+        let _ = ui.text(gui.pos2(bar.right(), bar.top() - 9.0), .RightBottom, "${fmt.bytes(v.free)} free", gui.font(12.0), free_col)
+    }
+    give(mut t, move s)
+    netui.widgets.progress(mut ui, bar, fill, col)
+    if resp.hovered {
+        ui.set_cursor(.PointingHand)
+        let ar = if small { gui.rect_around(gui.pos2(r.right() - 22.0, r.top() + 18.0), 24.0, 24.0) } else { gui.rect_around(gui.pos2(r.right() - 26.0, r.top() + 26.0), 28.0, 28.0) }
+        glass.capsule(mut ui, ar, 0.5, .Some((glass.BLUE, 0.4)))
+        glass.chevron(mut ui, ar.center(), 3.6, false, glass.TEXT)
+    }
+    resp.clicked
+}
+
+/// "423 GB of 931 GB".
+priv fn push_of(mut s: str, v: storage.Volume) {
+    s.push(fmt.bytes(v.used()))
+    s.push(" of ")
+    s.push(fmt.bytes(v.total))
+}
+
+/// "Choose a folder…". True when it is clicked.
+priv fn folder_tile(mut ui: gui.Ui, place: gui.Rect, picking: bool) -> bool {
+    let id = gui.id("space-tile-folder")
+    let resp = ui.interact(place, id, .Click)
+    let (heat, _) = glass.spring(mut ui, id.with("hot"), if resp.hovered || picking { 1.0 } else { 0.0 })
+    let hot = std.f32.clamp(heat, 0.0, 1.2)
+    let r = place.translate(0.0, -2.0 * hot)
+    tile_material(mut ui, r, hot * 0.7, glass.TEAL, r.center())
+    // A dashed outline inside, as on a place where things can be dropped.
+    let points = ui.take_points()
+    glass.rounded_points(mut points, r.shrink(9.0), 12.0)
+    let ink = gui.stroke(1.2, glass.white((40.0 + 40.0 * hot).to_u8()))
+    let i: u64 = 0
+    while i + 1 < points.len() {
+        ui.segment(points[i], points[i + 1], ink)
+        i += 2
+    }
+    ui.give_points(move points)
+    let title: view str = if picking { "Choosing a folder…" } else { "Choose a folder…" }
+    let ink = if hot > 0.3 { glass.TEXT } else { glass.white(220) }
+    if r.height() < 104.0 {
+        storui.glyphs.folder(mut ui, gui.pos2(r.left() + 30.0, r.center().y), 24.0, ink)
+        let _ = ui.text(gui.pos2(r.left() + 52.0, r.center().y - 9.0), .LeftCenter, title, gui.font_sb(13.5), glass.TEXT)
+        let _ = ui.text(gui.pos2(r.left() + 52.0, r.center().y + 10.0), .LeftCenter, "Analyze any single folder", gui.font(11.5), glass.text3())
+    } else {
+        let gc = gui.pos2(r.center().x, r.center().y - 14.0)
+        storui.glyphs.folder(mut ui, gc, 28.0, ink)
+        let _ = ui.text(gui.pos2(r.center().x, gc.y + 24.0), .Center, title, gui.font_sb(13.5), glass.TEXT)
+        let _ = ui.text(gui.pos2(r.center().x, gc.y + 42.0), .Center, "Analyze any single folder", gui.font(11.5), glass.text3())
+    }
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    resp.clicked
+}

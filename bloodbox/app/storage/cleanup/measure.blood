@@ -1,0 +1,174 @@
+/// Walking an item's folders and adding up what is in them. Port of the walking part of
+/// `src/storage/cleanup.rs`.
+namespace storage.cleanup
+
+/// One day in Windows' 100 ns ticks.
+priv const DAY: u64 = 24 * 3600 * 10_000_000
+/// How deep "delete old files" goes below an item's folder (deeper folders are left alone).
+priv const MAX_DEPTH: u64 = 512
+
+priv const FIND_BASIC: u32 = 1
+priv const FIND_LARGE_FETCH: u32 = 2
+priv const BACKSLASH: u16 = 0x5C
+priv const DOT: u16 = 0x2E
+
+/// Which files of an item's folders count.
+@derive(Copy)
+priv struct Scope { recursive: bool = true, thumbs_only: bool = false }
+
+priv fn scope_of(id: str) -> Scope {
+    // Explorer's caches live next to other Explorer files: only thumbcache_*.db / iconcache_*.db.
+    if id == "thumbnails" { Scope { recursive: false, thumbs_only: true } } else { Scope {} }
+}
+
+priv fn wants(s: Scope, name: [u16]) -> bool { !s.thumbs_only || is_thumb_cache(lossy(name)) }
+
+priv fn is_thumb_cache(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    (n.starts_with("thumbcache_") || n.starts_with("iconcache_")) && n.ends_with(".db")
+}
+
+priv fn ticks(t: os.FileTime) -> u64 { t.ticks().to_u64() }
+
+priv fn now_ticks() -> u64 needs { os.Host } {
+    let t = os.FileTime {}
+    os.Kernel.system_time(mut t)
+    ticks(t)
+}
+
+/// Cloud-file reparse tags (IO_REPARSE_TAG_CLOUD, CLOUD_1…F): real folders of OneDrive & co, not links.
+priv fn is_cloud_tag(tag: u32) -> bool { tag & 0xFFFF_0FFF == 0x9000_001A }
+
+/// What a folder's listing says of a file or folder in it. The name is kept apart.
+@derive(Copy)
+pub struct Entry { priv attrs: u32 = 0, priv tag: u32 = 0, priv size: u64 = 0, priv created: u64 = 0, priv written: u64 = 0, priv accessed: u64 = 0 }
+
+/// For a reparse point `tag` is its reparse tag; for anything else the field means nothing.
+priv fn tag_of(attrs: u32, tag: u32) -> u32 { if attrs & os.FILE_ATTRIBUTE_REPARSE_POINT != 0 { tag } else { 0 } }
+
+priv fn entry_of(fd: os.FindData) -> Entry {
+    Entry {
+        attrs: fd.attributes
+        tag: tag_of(fd.attributes, fd.reparse_tag)
+        size: (fd.size_high.to_u64() << 32) | fd.size_low.to_u64()
+        created: ticks(fd.created), written: ticks(fd.written), accessed: ticks(fd.accessed)
+    }
+}
+
+pub fn Entry.is_dir(e: Entry) -> bool { e.attrs & os.FILE_ATTRIBUTE_DIRECTORY != 0 }
+pub fn Entry.is_reparse(e: Entry) -> bool { e.attrs & os.FILE_ATTRIBUTE_REPARSE_POINT != 0 }
+/// A junction, symlink or mount point (cloud folders are real folders).
+pub fn Entry.is_link(e: Entry) -> bool { e.is_reparse() && !is_cloud_tag(e.tag) }
+/// Bytes on this PC. Something that reading would download from the cloud counts as 0.
+pub fn Entry.local_size(e: Entry) -> u64 {
+    if e.attrs & (os.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | os.FILE_ATTRIBUTE_RECALL_ON_OPEN | os.FILE_ATTRIBUTE_OFFLINE) != 0 { 0 } else { e.size }
+}
+pub fn Entry.newest(e: Entry) -> u64 { std.num.max(e.created, std.num.max(e.written, e.accessed)) }
+
+priv fn name_of(fd: os.FindData) -> [u16] {
+    let n: u64 = 0
+    while n < fd.name.len() && fd.name[n] != 0 { n += 1 }
+    fd.name[0..n]
+}
+
+/// Broken surrogates become U+FFFD.
+priv fn lossy(units: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(units) }
+
+/// `path` with the NUL Windows wants at its end.
+priv fn nul(move path: Vec<u16>) -> Vec<u16> { path.push(0); path }
+
+priv fn join_wide(dir: [u16], name: [u16]) -> Vec<u16> {
+    let p: Vec<u16> = Vec.with_capacity(dir.len() + name.len() + 1)
+    for c in dir { p.push(c) }
+    if dir.len() == 0 || dir[dir.len() - 1] != BACKSLASH { p.push(BACKSLASH) }
+    for c in name { p.push(c) }
+    p
+}
+
+/// What there is to know of the path itself (not its contents).
+priv fn stat(path: Vec<u16>) -> Option<Entry> needs { os.Host } {
+    let fd = os.FindData {}
+    let h = os.Kernel.find_first(nul(path.clone()), FIND_BASIC, mut fd, 0, .None, 0)
+    if h == os.INVALID_HANDLE { return .None }
+    let _ = os.Kernel.find_close(h)
+    .Some(entry_of(fd))
+}
+
+/// "." and "..", which every folder lists.
+priv fn is_dots(fd: os.FindData) -> bool { fd.name[0] == DOT && (fd.name[1] == 0 || (fd.name[1] == DOT && fd.name[2] == 0)) }
+
+/// Calls `f` for every entry of `dir` (no "." / ".."); `f` returns false to stop. Does nothing if it can't be read.
+priv fn list_dir(dir: Vec<u16>, f: (os.FindData) -> bool) needs { os.Host } {
+    let fd = os.FindData {}
+    let h = os.Kernel.find_first(join_wide(dir, [0x2A, 0]), FIND_BASIC, mut fd, 0, .None, FIND_LARGE_FETCH)
+    if h == os.INVALID_HANDLE { return }
+    while is_dots(fd) || f(fd) { if os.Kernel.find_next(h, mut fd) == 0 { break } }
+    let _ = os.Kernel.find_close(h)
+}
+
+/// A folder yet to be looked into. The root is at depth 1, as in the stack of `delete_old`.
+priv struct Folder { path: Vec<u16>, depth: u64 }
+
+/// (bytes, files) beneath `root`, iteratively, never through links below the root.
+/// With `old_before` (a cutoff), only what `delete_old` would remove: files whose times are all older than the
+/// cutoff, never a reparse point (links, cloud files, dedup files…), nothing inside one, nothing deeper than
+/// `delete_old` goes, and nothing at all when the root itself isn't a plain folder.
+priv fn walk_size(root: str, scope: Scope, follow_root_link: bool, old_before: Option<u64>, cancel: os.Flag) -> (u64, u64) needs { os.Host } {
+    let path = storage.actions.long_path(root)
+    let .Some(top) = stat(path) else { return (0, 0) }
+    let old_only = old_before is .Some(_)
+    let cutoff = old_before ?? 0
+    if !top.is_dir() { return if old_only { (0, 0) } else { (top.local_size(), 1) } }
+    if (top.is_link() && !follow_root_link) || top.attrs & os.FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 { return (0, 0) }
+    if old_only && top.is_reparse() { return (0, 0) }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    let seen: u64 = 0
+    let stack: Vec<Folder> = [Folder { path, depth: 1 }]
+    while stack.try_pop() is .Some(dir) {
+        if cancel.is_set() { break }
+        list_dir(dir.path) { fd =>
+            seen += 1
+            let e = entry_of(fd)
+            if e.is_dir() {
+                // Never enter links, and never make the cloud download a folder's listing.
+                let enter = scope.recursive && !e.is_link() && e.attrs & os.FILE_ATTRIBUTE_RECALL_ON_OPEN == 0
+                    && (!old_only || (!e.is_reparse() && dir.depth <= MAX_DEPTH))
+                if enter { stack.push(Folder { path: join_wide(dir.path, name_of(fd)), depth: dir.depth + 1 }) }
+            } else if (!old_only || (!e.is_reparse() && e.newest() < cutoff)) && wants(scope, name_of(fd)) {
+                bytes += e.local_size()
+                files += 1
+            }
+            seen % 4096 != 0 || !cancel.is_set()
+        }
+    }
+    (bytes, files)
+}
+
+/// Measure an item: (bytes, files). Blocking; honours `cancel`.
+///
+/// "Delete old files" items count only what `run` would delete right now (same root, age, link and depth rules
+/// as `delete_old`). Two things `run` also skips can't be seen without opening every file, so they are still
+/// counted: files another app has open (Explorer's thumbcache_*.db while it runs), and hard-linked files (their
+/// data stays under the other names). Files `is_protected` refuses don't occur inside the vetted roots.
+pub fn measure(item: storage.CleanItem, cancel: os.Flag) -> (u64, u64) needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    if item.action is .EmptyRecycleBin { return storage.actions.recycle_bin_size() ?? (0, 0) }
+    let scope = scope_of(item.id)
+    // Review items may live behind a link the user made on purpose (models moved to another drive);
+    // everything that is deleted from is measured without following any link.
+    let follow_root = item.action is .Open
+    let old_before: Option<u64> = if item.action is .DeleteOld { .Some(now_ticks().saturating_sub(DAY)) } else { .None }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for p in item.paths {
+        if cancel.is_set() { break }
+        // `delete_old` refuses these roots.
+        if old_before is .Some(_) && storage.actions.unsafe_to_empty(p) { continue }
+        let (b, f) = walk_size(p, scope, follow_root, old_before, cancel)
+        bytes += b
+        files += f
+    }
+    (bytes, files)
+}

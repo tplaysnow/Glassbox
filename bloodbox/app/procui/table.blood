@@ -1,0 +1,227 @@
+/// The row above the table and the table itself. Port of `Cols`, `toolbar`, `header`, `table` and `paint_row` in
+/// src/app.rs.
+namespace procui
+
+priv const ROW_H: f32 = 34.0
+
+/// Where a column starts and ends.
+@derive(Copy)
+priv struct Span { from: f32, to: f32 }
+
+@derive(Copy)
+priv struct Cols { name: Span, pid: Span, user: Option<Span>, cpu: Span, mem: Span, io: Option<Span> }
+
+/// The next column from the right.
+priv fn take_span(mut right: f32, width: f32, gap: f32) -> Span {
+    let c = Span { from: right - width, to: right }
+    right -= width + gap
+    c
+}
+
+priv fn columns(r: gui.Rect) -> Cols {
+    let right = r.max.x - 18.0
+    let w = r.width()
+    let io: Option<Span> = if w >= 600.0 { .Some(take_span(mut right, 86.0, 12.0)) } else { .None }
+    let mem = take_span(mut right, 84.0, 12.0)
+    let cpu = take_span(mut right, 76.0, 18.0)
+    let user: Option<Span> = if w >= 840.0 { .Some(take_span(mut right, 118.0, 12.0)) } else { .None }
+    let pid = take_span(mut right, 56.0, 14.0)
+    Cols { name: Span { from: r.min.x + 12.0, to: right + 14.0 }, pid, user, cpu, mem, io }
+}
+
+/// A process's icon, or its first letter.
+priv fn paint_icon(mut ui: gui.Ui, icons: Map<str, gui.TextureId>, r: gui.Rect, p: collector.ProcInfo) {
+    if p.exe is .Some(e) && icons.get_cloned_str(e) is .Some(tex) { ui.picture(r, tex, gui.ltrb(0.0, 0.0, 1.0, 1.0), gui.WHITE) } else { glass.monogram(mut ui, r, p.name) }
+}
+
+/// Search, list or tree, administrator, and how many processes there are.
+priv fn toolbar(mut ui: gui.Ui, rect: gui.Rect, now: Option<collector.Snapshot>, mut st: State, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let sr = gui.rect_at(rect.min, std.f32.clamp(rect.width() * 0.34, 220.0, 360.0), rect.height())
+    let _ = netui.widgets.search_field(mut ui, gui.id("search"), sr, mut st.search, "Search name, PID, path or user")
+
+    let vr = gui.rect_at(gui.pos2(sr.max.x + 12.0, rect.min.y + 3.0), 150.0, rect.height() - 6.0)
+    let at: u64 = if st.view == .List { 0 } else { 1 }
+    if glass.segmented(mut ui, gui.id("view"), vr, ["List", "Tree"], mut at) {
+        st.view = if at == 0 { .List } else { .Tree }
+        st.scroll_to = .None
+    }
+
+    let right = rect.max.x
+    if cx.is_admin {
+        let br = gui.rect_at(gui.pos2(right - 128.0, rect.min.y + 4.0), 128.0, rect.height() - 8.0)
+        glass.glow(mut ui, br, br.height() / 2.0, glass.rgba(glass.GREEN, 45), 14.0)
+        glass.capsule(mut ui, br, 0.0, .Some((glass.GREEN, 0.2)))
+        let _ = ui.text(br.center(), .Center, "Administrator", gui.font_sb(12.5), gui.rgb(150, 235, 170))
+        right = br.min.x - 14.0
+    } else {
+        let br = gui.rect_at(gui.pos2(right - 170.0, rect.min.y + 2.0), 170.0, rect.height() - 4.0)
+        if glass.pill_button(mut ui, gui.id("elevate"), br, "Run as administrator", .Accent, false).clicked {
+            if desk.Pc.relaunch_as_admin() { ui.command(.Close) } else { cx.toast("Elevation was cancelled", true) }
+        }
+        right = br.min.x - 14.0
+    }
+    if now is .Some(s) && right - vr.max.x > 120.0 {
+        let n = s.procs.len()
+        let label = if trimmed(st.search).is_empty() { "$n processes" } else { "${st.rows.len()} of $n processes" }
+        let _ = ui.text(gui.pos2(right, rect.center().y), .RightCenter, label, gui.font(12.5), glass.text2())
+    }
+}
+
+/// One column's title. A click sorts by it, another one turns the order round.
+priv fn head(mut ui: gui.Ui, r: gui.Rect, key: SortKey, label: str, at: Span, right: bool, mut st: State) {
+    let cy = r.center().y
+    let resp = ui.interact(gui.ltrb(at.from - 4.0, r.min.y, at.to + 4.0, r.max.y), gui.id("hdr").with(label), .Click)
+    let active = st.sort == key
+    let color = if active { glass.TEXT } else if resp.hovered { glass.white(215) } else { glass.text2() }
+    let tr = if right { ui.text(gui.pos2(at.to, cy), .RightCenter, label, gui.font_sb(12.0), color) } else { ui.text(gui.pos2(at.from, cy), .LeftCenter, label, gui.font_sb(12.0), color) }
+    if active { glass.sort_arrow(mut ui, gui.pos2(if right { tr.min.x - 8.0 } else { tr.max.x + 8.0 }, cy), st.desc, glass.BLUE) }
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    if !resp.clicked { return }
+    if active { st.desc = !st.desc } else {
+        st.sort = key
+        st.desc = key is .Cpu | .Mem | .Io
+    }
+}
+
+priv fn header(mut ui: gui.Ui, r: gui.Rect, c: Cols, mut st: State) {
+    head(mut ui, r, .Name, "Name", c.name, false, mut st)
+    head(mut ui, r, .Pid, "PID", c.pid, true, mut st)
+    if c.user is .Some(u) { head(mut ui, r, .User, "User", u, false, mut st) }
+    head(mut ui, r, .Cpu, "CPU", c.cpu, true, mut st)
+    head(mut ui, r, .Mem, "Memory", c.mem, true, mut st)
+    if c.io is .Some(io) { head(mut ui, r, .Io, "I/O", io, true, mut st) }
+}
+
+/// Where `pid` is in the table.
+priv fn row_of(rows: Vec<Row>, pid: Option<u32>) -> Option<u64> {
+    let .Some(want) = pid else { return .None }
+    for i in 0..rows.len() { if rows[i].pid == want { return .Some(i) } }
+    .None
+}
+
+/// The table: its header, and the rows that show.
+priv fn table(mut ui: gui.Ui, rect: gui.Rect, s: collector.Snapshot, mut st: State) {
+    refresh_rows(mut st, s)
+    // Lent out for the frame, then put back.
+    let rows = std.mem.take(mut st.rows)
+    table_rows(mut ui, rect, s, rows, mut st)
+    st.rows = move rows
+}
+
+priv fn table_rows(mut ui: gui.Ui, rect: gui.Rect, s: collector.Snapshot, rows: Vec<Row>, mut st: State) {
+    if st.scroll_to_pid is .Some(_) { st.scroll_to = row_of(rows, std.mem.take(mut st.scroll_to_pid)) }
+    let cols = columns(rect)
+    let top = gui.rect_at(rect.min.add(0.0, 6.0), rect.width(), 28.0)
+    header(mut ui, top, cols, mut st)
+    ui.segment(gui.pos2(rect.min.x + 12.0, top.max.y + 3.0), gui.pos2(rect.max.x - 12.0, top.max.y + 3.0), gui.stroke(1.0, glass.white(20)))
+    let body = gui.ltrb(rect.min.x, top.max.y + 6.0, rect.max.x, rect.max.y - 6.0)
+    if rows.is_empty() {
+        let q = trimmed(st.search)
+        start_lines(mut st.lines)
+        if q.is_empty() { put_line(mut st.lines, "Reading processes…", "", "", "") } else { put_line(mut st.lines, "No processes match “", q, "”", "") }
+        let _ = ui.text(body.center(), .Center, st.lines.texts[0], gui.font(14.0), glass.text2())
+        return
+    }
+
+    let chosen = row_of(rows, st.selected)
+    let offset: Option<f32> = .None
+    if std.mem.take(mut st.scroll_to) is .Some(target) {
+        let y = target.to_f32() * ROW_H
+        if y < st.scrolled { offset = .Some(y) } else if st.view_h > ROW_H && y + ROW_H > st.scrolled + st.view_h { offset = .Some(y + ROW_H - st.view_h) }
+    }
+    let spring = gui.id("sel-spring")
+    if chosen is .None { glass.forget_spring(mut ui, spring) }
+    let mem_total = std.num.max(s.mem_total, 1)
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, to) = ui.begin_scroll_rows(ui.id().with("procs"), ROW_H, rows.len(), offset: offset)
+    let full_w = ui.available_width()
+    if chosen is .Some(i) { selection(mut ui, spring, i, ui.cursor_rect().min.y - from.to_f32() * ROW_H, full_w) }
+    for i in from..to {
+        let row = rows[i]
+        let (r, resp) = ui.allocate(full_w, ROW_H, .Click)
+        let p = s.procs[row.idx.to_u64()]
+        paint_row(mut ui, r, resp, row, p, cols, chosen == .Some(i), mem_total, mut st)
+        if resp.clicked { st.selected = .Some(p.pid) }
+        if resp.double_clicked && st.view == .Tree && row.has_kids { fold(mut st, p.pid, row.collapsed) }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = out.offset
+    st.view_h = out.inside.height()
+}
+
+/// The springy glass pill that slides between rows. `top` is where the first row of all is.
+priv fn selection(mut ui: gui.Ui, id: gui.Id, row: u64, top: f32, full_w: f32) {
+    let left = ui.max_rect().min.x
+    let (y, speed) = glass.spring(mut ui, id, row.to_f32())
+    let stretch = std.f32.min(std.f32.abs(speed) * 0.9, 10.0)
+    let pill = gui.rect_at(gui.pos2(left + 4.0, top + y * ROW_H + 2.0 - stretch * 0.5), full_w - 8.0, ROW_H - 4.0 + stretch)
+    glass.glow(mut ui, pill, 12.0, glass.rgba(glass.BLUE, 64), 22.0)
+    glass.material(mut ui, pill, 12.0, glass.Mat {
+        fill: (30, 12), tint: .Some((glass.BLUE, 0.30)), edge_tint: .Some((glass.TEAL, 0.25)), band: 7.0, band_strength: 1.35
+        rim: 1.25, shadow: .Some((14, 3, 36)), spot: 24
+    })
+}
+
+/// Opens a folded branch, or folds it.
+priv fn fold(mut st: State, pid: u32, folded: bool) {
+    if folded { st.folded.retain { p => p != pid } } else if !st.folded.contains(pid) { st.folded.push(pid) }
+    st.folds += 1
+}
+
+/// A number in a glowing pill: `a` is how strong, `x0` and `x1` where it is.
+priv fn heat_pill(mut ui: gui.Ui, x0: f32, x1: f32, cy: f32, c: gui.Color, a: u8) {
+    let pill = gui.ltrb(x0, cy - 11.0, x1, cy + 11.0)
+    glass.glow(mut ui, pill.shrink(1.0), 10.0, glass.rgba(c, (a.to_f32() * 0.85).to_u8()), 16.0)
+    glass.gradient_rrect(mut ui, pill, 11.0, glass.rgba(c, a), glass.rgba(c, (a.to_f32() * 0.55).to_u8()))
+}
+
+priv fn paint_row(mut ui: gui.Ui, r: gui.Rect, resp: gui.Response, row: Row, p: collector.ProcInfo, cols: Cols, selected: bool, mem_total: u64, mut st: State) {
+    if resp.hovered && !selected {
+        glass.material(mut ui, r.shrink2(4.0, 2.0), 12.0, glass.Mat { fill: (12, 5), band: 5.0, band_strength: 0.6, rim: 0.45, shadow: .None, spot: 26 })
+    }
+    let cy = r.center().y
+    let main = if row.dim { glass.text3() } else { glass.TEXT }
+    let x = cols.name.from + row.depth.to_f32() * 16.0
+    if st.view == .Tree {
+        if row.has_kids {
+            let cr = gui.rect_around(gui.pos2(x + 5.0, cy), 20.0, 24.0)
+            let c = ui.interact(cr, gui.id("chev").with_n(p.pid.to_u64()), .Click)
+            glass.chevron(mut ui, cr.center(), 3.6, !row.collapsed, if c.hovered { glass.TEXT } else { glass.text2() })
+            if c.clicked { fold(mut st, p.pid, row.collapsed) }
+        }
+        x += 16.0
+    }
+    paint_icon(mut ui, st.icons, gui.rect_around(gui.pos2(x + 10.0, cy), 20.0, 20.0), p)
+    x += 30.0
+    let g = glass.elided(mut ui, p.name, cols.name.to - x - 6.0, gui.font(13.5), main)
+    let name_end = x + g.size().x
+    ui.galley(gui.pos2(x, cy - g.size().y / 2.0), g)
+    if name_end + 60.0 < cols.name.to {
+        if p.pid == st.my_pid { let _ = ui.text(gui.pos2(name_end + 8.0, cy), .LeftCenter, "this app", gui.font(11.5), glass.rgba(glass.TEAL, 200)) } else if row.collapsed {
+            let _ = ui.text(gui.pos2(name_end + 8.0, cy), .LeftCenter, "group total", gui.font(11.0), glass.text3())
+        }
+    }
+
+    let small = gui.font(12.5)
+    let _ = ui.text(gui.pos2(cols.pid.to, cy), .RightCenter, "${p.pid}", small, glass.text2())
+    if cols.user is .Some(u) {
+        let g = if p.user is .Some(name) { glass.elided(mut ui, name, u.to - u.from, small, glass.text2()) } else { glass.elided(mut ui, "—", u.to - u.from, small, glass.text2()) }
+        ui.galley(gui.pos2(u.from, cy - g.size().y / 2.0), g)
+    }
+
+    if row.cpu >= 0.5 {
+        let a = (28.0 + std.f32.min(row.cpu / 30.0, 1.0) * 120.0).to_u8()
+        heat_pill(mut ui, cols.cpu.from + 8.0, cols.cpu.to + 9.0, cy, glass.heat(std.f32.min(row.cpu * 2.5, 100.0)), a)
+    }
+    let _ = ui.text(gui.pos2(cols.cpu.to, cy), .RightCenter, fmt.percent(row.cpu), small, if row.cpu < 0.05 { glass.text3() } else { main })
+
+    let share = row.mem.to_f32() / mem_total.to_f32()
+    if share > 0.02 {
+        let a = (26.0 + std.f32.min(share / 0.25, 1.0) * 110.0).to_u8()
+        heat_pill(mut ui, cols.mem.from + 4.0, cols.mem.to + 9.0, cy, glass.PURPLE, a)
+    }
+    let _ = ui.text(gui.pos2(cols.mem.to, cy), .RightCenter, fmt.bytes(row.mem), small, main)
+    if cols.io is .Some(io) { let _ = ui.text(gui.pos2(io.to, cy), .RightCenter, fmt.rate(row.io), small, if row.io < 1.0 { glass.text3() } else { main }) }
+}

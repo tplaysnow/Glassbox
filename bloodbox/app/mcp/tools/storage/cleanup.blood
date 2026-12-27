@@ -1,0 +1,223 @@
+/// Cleaning up, and Windows' own Storage Sense. Port of that part of src/mcp/tools/storage.rs.
+namespace mcp.tools.storage
+
+priv fn safety(i: storage.CleanItem) -> str {
+    match i.safety {
+        .Safe => "safe"
+        .Review => "review"
+        .System => "windows"
+    }
+}
+
+/// The cleanup items, measured. The flag says whether that has finished.
+priv fn items(cx: mcp.Ctx, rescan: bool) -> (storage.CleanupState, bool) needs { os.Host } {
+    let hub = cx.back.stor
+    let asked = os.now()
+    let v = storage.StorView {}
+    hub.sync(mut v)
+    let anew = rescan || v.cleanup.updated is .None
+    if anew { hub.scan_cleanup() }
+    let ready = cx.wait(if anew { 25.0 } else { 2.0 }) {
+        hub.sync(mut v)
+        let c = v.cleanup
+        let all = !c.scanning && (!rescan || fresh_since(c.updated, asked)) && !c.items.any({ i => i.size is .None })
+        if all { Option.Some(true) } else { Option<bool>.None }
+    }
+    hub.sync(mut v)
+    (std.mem.replace(mut v.cleanup, storage.CleanupState {}), ready is .Some(_))
+}
+
+priv fn item_row(i: storage.CleanItem, admin: bool) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([("id", .Str(i.id.clone())), ("name", .Str(i.title.clone())), ("what", .Str(i.detail.clone())), ("safety", .Str(safety(i)))])
+    if i.size is .Some(b) { j = j.with("size_mb", mcp.tools.mb(b)).with("files", i.files.json()) } else { j.set("size_mb", .Str("still measuring")) }
+    if i.action == .Open {
+        let folders: Vec<mcp.json.Json> = [.Str(i.paths[n].clone()) for n in 0..std.num.min(i.paths.len(), 6)]
+        j.set("folders", .Arr(move folders))
+    }
+    if i.needs_admin && !admin { j.set("needs_administrator", .Bool(true)) }
+    if i.busy { j.set("being_cleaned", .Bool(true)) }
+    j
+}
+
+priv fn cleanup(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (c, done) = items(cx, a.flag("rescan"))
+    // Biggest first; what is as big stays in the hub's order.
+    c.items.sort_by({ x, y => (y.size ?? 0).cmp(x.size ?? 0) })
+    let rows: Vec<mcp.json.Json> = [item_row(i, cx.back.admin) for i in c.items]
+    let s = cx.back.stor.sense_now()
+    let j: mcp.json.Json = .Obj([("safe_to_clean_gb", mcp.tools.gb(c.reclaimable()))])
+    if !done { j.set("note", .Str("Some items are still being measured. Call again in a few seconds.")) }
+    if c.freed > 0 { j.set("freed_today_gb", mcp.tools.gb(c.freed)) }
+    mcp.tool.ok(j.with("items", .Arr(move rows)).with("storage_sense", sense_json(s)))
+}
+
+priv fn clean(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (c, _) = items(cx, false)
+    // Places in `c.items`.
+    let picked: Vec<u64> = []
+    for id in a.texts("ids") {
+        let .Some(at) = c.items.find_index({ i => std.text.eq_ignore_ascii_case(i.id, id) }) else { return .Err("There is no cleanup item \"${mcp.plain(id, 40)}\". list_cleanup shows them.") }
+        let i = c.items[at]
+        if i.action == .Open || i.safety == .Review {
+            let folder: str = if i.paths.is_empty() { "" } else { i.paths[0].clone() }
+            return .Err("${i.title} may matter to the user, so it can't be cleaned in one go. Look into it with analyze_space: $folder.")
+        }
+        if i.needs_admin && !cx.back.admin { return .Err("${i.title} needs administrator rights, which ${brand.NAME} doesn't have right now. If the user wants that, use restart_as_admin first.") }
+        if i.busy { return .Err("${i.title} is being cleaned already.") }
+        if i.size is .None { return .Err("${i.title} is still being measured. Try again in a few seconds.") }
+        if !picked.any({ p => c.items[p].id == i.id }) { picked.push(at) }
+    }
+    let total: u64 = 0
+    let bin = false
+    let lines: Vec<str> = []
+    let act: Vec<(str, Option<u64>)> = []
+    for p in picked {
+        let i = c.items[p]
+        let size = i.size ?? 0
+        total = total.saturating_add(size)
+        if i.action == .EmptyRecycleBin { bin = true }
+        if picked.len() > 1 { lines.push("${i.title} (${fmt.bytes(size)})") }
+        act.push((i.id.clone(), i.size))
+    }
+    let title = if picked.len() != 1 { "Clean up ${picked.len()} things" } else if bin { "Empty the Recycle Bin" } else { "Clean up: ${c.items[picked[0]].title}" }
+    let lost = if bin { "What is in the Recycle Bin can't be restored after this." } else { "These files are deleted for good. Files in use and new ones stay." }
+    cx.ask(mcp.Ask { title, detail: "Up to ${fmt.bytes(total)}", items: move lines, cost: .Permanent(lost) }, .Storage(.Clean(move act)))
+}
+
+/// Cleaning can take this long.
+const CLEAN_TIME: f64 = 900.0
+
+priv fn do_clean(hub: storage.StorHub, picked: Vec<(str, Option<u64>)>) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    for p in picked { hub.run_cleanup_of(p.0, p.1) }
+    let v = storage.StorView {}
+    let end = os.now().plus(CLEAN_TIME)
+    loop {
+        hub.sync(mut v)
+        if !v.cleanup.items.any({ i => i.busy && picked.any({ p => p.0 == i.id }) }) || os.now() >= end { break }
+        os.sleep_ms(50)
+    }
+    let results: Vec<mcp.json.Json> = []
+    let first: Option<str> = .None
+    let good: u64 = 0
+    for p in picked {
+        let ok = false
+        let say = "No result"
+        if v.cleanup.items.find_index({ i => i.id == p.0 }) is .Some(at) {
+            let i = v.cleanup.items[at]
+            ok = i.result_ok
+            if i.result is .Some(r) { say = r.clone() }
+        }
+        if ok { good += 1 }
+        if first is .None { first = .Some(say.clone()) }
+        results.push(.Obj([("id", .Str(p.0.clone())), ("worked", .Bool(ok)), ("result", .Str(move say))]))
+    }
+    if good == 0 { return .Err(first ?? "Nothing was cleaned.") }
+    let done = if results.len() == 1 { first ?? "Cleaned up" } else { "Cleaned up $good of ${picked.len()} things" }
+    mcp.tool.ok(.Obj([("done", .Str(move done)), ("results", .Arr(move results))]))
+}
+
+// ------------------------------------------------------------------ Storage Sense
+
+priv fn runs(days: u32) -> str {
+    match days {
+        0 => "when_low_on_space"
+        1 => "daily"
+        7 => "weekly"
+        30 => "monthly"
+        n => "every $n days"
+    }
+}
+
+priv const NO_SENSE: str = "Windows doesn't offer Storage Sense here."
+
+priv fn sense_json(s: storage.StorageSense) -> mcp.json.Json {
+    if !s.available { return .Str(s.error.clone() ?? NO_SENSE) }
+    let j: mcp.json.Json = .Obj([
+        ("on", .Bool(s.enabled)), ("runs", .Str(runs(s.cadence_days))), ("temporary_files", .Bool(s.delete_temp_files))
+        ("recycle_bin_days", s.recycle_bin_days.json()), ("downloads_days", s.downloads_days.json()), ("onedrive_days", s.cloud_days.json())
+    ])
+    if s.managed { j.set("note", .Str("Set by the user's organization; it can't be changed here.")) }
+    j
+}
+
+/// What an AI app wants changed; None leaves a setting as it is.
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    pub on: Option<bool> = .None
+    pub runs: Option<u32> = .None
+    pub temporary: Option<bool> = .None
+    pub bin: Option<u32> = .None
+    pub downloads: Option<u32> = .None
+    pub cloud: Option<u32> = .None
+}
+
+priv fn edit_of(a: mcp.tool.Args) -> Edit {
+    let every: Option<u32> = .None
+    if a.text("runs") is .Some(r) { every = .Some(if r == "daily" { 1 } else if r == "weekly" { 7 } else if r == "monthly" { 30 } else { 0 }) }
+    Edit {
+        on: if a.has("on") { .Some(a.flag("on")) } else { .None }, runs: every
+        temporary: if a.has("temporary_files") { .Some(a.flag("temporary_files")) } else { .None }
+        bin: days_of(a, "recycle_bin_days"), downloads: days_of(a, "downloads_days"), cloud: days_of(a, "onedrive_days")
+    }
+}
+
+priv fn days_of(a: mcp.tool.Args, name: str) -> Option<u32> { if a.int(name) is .Some(d) { .Some(d.to_u32()) } else { .None } }
+
+priv fn change(e: Edit, mut s: storage.StorageSense) {
+    s.enabled = e.on ?? s.enabled
+    s.cadence_days = e.runs ?? s.cadence_days
+    s.delete_temp_files = e.temporary ?? s.delete_temp_files
+    s.recycle_bin_days = e.bin ?? s.recycle_bin_days
+    s.downloads_days = e.downloads ?? s.downloads_days
+    s.cloud_days = e.cloud ?? s.cloud_days
+}
+
+priv fn onoff(b: bool) -> str { if b { "on" } else { "off" } }
+priv fn after(d: u32) -> str { if d == 0 { "never" } else { "after $d day${util.s(d.to_u64())}" } }
+
+/// What changes, in words, for the user to decide on; nothing if nothing does.
+priv fn changes(now: storage.StorageSense, new: storage.StorageSense) -> Vec<str> {
+    let lines: Vec<str> = []
+    if new.enabled != now.enabled { lines.push("Storage Sense: ${onoff(new.enabled)}") }
+    if new.cadence_days != now.cadence_days { lines.push("Runs: ${runs(new.cadence_days).replace("_", " ")}") }
+    if new.delete_temp_files != now.delete_temp_files { lines.push("Delete temporary files: ${onoff(new.delete_temp_files)}") }
+    if new.recycle_bin_days != now.recycle_bin_days { lines.push("Empty old Recycle Bin items: ${after(new.recycle_bin_days)}") }
+    if new.downloads_days != now.downloads_days { lines.push("Delete unopened downloads: ${after(new.downloads_days)}") }
+    if new.cloud_days != now.cloud_days { lines.push("Make unused OneDrive files online-only: ${after(new.cloud_days)}") }
+    if lines.is_empty() || !starts(now, new) { return lines }
+    // Switched on, it also starts to do what was set some time ago.
+    if new.downloads_days > 0 && new.downloads_days == now.downloads_days { lines.push("Set earlier: delete unopened downloads ${after(new.downloads_days)}") }
+    if new.recycle_bin_days > 0 && new.recycle_bin_days == now.recycle_bin_days { lines.push("Set earlier: empty old Recycle Bin items ${after(new.recycle_bin_days)}") }
+    if new.cloud_days > 0 && new.cloud_days == now.cloud_days { lines.push("Set earlier: make unused OneDrive files online-only ${after(new.cloud_days)}") }
+    lines
+}
+
+priv fn starts(now: storage.StorageSense, new: storage.StorageSense) -> bool { new.enabled && !now.enabled }
+
+/// Files in Downloads are the user's own: say so when Windows will begin to delete them, or at another time.
+priv fn cost_of(now: storage.StorageSense, new: storage.StorageSense) -> mcp.Cost {
+    if new.downloads_days > 0 && (starts(now, new) || new.downloads_days != now.downloads_days) { .Care("Windows will delete unopened files from your Downloads folder.") } else { .Free }
+}
+
+priv fn sense(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let now = cx.back.stor.sense_now()
+    let (ask, edit) = sense_request(now, a)?
+    cx.ask(move ask, .Storage(.Sense(edit)))
+}
+
+/// What to ask the user, given the settings as they are, and what to do then.
+priv fn sense_request(now: storage.StorageSense, a: mcp.tool.Args) -> Result<(mcp.Ask, Edit), str> {
+    if !now.available { return .Err(now.error.clone() ?? NO_SENSE) }
+    if now.managed { return .Err("The user's organization manages Storage Sense, so it can't be changed here.") }
+    let edit = edit_of(a)
+    let new = now.clone()
+    change(edit, mut new)
+    let lines = changes(now, new)
+    if lines.is_empty() { return .Err("Storage Sense is already set like that.") }
+    .Ok((mcp.Ask { title: "Change Storage Sense", detail: "Windows' own automatic cleanup", items: move lines, cost: cost_of(now, new) }, edit))
+}
+
+priv fn do_sense(hub: storage.StorHub, edit: Edit) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let s = hub.change_sense({ mut s => change(edit, mut s) })?
+    mcp.tool.ok(.Obj([("done", .Str("Changed Storage Sense")), ("now", sense_json(s))]))
+}

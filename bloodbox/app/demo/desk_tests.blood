@@ -1,0 +1,89 @@
+namespace demo
+
+test "the sampler's queue: icons once, a sample a second, sooner when asked" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = World.new("")
+        w.begin_frame(0.0)
+        provide { ProcsLabDesk(w) } {
+            let first = desk.Procs.take()
+            assert first.icons.len() > 0
+            assert first.snapshot is .Some(_)
+            // Whatever came before second 0 is handed out one by one.
+            for _ in 0..500 { if !(desk.Procs.take().snapshot is .Some(_)) { break } }
+            let again = desk.Procs.take()
+            assert again.icons.is_empty() && !(again.snapshot is .Some(_))
+            w.begin_frame(0.5)
+            assert !(desk.Procs.take().snapshot is .Some(_))
+            w.begin_frame(1.01)
+            assert desk.Procs.take().snapshot is .Some(_)
+            w.begin_frame(1.05)
+            assert !(desk.Procs.take().snapshot is .Some(_))
+            desk.Procs.refresh_now()
+            w.begin_frame(1.1)
+            assert desk.Procs.take().snapshot is .Some(_)
+        }
+    } }
+}
+
+test "an empty PC has no samples" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = World.new("empty")
+        for i in 0..4u64 { w.begin_frame(i.to_f64()) }
+        provide { ProcsLabDesk(w) } {
+            let n = desk.Procs.take()
+            assert n.icons.is_empty() && !(n.snapshot is .Some(_))
+        }
+    } }
+}
+
+test "ending a process is only said" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = World.new("")
+        w.begin_frame(0.0)
+        provide { ProcsLabDesk(w) } {
+            let .Some(s) = desk.Procs.take().snapshot else { assert false; return }
+            assert desk.Procs.end(s, 4_000_000_000, 1, false) == .Err("That process has already exited.")
+            for p in s.procs {
+                let said = desk.Procs.end(s, p.pid, p.create, false)
+                if tasks.is_protected(p) { assert said == .Err("${p.name} is critical to Windows. ${brand.NAME} won't end it.") } else { assert said == .Ok("Ended ${p.name}") }
+                // The same PID with another start is somebody else.
+                assert desk.Procs.end(s, p.pid, p.create + 1, false) == .Err("That process has already exited.")
+            }
+        }
+    } }
+}
+
+test "views are remade only when something in them changed" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = World.new("")
+        w.begin_frame(0.0)
+        provide { NetLabDesk(w), StorLabDesk(w) } {
+            let (n, s) = (net.NetView {}, storage.StorView {})
+            desk.Net.sync(mut n)
+            desk.Stor.sync(mut s)
+            let (a, b) = (n.gens[0], s.gens[0])
+            assert a > 0 && b > 0
+            desk.Net.sync(mut n)
+            desk.Stor.sync(mut s)
+            assert n.gens[0] == a && s.gens[0] == b
+            w.begin_frame(3.0)
+            desk.Net.sync(mut n)
+            assert n.gens[0] > a
+        }
+    } }
+}
+
+test "GLASSBOX_GPU_PIDS gives the biggest programs' PIDs to the graphics card's" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = World.new("")
+        w.begin_frame(0.0)
+        provide { ProcsLabDesk(w), GpuLabDesk(w, "", true) } {
+            let .Some(s) = desk.Procs.take().snapshot else { assert false; return }
+            let big = biggest(s, 8)
+            assert big.len() == 8
+            let v = gpu.GpuView {}
+            desk.Gpu.sync(mut v)
+            assert v.procs.len() > 0 && big.contains(v.procs[0].pid)
+        }
+    } }
+}

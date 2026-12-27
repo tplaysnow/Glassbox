@@ -1,0 +1,133 @@
+/// The Recycle Bin: moving things into it, how full it is, and emptying it. Port of that part of
+/// `src/storage/actions.rs`.
+namespace storage.actions
+
+/// What comes after the last backslash; all of `path` when there is none.
+priv fn last_part(path: str) -> str {
+    match (try std.text.rfind(path, "\\")).ok() { .Some(i) => path[i + 1..].clone(), .None => path.clone() }
+}
+
+priv fn display_name(path: str) -> str {
+    let t = util.trim_end_matches(plain_path(path), "\\")
+    let last = last_part(t)
+    if last.is_empty() { t } else { last }
+}
+
+/// Checks that the folder `path` is in really is where the path says, and keeps it there until the handle this returns
+/// is closed. (Swapped for a link after the user looked at it, a harmless path could lead into a protected folder.)
+/// Ok(None) where Windows can't tell, on network and some virtual drives.
+priv fn pin_folder_of(path: str) -> Result<Option<u64>, str> needs { os.Host } {
+    let .Some(end) = (try std.text.rfind(path, "\\")).ok() else { return .Ok(.None) }
+    if path.starts_with("\\\\") || storage.analyzer.is_remote_drive(path) { return .Ok(.None) }
+    let folder = path[0..end + 1]
+    // Not letting others delete or rename it is what keeps it in place; if one already may, checking has to do.
+    let h = open_folder_handle(folder, os.FILE_SHARE_READ | os.FILE_SHARE_WRITE)
+    if h == 0 { h = open_folder_handle(folder, os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE) }
+    if h == 0 { return .Ok(.None) }
+    let .Some(real) = path_of_handle(h, 0) else { return .Ok(.Some(h)) }
+    if bare(real) != bare(folder) {
+        let _ = os.Kernel.close(h)
+        return .Err("“${display_name(path)}” is in another place now than when it was looked at, so it wasn't moved. Analyze the folder again.")
+    }
+    .Ok(.Some(h))
+}
+
+/// 0 if it can't be opened.
+priv fn open_folder_handle(folder: str, share: u32) -> u64 needs { os.Host } {
+    // Longer paths only work in the long form.
+    let path = if folder.len() < 240 { folder.clone() } else { "${long_text(folder)}\\" }
+    let h = os.Kernel.create_file(os.wide(path), os.GENERIC_READ, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if h == os.INVALID_HANDLE { 0 } else { h }
+}
+
+priv fn bare(path: str) -> str { folded(util.trim_end_matches(plain_path(path), "\\")) }
+
+/// `p` the way the shell takes it, if it is there and may go.
+priv fn recyclable(p: str) -> Result<str, str> needs { os.Host } {
+    let q = plain_path(p)
+    if q.len() > 3 { q = util.trim_end_matches(q, "\\") }
+    // The shell treats * and ? as wildcards; real names can't contain them.
+    if q.contains("*") || q.contains("?") || NPath.parse(q) is .None { return .Err("“$p” isn't a full path to a file or folder.") }
+    if is_protected(p) || is_protected(q) { return .Err("“${display_name(q)}” is protected; ${brand.NAME} won't delete it.") }
+    // Windows drops dots and spaces at the end of a path: asked to move "a.txt.", it would take "a.txt".
+    if full_path(q) is .Some(w) && w != q { return .Err("Windows would take “$q” for “$w”, so it wasn't moved to the Recycle Bin.") }
+    if !exists(q) { return .Err("“${display_name(q)}” no longer exists.") }
+    .Ok(q)
+}
+
+/// Move files/folders to the Recycle Bin (never a permanent delete). Refuses protected paths.
+pub fn recycle(paths: Vec<str>) -> Result<(), str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    if paths.is_empty() { return .Err("Nothing to move to the Recycle Bin.") }
+    let plain: Vec<str> = []
+    for p in paths {
+        let q = recyclable(p)?
+        if !plain.any({ x => std.text.eq_ignore_ascii_case(x, q) }) { plain.push(q) }
+    }
+    let pins: Vec<u64> = []
+    let moved = pin_and_move(plain, mut pins)
+    for h in pins { let _ = os.Kernel.close(h) }
+    moved
+}
+
+/// Pins the folders of `plain`, whose handles go to `pins`, and moves what it names.
+priv fn pin_and_move(plain: Vec<str>, mut pins: Vec<u64>) -> Result<(), str> needs { os.Host } {
+    for p in plain {
+        match move pin_folder_of(p) {
+            .Ok(h) => { if h is .Some(x) { pins.push(x) } }
+            .Err(why) => { return .Err(why) }
+        }
+    }
+    let undo = com()
+    defer if undo { os.Shell.co_uninit() }
+    // Every path with a NUL behind it, and one more NUL.
+    let list: Vec<u16> = []
+    for p in plain { list.append_copy(os.wide(p)) }
+    list.push(0)
+    let from = os.alloc(list.len() * 2)
+    defer os.free(from)
+    let _ = os.Kernel.copy_in_wide(os.ptr(from), list, std.ffi.CSize.from_u64(list.len() * 2))
+    // FO_DELETE with FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOF_NOERRORUI, FOF_SILENT
+    let op = os.FileOperation { what: 3, from, flags: 0x40 | 0x10 | 0x4000 | 0x400 | 4 }
+    let code = os.Actions.file_operation(mut op)
+    if op.aborted != 0 { return .Err(CANCELLED) }
+    if code != 0 { return .Err(recycle_error(code.to_u32(), display_name(plain[0]))) }
+    // Trust but verify: anything still there wasn't recycled.
+    for p in plain { if exists(p) { return .Err("Couldn't move “${display_name(p)}” to the Recycle Bin; it may be open in another app.") } }
+    .Ok(())
+}
+
+priv const CANCELLED: str = "Cancelled; anything not yet moved was left in place."
+
+priv fn recycle_error(code: u32, first: str) -> str {
+    match code {
+        ERROR_CANCELLED => CANCELLED
+        os.ERROR_ACCESS_DENIED | 0x78 => "Access to “$first” was denied."
+        32 | 33 => "“$first” is open in another app. Close it and try again."
+        2 | 3 | 0x7C => "“$first” no longer exists."
+        e => "Windows couldn't move “$first” to the Recycle Bin (error 0x${std.text.fmt_hex_u64(e.to_u64(), 1)})."
+    }
+}
+
+/// (bytes, items) in the Recycle Bins of all drives.
+pub fn recycle_bin_size() -> Option<(u64, u64)> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let info = os.BinInfo {}
+    if os.Actions.bin_info(.None, mut info) < 0 { return .None }
+    .Some((std.num.max(info.bytes, 0).to_u64(), std.num.max(info.items, 0).to_u64()))
+}
+
+/// Empty the Recycle Bin on all drives (permanent).
+pub fn empty_recycle_bin() -> Result<(), str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let undo = com()
+    defer if undo { os.Shell.co_uninit() }
+    // SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND
+    let code = os.Actions.empty_bin(0, .None, 1 | 2 | 4)
+    // An already-empty bin reports a failure on some builds.
+    if code >= 0 || recycle_bin_size() is .Some((_, 0)) { return .Ok(()) }
+    .Err("Windows couldn't empty the Recycle Bin (error 0x${std.text.fmt_hex_u64(code.to_u32().to_u64(), 8)}).")
+}

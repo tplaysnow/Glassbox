@@ -1,0 +1,356 @@
+/// Drawings for the Network tab: kinds of devices and of links. Port of src/netui/glyphs.rs.
+///
+/// Every glyph is line art on a unit box (-0.5 to 0.5 each way, scaled by `size`) with strokes that grow with the
+/// size, a faint fill on closed bodies, and fewer details below about 18 points so small glyphs stay crisp.
+namespace netui.glyphs
+
+/// The accent of a device kind, for its glass badge and glow.
+pub fn kind_color(kind: net.DeviceKind) -> gui.Color {
+    match kind {
+        .Router => glass.TEAL
+        .ThisPc => glass.BLUE
+        .Computer => gui.rgb(110, 172, 255)
+        .Phone => glass.PURPLE
+        .Tablet => gui.rgb(172, 150, 255)
+        .Tv => glass.ORANGE
+        .Speaker => gui.rgb(255, 96, 152)
+        .Printer => gui.rgb(52, 212, 172)
+        .Camera => glass.RED
+        .Console => gui.rgb(236, 82, 214)
+        .Nas => gui.rgb(46, 214, 236)
+        .Iot => glass.GREEN
+        .Unknown => gui.rgb(150, 160, 182)
+    }
+}
+
+/// The glyph of a device kind around `c`, about `size` points across.
+pub fn device(mut ui: gui.Ui, c: gui.Pos2, size: f32, kind: net.DeviceKind, color: gui.Color) {
+    let g = Pen.new(c, size, color)
+    match kind {
+        .Router => {
+            rrect(mut ui, g, -0.44, 0.04, 0.44, 0.36, 0.09, true)
+            line(mut ui, g, [(-0.27, 0.04), (-0.33, -0.36)])
+            line(mut ui, g, [(0.27, 0.04), (0.33, -0.36)])
+            if g.detail > 0 { for x in [-0.27f32, -0.14, -0.01] { dot(mut ui, g, x, 0.2, 0.042) } } else { for x in [-0.24f32, -0.08] { dot(mut ui, g, x, 0.2, 0.042) } }
+            if g.detail > 0 {
+                arc(mut ui, g, 0.0, -0.02, 0.11, -132.0, -48.0)
+                arc(mut ui, g, 0.0, -0.02, 0.22, -128.0, -52.0)
+            }
+        }
+        .ThisPc => {
+            rrect(mut ui, g, -0.45, -0.37, 0.45, 0.2, 0.07, true)
+            line(mut ui, g, [(0.0, 0.21), (0.0, 0.35)])
+            line(mut ui, g, [(-0.19, 0.37), (0.19, 0.37)])
+        }
+        .Computer => {
+            rrect(mut ui, g, -0.34, -0.33, 0.34, 0.14, 0.06, true)
+            line(mut ui, g, [(-0.47, 0.26), (0.47, 0.26)])
+        }
+        .Phone => {
+            rrect(mut ui, g, -0.23, -0.43, 0.23, 0.43, 0.1, true)
+            if g.detail > 0 { fill_rrect(mut ui, g, -0.07, -0.335, 0.07, -0.285, 0.03) } else { dot(mut ui, g, 0.0, -0.3, 0.04) }
+        }
+        .Tablet => {
+            rrect(mut ui, g, -0.33, -0.41, 0.33, 0.41, 0.07, true)
+            dot(mut ui, g, 0.0, -0.27, 0.035)
+            if g.detail > 0 { line(mut ui, g, [(-0.08, 0.27), (0.08, 0.27)]) }
+        }
+        .Tv => {
+            rrect(mut ui, g, -0.47, -0.33, 0.47, 0.22, 0.05, true)
+            line(mut ui, g, [(-0.29, 0.23), (-0.35, 0.37)])
+            line(mut ui, g, [(0.29, 0.23), (0.35, 0.37)])
+            if g.detail > 0 { ui.polygon([g.at(-0.06, -0.17), g.at(0.12, -0.055), g.at(-0.06, 0.06)], g.color, gui.NO_STROKE) }
+        }
+        .Speaker => {
+            rrect(mut ui, g, -0.29, -0.43, 0.29, 0.43, 0.09, true)
+            if g.detail > 0 { circle(mut ui, g, 0.0, -0.22, 0.075, false) } else { dot(mut ui, g, 0.0, -0.23, 0.05) }
+            circle(mut ui, g, 0.0, 0.12, 0.17, false)
+            dot(mut ui, g, 0.0, 0.12, 0.05)
+        }
+        .Printer => {
+            line(mut ui, g, [(-0.24, -0.13), (-0.24, -0.41), (0.24, -0.41), (0.24, -0.13)])
+            rrect(mut ui, g, -0.45, -0.14, 0.45, 0.19, 0.07, true)
+            line(mut ui, g, [(-0.24, 0.19), (-0.24, 0.41), (0.24, 0.41), (0.24, 0.19)])
+            dot(mut ui, g, 0.3, 0.02, 0.04)
+            if g.detail > 1 { line(mut ui, g, [(-0.12, 0.3), (0.12, 0.3)]) }
+        }
+        .Camera => {
+            line(mut ui, g, [(-0.19, -0.23), (-0.13, -0.35), (0.13, -0.35), (0.19, -0.23)])
+            rrect(mut ui, g, -0.45, -0.23, 0.45, 0.35, 0.09, true)
+            circle(mut ui, g, 0.0, 0.06, 0.17, false)
+            if g.detail > 0 {
+                dot(mut ui, g, 0.0, 0.06, 0.06)
+                dot(mut ui, g, 0.31, -0.1, 0.035)
+            }
+        }
+        .Console => {
+            spline(mut ui, g, CONTROLLER, false)
+            if g.detail > 0 {
+                line(mut ui, g, [(-0.32, -0.02), (-0.14, -0.02)])
+                line(mut ui, g, [(-0.23, -0.11), (-0.23, 0.07)])
+                dot(mut ui, g, 0.19, -0.05, 0.045)
+                dot(mut ui, g, 0.3, 0.04, 0.045)
+            } else {
+                dot(mut ui, g, -0.22, -0.02, 0.05)
+                dot(mut ui, g, 0.22, -0.02, 0.05)
+            }
+        }
+        .Nas => if g.detail > 0 { for s in [(-0.42f32, -0.17f32), (-0.12, 0.13), (0.18, 0.43)] { slot(mut ui, g, s.0, s.1) } } else { for s in [(-0.38f32, -0.04f32), (0.04, 0.38)] { slot(mut ui, g, s.0, s.1) } }
+        .Iot => {
+            line(mut ui, g, [(-0.45, -0.01), (0.0, -0.41), (0.45, -0.01)])
+            line(mut ui, g, [(-0.32, -0.13), (-0.32, 0.39), (0.32, 0.39), (0.32, -0.13)])
+            dot(mut ui, g, 0.0, 0.25, 0.05)
+            if g.detail > 0 { arc(mut ui, g, 0.0, 0.25, 0.15, -140.0, -40.0) }
+        }
+        .Unknown => {
+            rrect(mut ui, g, -0.28, -0.28, 0.28, 0.28, 0.07, true)
+            if g.detail > 0 { for k in [-0.14f32, 0.0, 0.14] { pins(mut ui, g, k) } } else { for k in [-0.1f32, 0.1] { pins(mut ui, g, k) } }
+            if g.detail > 1 { let _ = ui.text(g.at(0.0, 0.01), .Center, "?", gui.font_sb(size * 0.34), color) } else { fill_rrect(mut ui, g, -0.09, -0.09, 0.09, 0.09, 0.03) }
+        }
+    }
+}
+
+/// One drive of a NAS.
+priv fn slot(mut ui: gui.Ui, g: Pen, y0: f32, y1: f32) {
+    rrect(mut ui, g, -0.4, y0, 0.4, y1, 0.06, true)
+    let m = (y0 + y1) * 0.5
+    dot(mut ui, g, 0.25, m, 0.04)
+    if g.detail > 1 { line(mut ui, g, [(-0.26, m), (-0.02, m)]) }
+}
+
+/// The pins of a chip at `k`, on all four sides.
+priv fn pins(mut ui: gui.Ui, g: Pen, k: f32) {
+    line(mut ui, g, [(k, -0.29), (k, -0.42)])
+    line(mut ui, g, [(k, 0.29), (k, 0.42)])
+    line(mut ui, g, [(-0.29, k), (-0.42, k)])
+    line(mut ui, g, [(0.29, k), (0.42, k)])
+}
+
+/// The outline of a game controller, for a smooth curve through these points.
+priv const CONTROLLER: [(f32, f32); 14] = [
+    (-0.25, -0.2), (0.25, -0.2), (0.4, -0.13), (0.47, 0.08), (0.46, 0.27), (0.36, 0.33), (0.24, 0.22)
+    (0.12, 0.13), (-0.12, 0.13), (-0.24, 0.22), (-0.36, 0.33), (-0.46, 0.27), (-0.47, 0.08), (-0.4, -0.13)
+]
+
+priv const SHIELD: [(f32, f32); 10] = [
+    (0.0, -0.43), (0.2, -0.36), (0.35, -0.31), (0.34, 0.0), (0.22, 0.25)
+    (0.0, 0.43), (-0.22, 0.25), (-0.34, 0.0), (-0.35, -0.31), (-0.2, -0.36)
+]
+
+/// The glyph of a link: a Wi‑Fi fan, an Ethernet port, a VPN shield, a globe for the rest …
+pub fn link(mut ui: gui.Ui, c: gui.Pos2, size: f32, kind: net.LinkKind, color: gui.Color) {
+    let g = Pen.new(c, size, color)
+    match kind {
+        .WiFi => {
+            dot(mut ui, g, 0.0, 0.3, 0.065)
+            if g.detail > 0 { for r in [0.24f32, 0.44, 0.64] { arc(mut ui, g, 0.0, 0.3, r, -136.0, -44.0) } } else { for r in [0.3f32, 0.58] { arc(mut ui, g, 0.0, 0.3, r, -136.0, -44.0) } }
+        }
+        .Ethernet => {
+            outline(mut ui, g, [
+                g.at(-0.39, -0.31), g.at(0.39, -0.31), g.at(0.39, 0.17), g.at(0.2, 0.17), g.at(0.2, 0.33), g.at(-0.2, 0.33), g.at(-0.2, 0.17), g.at(-0.39, 0.17)
+            ], false)
+            if g.detail > 0 { for x in [-0.18f32, -0.06, 0.06, 0.18] { line(mut ui, g, [(x, -0.31), (x, -0.15)]) } } else { for x in [-0.12f32, 0.12] { line(mut ui, g, [(x, -0.31), (x, -0.15)]) } }
+        }
+        .Vpn => {
+            spline(mut ui, g, SHIELD, true)
+            if g.detail > 0 {
+                fill_rrect(mut ui, g, -0.13, -0.02, 0.13, 0.19, 0.035)
+                arc(mut ui, g, 0.0, -0.03, 0.085, 180.0, 360.0)
+            } else { dot(mut ui, g, 0.0, 0.02, 0.08) }
+        }
+        .Virtual => {
+            let hex: [(f32, f32); 6] = [(0.0, 0.0); 6]
+            for i in 0..6u64 {
+                let d = direction(radians(-90.0 + 60.0 * i.to_f32()))
+                hex[i] = (0.43 * d.x, 0.43 * d.y)
+            }
+            let points = ui.take_points()
+            for h in hex { points.push(g.at(h.0, h.1)) }
+            outline(mut ui, g, points, true)
+            ui.give_points(move points)
+            line(mut ui, g, [hex[5], (0.0, 0.0), hex[1]])
+            line(mut ui, g, [(0.0, 0.0), hex[3]])
+        }
+        .Cellular => {
+            let i: f32 = 0.0
+            for h in [0.26f32, 0.46, 0.66, 0.86] {
+                let x = -0.33 + i * 0.22
+                fill_rrect(mut ui, g, x - 0.065, 0.43 - h, x + 0.065, 0.43, 0.035)
+                i += 1.0
+            }
+        }
+        .Bluetooth => line(mut ui, g, [(-0.2, -0.19), (0.2, 0.2), (0.0, 0.4), (0.0, -0.4), (0.2, -0.2), (-0.2, 0.19)])
+        .Loopback => {
+            arc(mut ui, g, 0.0, 0.0, 0.33, -50.0, 250.0)
+            // An arrowhead at the arc's start, pointing back along the way.
+            let d = direction(radians(-50.0))
+            let (x, y) = (0.33 * d.x, 0.33 * d.y)
+            line(mut ui, g, [(x - 0.17, y - 0.01), (x, y), (x + 0.01, y + 0.17)])
+        }
+        .Other => {
+            circle(mut ui, g, 0.0, 0.0, 0.41, true)
+            line(mut ui, g, [(-0.41, 0.0), (0.41, 0.0)])
+            ellipse(mut ui, g, 0.0, 0.0, 0.17, 0.41)
+            if g.detail > 1 {
+                line(mut ui, g, [(-0.35, -0.21), (0.35, -0.21)])
+                line(mut ui, g, [(-0.35, 0.21), (0.35, 0.21)])
+            }
+        }
+    }
+}
+
+/// A device's glyph in a round glass badge of its kind's colour, for rows, places on the map and details.
+pub fn device_badge(mut ui: gui.Ui, c: gui.Pos2, diameter: f32, kind: net.DeviceKind, online: bool) { device_badge_hot(mut ui, c, diameter, kind, online, 0.0) }
+
+/// The same, brighter under the pointer (`hot` is 0..1).
+pub fn device_badge_hot(mut ui: gui.Ui, c: gui.Pos2, diameter: f32, kind: net.DeviceKind, online: bool, hot: f32) {
+    orb(mut ui, c, diameter, kind_color(kind), online, hot)
+    device(mut ui, c, std.f32.max(diameter, 4.0) * 0.54, kind, ink(kind_color(kind), online))
+}
+
+/// A link's glyph in the same glass bead, for lists of adapters and badges.
+pub fn link_badge(mut ui: gui.Ui, c: gui.Pos2, diameter: f32, kind: net.LinkKind, color: gui.Color, up: bool) {
+    orb(mut ui, c, diameter, color, up, 0.0)
+    link(mut ui, c, std.f32.max(diameter, 4.0) * 0.54, kind, ink(color, up))
+}
+
+priv fn ink(color: gui.Color, lit: bool) -> gui.Color { if lit { glass.lerp_color(color, gui.WHITE, 0.82) } else { gui.rgba(225, 228, 240, 120) } }
+
+/// A bead of tinted glass: it glows when lit, is lighter at the top and deeper at the bottom, and has the capsule's
+/// sheen, lens band and rim.
+priv fn orb(mut ui: gui.Ui, c: gui.Pos2, diameter: f32, color: gui.Color, lit: bool, hover: f32) {
+    let d = std.f32.max(diameter, 4.0)
+    let r = gui.rect_around(c, d, d)
+    let hot = std.f32.clamp(hover, 0.0, 1.0)
+    if lit { glass.glow(mut ui, r.shrink(d * 0.06), d * 0.5, glass.rgba(color, (54.0 + 50.0 * hot).to_u8()), std.f32.clamp(d * 0.42, 8.0, 30.0)) }
+    let (top, bottom): (f32, f32) = if lit { (62.0, 112.0) } else { (14.0, 26.0) }
+    glass.gradient_rrect(mut ui, r, d * 0.5, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.25), (top + 30.0 * hot).to_u8()), glass.rgba(color, (bottom + 30.0 * hot).to_u8()))
+    glass.capsule(mut ui, r, hot, .Some((color, if lit { 0.16 } else { 0.05 })))
+}
+
+// ------------------------------------------------------------------ pen
+
+/// Draws in glyph units: (0, 0) is the centre, 0.5 either way the edges of the box.
+@derive(Copy)
+priv struct Pen {
+    c: gui.Pos2
+    size: f32
+    /// Width of its lines.
+    w: f32
+    color: gui.Color
+    fill: gui.Color
+    /// How much small detail to draw: 0 below 18 points, 1 below 28, else 2.
+    detail: u8
+}
+
+priv fn Pen.new(c: gui.Pos2, size: f32, color: gui.Color) -> Pen {
+    let s = std.f32.max(size, 4.0)
+    Pen { c, size: s, w: std.f32.clamp(0.25 + s * 0.066, 1.2, 4.2), color, fill: color.faded(0.16), detail: if s < 18.0 { 0 } else if s < 28.0 { 1 } else { 2 } }
+}
+
+priv fn Pen.at(g: Pen, x: f32, y: f32) -> gui.Pos2 { gui.pos2(g.c.x + x * g.size, g.c.y + y * g.size) }
+priv fn Pen.stroke(g: Pen) -> gui.Stroke { gui.stroke(g.w, g.color) }
+
+priv fn radians(degrees: f32) -> f32 { degrees * 0.017453292519943295 }
+
+/// Cosine and sine. In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+priv fn direction(a: f32) -> gui.Vec2 { gui.vec2(std.f64.cos(a.to_f64()).to_f32(), std.f64.sin(a.to_f64()).to_f32()) }
+
+priv fn line(mut ui: gui.Ui, g: Pen, at: [(f32, f32)]) {
+    let points = ui.take_points()
+    for p in at { points.push(g.at(p.0, p.1)) }
+    stroke_open(mut ui, g, points)
+    ui.give_points(move points)
+}
+
+priv fn stroke_open(mut ui: gui.Ui, g: Pen, points: [gui.Pos2]) {
+    // Round ends, only on solid colours: where see-through shapes overlap there would be darker spots.
+    if points.len() > 0 && g.color.a >= 250 {
+        ui.disc(points[0], g.w * 0.5, g.color)
+        ui.disc(points[points.len() - 1], g.w * 0.5, g.color)
+    }
+    ui.line(points, g.stroke())
+}
+
+/// A closed outline, over the faint fill of the body if `fill`. The fill is a fan around the middle: a fan from the
+/// first corner, as the tessellator makes it, has slivers that leave faint seams.
+priv fn outline(mut ui: gui.Ui, g: Pen, points: [gui.Pos2], fill: bool) {
+    if fill && points.len() >= 3 {
+        let n = points.len().to_u32()
+        let sum = gui.Vec2 {}
+        for p in points { sum = sum.plus(gui.vec2(p.x, p.y)) }
+        let mid = sum.over(n.to_f32())
+        ui.begin_mesh()
+        ui.vertex(gui.pos2(mid.x, mid.y), g.fill)
+        for p in points { ui.vertex(p, g.fill) }
+        for i in 0..n { ui.triangle(0, 1 + i, 1 + (i + 1) % n) }
+        ui.end_mesh()
+    }
+    ui.closed_line(points, g.stroke())
+}
+
+/// An outlined rounded rectangle, with the faint fill of the body if `fill`.
+priv fn rrect(mut ui: gui.Ui, g: Pen, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, fill: bool) {
+    // Smaller by half a stroke, so that the line's outer edge is on the box.
+    let at = gui.rect(g.at(x0, y0), g.at(x1, y1)).shrink(g.w * 0.5)
+    if !at.is_positive() { return }
+    let points = ui.take_points()
+    glass.rounded_points(mut points, at, std.f32.max(r * g.size - g.w * 0.5, 0.5))
+    outline(mut ui, g, points, fill)
+    ui.give_points(move points)
+}
+
+priv fn fill_rrect(mut ui: gui.Ui, g: Pen, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) { glass.gradient_rrect(mut ui, gui.rect(g.at(x0, y0), g.at(x1, y1)), r * g.size, g.color, g.color) }
+
+priv fn circle(mut ui: gui.Ui, g: Pen, x: f32, y: f32, r: f32, fill: bool) {
+    let c = g.at(x, y)
+    let radius = std.f32.max(r * g.size, g.w)
+    if fill { ui.disc(c, radius, g.fill) }
+    ui.ring(c, radius, g.stroke())
+}
+
+priv fn ellipse(mut ui: gui.Ui, g: Pen, x: f32, y: f32, rx: f32, ry: f32) {
+    let points = ui.take_points()
+    for i in 0..28u64 {
+        let d = direction(i.to_f32() / 28.0 * 6.2831853071795864)
+        points.push(g.at(x + rx * d.x, y + ry * d.y))
+    }
+    ui.closed_line(points, g.stroke())
+    ui.give_points(move points)
+}
+
+/// A dot, never thinner than a line so that it reads at small sizes.
+priv fn dot(mut ui: gui.Ui, g: Pen, x: f32, y: f32, r: f32) { ui.disc(g.at(x, y), std.f32.max(r * g.size, g.w * 0.62), g.color) }
+
+/// An arc in degrees: 0 is right, 90 is down.
+priv fn arc(mut ui: gui.Ui, g: Pen, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    let n = std.num.clamp(std.f32.ceil(std.f32.abs(to - from) / 12.0).to_u64(), 4, 40)
+    let points = ui.take_points()
+    for i in 0..n + 1 {
+        let d = direction(radians(from + (to - from) * i.to_f32() / n.to_f32()))
+        points.push(g.at(x + r * d.x, y + r * d.y))
+    }
+    stroke_open(mut ui, g, points)
+    ui.give_points(move points)
+}
+
+/// A closed Catmull-Rom curve through `at`, over the body's faint fill if `fill` (it must be star-shaped then).
+priv fn spline(mut ui: gui.Ui, g: Pen, at: [(f32, f32)], fill: bool) {
+    let n = at.len()
+    let steps: u64 = if g.detail > 1 { 8 } else { 5 }
+    let points = ui.take_points()
+    for i in 0..n {
+        let (a, b, c, d) = (at[(i + n - 1) % n], at[i], at[(i + 1) % n], at[(i + 2) % n])
+        for s in 0..steps {
+            let t = s.to_f32() / steps.to_f32()
+            points.push(g.at(curve(a.0, b.0, c.0, d.0, t), curve(a.1, b.1, c.1, d.1, t)))
+        }
+    }
+    outline(mut ui, g, points, fill)
+    ui.give_points(move points)
+}
+
+priv fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let (t2, t3) = (t * t, t * t * t)
+    0.5 * (2.0 * b + (-a + c) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (-a + 3.0 * b - 3.0 * c + d) * t3)
+}

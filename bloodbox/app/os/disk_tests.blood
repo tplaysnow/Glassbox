@@ -1,0 +1,71 @@
+namespace os
+
+/// A folder of these tests' own, if the data folder was moved away from the user's.
+priv fn play_folder() -> Option<str> needs { Host } { if env("BLOODBOX_DATA") is .Some(d) { .Some("$d\\disk") } else { .None } }
+
+test "files are written, read, replaced and made longer" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(dir) = play_folder() else { return }
+        make_folders("$dir\\a\\b")
+        make_folders("$dir\\a\\b")
+        let path = "$dir\\a\\b\\é 1.txt"
+        assert write_file(path, "a longer text") && read_text(path) == .Some("a longer text")
+        assert write_file(path, "short") && read_text(path) == .Some("short")
+        assert replace_file(path, "new") && read_text(path) == .Some("new") && read_file("$path.tmp") is .None
+        append_line(path, " end")
+        append_line(path, "2")
+        assert read_text(path) == .Some("new end\n2\n")
+        assert write_file(path, "") && read_file(path) == .Some([])
+        let big: Vec<u8> = [(i % 251).to_u8() for i in 0..300_000u64]
+        assert write_file(path, big) && read_file(path) == .Some(big)
+        let p = try_parts(path)
+        let part: Vec<u8> = [7]
+        assert p.len == 300_000 && p.read(251, 3, mut part) && part == [7, 0, 1, 2]
+        assert !p.read(299_999, 2, mut part) && !p.read(std.u64.MAX, 1, mut part) && !p.read(0, 300_001, mut part) && part.len() == 4
+        assert p.read(300_000, 0, mut part) && part.len() == 4
+        p.close()
+        // What isn't there, and what can't be made.
+        assert read_file("$dir\\none") is .None && Parts.open("$dir\\none") is .None && read_file(dir) is .None
+        assert !write_file("$dir\\none\\x", "x") && !replace_file("$dir\\none\\x", "x") && !replace_file("$dir\\a", "x") && read_file("$dir\\a.tmp") is .None
+        assert Connect.delete(disk_path(path)) != 0
+    } }
+}
+
+priv fn try_parts(path: str) -> Parts needs { Host } {
+    let .Some(p) = Parts.open(path) else { assert false; return Parts { h: 0, len: 0 } }
+    p
+}
+
+test "folders and files with long paths" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(dir) = play_folder() else { return }
+        let deep = "$dir\\${"n".repeat(120)}\\${"m".repeat(150)}"
+        make_folders(deep)
+        assert write_file("$deep\\f", "x") && replace_file("$deep\\f", "yy") && read_text("$deep\\f") == .Some("yy")
+        assert Connect.delete(disk_path("$deep\\f")) != 0
+        assert from_wide(disk_path("C:/a/b")) == "C:/a/b" && from_wide(disk_path("C:/${"a".repeat(300)}")).starts_with("\\\\?\\C:\\aaa")
+        assert from_wide(disk_path("\\\\pc\\${"a".repeat(300)}")).starts_with("\\\\pc")
+    } }
+}
+
+test "random bytes" {
+    provide { std.Unsafe } { provide { Host } {
+        let (a, b) = (random_bytes(24), random_bytes(24))
+        assert a.len() == 24 && a != b && random_bytes(0).is_empty()
+    } }
+}
+
+test "the name of a turn is put together without allocating" {
+    for n in [0u32, 7, 10, 4527, 65535] { assert from_wide(numbered("Local\\x-", n)) == "Local\\x-$n" }
+}
+
+test "a waker of a window that isn't there yet does nothing" {
+    provide { std.Unsafe } { provide { Host } {
+        let at = alloc(8)
+        let w = Waker { at }
+        assert !w.is_none() && Waker.none().is_none()
+        w.wake()
+        Waker.none().wake()
+        free(at)
+    } }
+}

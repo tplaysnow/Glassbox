@@ -1,0 +1,11 @@
+# The compiler, its source and everything it builds stay here but out of Git.
+/.blood/
+/.cache/
+/.tmp/
+/.agents/
+/out/
+/.side/
+/reference/build/
+# What an earlier build saved next to itself. mcp.ini holds a key.
+/data/
+/mcp.ini

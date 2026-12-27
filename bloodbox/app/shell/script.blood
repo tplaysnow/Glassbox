@@ -1,0 +1,91 @@
+/// Test hook: `GLASSBOX_POINTER="hover:781,112@3;click:1054,112@5"` moves the pointer to (or clicks at) a position in
+/// points, that many seconds after launch. It drives clicks and hovers in an off-screen window without touching the
+/// real mouse. Also the guard against the rest of a double-click.
+namespace shell
+
+@derive(Copy, Eq, Show)
+priv struct Step { at: f32, click: bool, pos: gui.Pos2 }
+
+pub struct PointerScript {
+    priv start: os.Instant
+    priv steps: Vec<Step>
+    priv next: u64 = 0
+    /// A click's release, sent in the frame after its press so that `Ui` sees a real click.
+    priv release: Option<gui.Pos2> = .None
+}
+
+/// Seconds between two moments as Rust's `Duration::as_secs_f32` gives them.
+pub fn secs_between(from: os.Instant, to: os.Instant) -> f32 {
+    let ns = to.ns.saturating_sub(from.ns)
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9
+}
+
+priv fn step_of(text: str) -> Option<Step> {
+    let .Some((kind, rest)) = halves(text.trim(), ":") else { return .None }
+    let name = kind.trim().lower()
+    let click = name == "click"
+    if !click && name != "hover" { return .None }
+    let .Some((xy, when)) = halves(rest, "@") else { return .None }
+    let .Some((x, y)) = halves(xy, ",") else { return .None }
+    let .Some(px) = number(x) else { return .None }
+    let .Some(py) = number(y) else { return .None }
+    let .Some(at) = number(when) else { return .None }
+    if at < 0.0 || at > 3600.0 { return .None }
+    .Some(Step { at, click, pos: gui.pos2(px, py) })
+}
+
+/// Steps that don't parse (unknown kind, bad numbers, a time outside 0..=3600 s) are dropped. Without any the script
+/// does nothing.
+pub fn PointerScript.parse(spec: str, start: os.Instant) -> PointerScript {
+    let steps: Vec<Step> = []
+    for part in spec.split(";") {
+        let .Some(s) = step_of(part) else { continue }
+        // In time order; equal times stay as they were written.
+        let i = steps.len()
+        while i > 0 && steps[i - 1].at > s.at { i -= 1 }
+        let _ = try steps.insert(i, s)
+    }
+    PointerScript { start, steps }
+}
+
+priv fn button(pos: gui.Pos2, pressed: bool) -> gui.Event { .PointerButton { pos, button: .Primary, pressed, mods: gui.Mods {} } }
+
+/// Adds the due steps to this frame's input, before the frame begins.
+pub fn PointerScript.feed(mut p: PointerScript, mut events: Vec<gui.Event>, now: os.Instant) {
+    if p.release is .Some(at) { events.push(button(at, false)) }
+    p.release = .None
+    let t = secs_between(p.start, now)
+    while p.next < p.steps.len() && p.steps[p.next].at <= t {
+        let s = p.steps[p.next]
+        p.next += 1
+        events.push(.PointerMoved(s.pos))
+        if s.click {
+            // Nothing else this frame: a later move would drag the press off its target. The release and any further
+            // due steps follow in the next frames.
+            events.push(button(s.pos, true))
+            p.release = .Some(s.pos)
+            break
+        }
+    }
+}
+
+/// Wakes the app for the next step.
+pub fn PointerScript.schedule(p: PointerScript, mut ui: gui.Ui, now: os.Instant) {
+    if p.release is .Some(_) { ui.request_repaint() } else if p.next < p.steps.len() {
+        ui.request_repaint_after(std.f32.max(p.steps[p.next].at - secs_between(p.start, now), 0.0).to_f64())
+    }
+}
+
+/// Drops presses of the first button inside `rect` while `active`, plus the release of every press it dropped (`held`
+/// carries that across frames).
+pub fn guard_clicks(mut events: Vec<gui.Event>, rect: gui.Rect, active: bool, mut held: bool) {
+    let i: u64 = 0
+    while i < events.len() {
+        let drop = match events[i] {
+            .PointerButton { pos, button: .Primary, pressed, .. } =>
+                if pressed && active && rect.contains(pos) { held = true; true } else if !pressed && held { held = false; true } else { false }
+            _ => false
+        }
+        if drop { let _ = events.try_remove(i) } else { i += 1 }
+    }
+}

@@ -1,0 +1,165 @@
+/// What a drive's own health data means: the NVMe health log and the ATA SMART tables. Port of the health part
+/// of `src/storage/disks.rs`.
+namespace storage.disks
+
+/// `STORAGE_PROTOCOL_SPECIFIC_DATA`, and the log it asks for.
+priv const PROTOCOL_BYTES: u64 = 40
+priv const NVME_LOG_BYTES: u64 = 512
+priv const MIB: u64 = 1 << 20
+priv const GIB: u64 = 1 << 30
+
+/// The log inside a `STORAGE_PROTOCOL_DATA_DESCRIPTOR`, or None if it doesn't look like one.
+priv fn log_in(b: [u8]) -> Option<Vec<u8>> {
+    // Version, size, then the protocol data; its own offsets count from there.
+    if u32_at(b, 0)? != 48 || u32_at(b, 4)? != 48 { return .None }
+    let from = u32_at(b, 8 + 16)?.to_u64()
+    let len = u32_at(b, 8 + 20)?.to_u64()
+    if from < PROTOCOL_BYTES || len < NVME_LOG_BYTES || !fits(b, 8 + from, NVME_LOG_BYTES) { return .None }
+    .Some(b[8 + from..8 + from + NVME_LOG_BYTES].to_vec())
+}
+
+/// A 128-bit count, or the largest `u64` if it is bigger.
+priv fn count_at(b: [u8], at: u64) -> u64 { if std.bytes.load_u64_le(b, at + 8) != 0 { std.u64.MAX } else { std.bytes.load_u64_le(b, at) } }
+
+/// Interprets the NVMe health log. Returns the health and the composite temperature in °C.
+priv fn nvme_health(log: [u8]) -> (storage.Health, Option<f32>) {
+    let warning = log[0]
+    let kelvin = std.bytes.load_u16_le(log, 1).to_i32()
+    let (spare, spare_least, used) = (log[3], log[4], log[5])
+    // Data is counted in thousands of 512-byte sectors.
+    let h = storage.Health {
+        wear_percent: .Some(used)
+        available_spare: .Some(spare)
+        data_read: .Some(count_at(log, 32).saturating_mul(512_000))
+        data_written: .Some(count_at(log, 48).saturating_mul(512_000))
+        power_cycles: .Some(count_at(log, 112))
+        power_on_hours: .Some(count_at(log, 128))
+        unsafe_shutdowns: .Some(count_at(log, 144))
+        media_errors: .Some(count_at(log, 160))
+    }
+    let (status, note): (storage.HealthStatus, str) =
+        if (warning & 0x01) != 0 || (spare_least > 0 && spare < spare_least) { (.Failing, "Spare capacity is below the safe threshold. Back up this drive.") }
+        else if (warning & 0x04) != 0 { (.Failing, "The drive reports degraded reliability. Back up this drive.") }
+        else if (warning & 0x08) != 0 { (.Failing, "The drive has switched to read-only mode. Back up this drive.") }
+        else if (warning & 0x10) != 0 { (.Failing, "The drive's power-loss protection has failed.") }
+        else if (warning & 0x02) != 0 { (.Warning, "The drive is outside its safe temperature range.") }
+        else if (warning & 0x20) != 0 { (.Warning, "Persistent memory region is read-only.") }
+        else if used >= 90 { (.Warning, "The drive is near the end of its rated write endurance.") }
+        else if count_at(log, 160) > 0 { (.Warning, "The drive has recorded unrecovered data errors.") }
+        else { (.Healthy, "") }
+    h.status = status
+    if !note.is_empty() { h.note = .Some(note) }
+    (h, if kelvin > 200 { plausible_temp((kelvin - 273).to_i16()) } else { .None })
+}
+
+/// One row of the ATA SMART attribute table.
+@derive(Copy)
+priv struct Attr {
+    id: u8
+    /// Pre-failure attribute (crossing its threshold means imminent failure, not just age).
+    prefail: bool = false
+    value: u8
+    raw: u64
+}
+
+/// Parses the 512-byte SMART READ DATA block: 30 attributes of 12 bytes from offset 2.
+priv fn smart_attrs(data: [u8]) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for i in 0..30u64 {
+        let at = 2 + i * 12
+        if !fits(data, at, 12) { break }
+        if data[at] == 0 { continue }
+        // A 48-bit number.
+        let raw = std.bytes.load_u32_le(data, at + 5).to_u64() | (std.bytes.load_u16_le(data, at + 9).to_u64() << 32)
+        out.push(Attr { id: data[at], prefail: (data[at + 1] & 1) != 0, value: data[at + 3], raw })
+    }
+    out
+}
+
+/// (id, threshold) pairs from a SMART READ THRESHOLDS block.
+priv fn smart_thresholds(data: [u8]) -> Vec<(u8, u8)> {
+    [(data[2 + i * 12], data[3 + i * 12]) for i in 0..30u64 if fits(data, 2 + i * 12, 2) && data[2 + i * 12] != 0]
+}
+
+priv fn attr(attrs: [Attr], id: u8) -> Option<Attr> {
+    for a in attrs { if a.id == id { return .Some(a) } }
+    .None
+}
+
+/// The first of `ids` that the drive has.
+priv fn first_attr(attrs: [Attr], ids: [u8]) -> Option<Attr> {
+    for id in ids { if attr(attrs, id) is .Some(a) { return .Some(a) } }
+    .None
+}
+
+/// The low 32 bits of an attribute: some makers keep other things above them.
+priv fn raw32(attrs: [Attr], ids: [u8]) -> Option<u64> { if first_attr(attrs, ids) is .Some(a) { .Some(a.raw & 0xFFFF_FFFF) } else { .None } }
+
+/// Bytes per unit of an ATA lifetime-writes/reads attribute (241/242, or Crucial/Micron's 246), or None when
+/// this drive family's unit isn't known. Makers disagree (smartmontools' drivedb): Samsung, Crucial / Micron and
+/// hard disks count 512-byte sectors, Intel 32 MiB, Kingston / SanDisk / WD SSDs (Phison, SandForce, Marvell
+/// designs) whole GiB. A wrong guess is off by a factor of up to two million, so anything else shows nothing.
+priv fn lifetime_unit(model: str, media: storage.Media, id: u8) -> Option<u64> {
+    let m = std.text.join([w.clone() for w in std.text.ascii_upper_str(model).split(" ") if !w.trim().is_empty()], " ")
+    if id == 246 {
+        // Crucial / Micron "Total_LBAs_Written"; other makers use 246 for unrelated counters.
+        let crucial = m.contains("CRUCIAL") || m.contains("MICRON") || m.starts_with("CT") || m.starts_with("MTFD")
+        return if crucial { .Some(512) } else { .None }
+    }
+    if m.contains("INTEL") { return .Some(32 * MIB) }
+    let wd_ssd = m.starts_with("WDC WDS") || m.starts_with("WDS") || m.starts_with("WD BLUE") || m.starts_with("WD GREEN") || m.starts_with("WD RED SA")
+    if !(media is .Hdd) && (m.contains("KINGSTON") || m.contains("SANDISK") || wd_ssd) { return .Some(GIB) }
+    // Seagate hard disks ("ST2000DM008…") even when the media type wasn't reported.
+    let seagate_hdd = m.starts_with("ST") && m.len() > 2 && std.text.is_ascii_digit(m.byte(2)) && !(media is .Ssd)
+    if m.contains("SAMSUNG") || media is .Hdd || seagate_hdd { .Some(512) } else { .None }
+}
+
+/// Some attribute of this kind is at or below its threshold (which needs administrator rights to read).
+priv fn past_threshold(attrs: [Attr], thresholds: [(u8, u8)], prefail: bool) -> bool {
+    for a in attrs {
+        for (id, t) in thresholds {
+            if a.prefail == prefail && id == a.id && t > 0 && t != 0xFF && a.value > 0 && a.value <= t { return true }
+        }
+    }
+    false
+}
+
+/// Interprets the SMART tables. Returns the health and the temperature they hold.
+priv fn ata_health(attrs: [Attr], thresholds: [(u8, u8)], predicted: bool, media: storage.Media, model: str) -> (storage.Health, Option<f32>) {
+    // Lifetime host writes/reads, in whatever unit this drive family uses (none shown when it isn't known).
+    let lifetime = [Option<u64>.None, .None, .None]
+    let ids: [u8; 3] = [241, 246, 242]
+    for i in 0..3u64 {
+        if attr(attrs, ids[i]) is .Some(a) && lifetime_unit(model, media, a.id) is .Some(unit) { lifetime[i] = .Some(a.raw.saturating_mul(unit)) }
+    }
+    let h = storage.Health {
+        power_on_hours: raw32(attrs, [9])
+        power_cycles: raw32(attrs, [12])
+        unsafe_shutdowns: raw32(attrs, [174, 192])
+        media_errors: raw32(attrs, [187, 198])
+        data_written: if lifetime[0] is .Some(_) { lifetime[0] } else { lifetime[1] }
+        data_read: lifetime[2]
+    }
+    // Normalized "life remaining" attributes, most specific first.
+    if media is .Ssd && first_attr(attrs, [231, 202, 177, 233, 173]) is .Some(a) && a.value <= 100 { h.wear_percent = .Some(100 - a.value) }
+    let replaced = raw32(attrs, [5]) ?? 0
+    let pending = raw32(attrs, [197]) ?? 0
+    let unread = raw32(attrs, [198]) ?? 0
+    let (status, note): (storage.HealthStatus, str) =
+        if predicted || past_threshold(attrs, thresholds, true) { (.Failing, "The drive predicts it will fail soon. Back up this drive now.") }
+        else if pending > 0 || unread > 0 || replaced > 0 { (.Warning, sector_note(pending, unread, replaced)) }
+        else if (h.wear_percent ?? 0) >= 90 { (.Warning, "The drive is near the end of its rated write endurance.") }
+        else if past_threshold(attrs, thresholds, false) { (.Warning, "A wear indicator has passed the maker's threshold.") }
+        else { (.Healthy, "") }
+    h.status = status
+    if !note.is_empty() { h.note = .Some(note) }
+    (h, if first_attr(attrs, [194, 190]) is .Some(a) { plausible_temp((a.raw & 0xFF).to_i16()) } else { .None })
+}
+
+priv fn sector_note(pending: u64, unread: u64, replaced: u64) -> str {
+    let parts: Vec<str> = []
+    if pending > 0 { parts.push("$pending sectors couldn't be read and are waiting to be remapped") }
+    else if unread > 0 { parts.push("$unread sectors couldn't be read") }
+    if replaced > 0 { parts.push("$replaced bad sectors have been replaced with spares") }
+    "${std.text.join(parts, "; ")}.${if pending > 0 || unread > 0 { " Back up important files." } else { "" }}"
+}

@@ -1,0 +1,140 @@
+/// A PC that only writes down what the storage pages ask of it, and a window to show them in.
+namespace storui.overview
+
+/// A copy is a handle to the same notes.
+@derive(Copy)
+pub struct Stand { notes: os.Global }
+struct Notes { list: str = "", busy: bool = false }
+
+pub fn Stand.new() -> Stand needs { os.Host } { Stand { notes: os.Global.new<Notes>(Notes {}) } }
+fn Stand.note(s: Stand, text: str) needs { os.Host } { s.notes.with<Notes, ()> { mut n => { if !n.list.is_empty() { n.list.push("; ") }; n.list.push(text) } } }
+/// What was asked since the last call.
+pub fn Stand.asked(s: Stand) -> str needs { os.Host } { s.notes.with<Notes, str> { mut n => std.mem.take(mut n.list) } }
+pub fn Stand.set_busy(s: Stand, busy: bool) needs { os.Host } { s.notes.with<Notes, ()> { mut n => n.busy = busy } }
+
+pub layer StandStor(s: Stand): desk.Stor needs { os.Host } {
+    fn sync(mut v: storage.StorView) {}
+    fn set_visible(page: Option<storage.Page>, focused: bool) {}
+    fn take_notices() -> Vec<storage.Notice> { [] }
+    fn refresh_disks() { s.note("refresh disks") }
+    fn is_analyzing() -> bool { s.notes.with<Notes, bool> { mut n => n.busy } }
+    fn analyze(root: str) { s.note("analyze $root") }
+    fn cancel_analyze() {}
+    fn tree() -> storage.TreeLoan { storage.TreeLoan.new(storage.SpaceTree { root_path: "", nodes: [] }) }
+    fn recycle_node(seen: u64, id: u32) { s.note("recycle") }
+    fn scan_cleanup() {}
+    fn run_cleanup(id: str) { s.note("clean $id") }
+    fn set_sense(new: storage.StorageSense) { s.note("sense") }
+    fn set_label(root: str, label: str) { s.note("label $root $label") }
+    fn eject(letter: u8) { s.note("eject ${storage.letter_text(letter)}") }
+    fn format_dialog(hwnd: u64, letter: u8) { s.note("format ${storage.letter_text(letter)} for $hwnd") }
+}
+
+pub layer StandPc(s: Stand): desk.Pc needs { os.Host } {
+    fn is_admin() -> bool { false }
+    fn double_click_secs() -> f32 { 0.5 }
+    fn format_start(unix: u64) -> str { "" }
+    fn relaunch_as_admin() -> bool { false }
+    fn set_backdrop(hwnd: u64, frosted: bool) {}
+    fn bring_up(hwnd: u64) {}
+    fn open(what: str) { s.note("open $what") }
+    fn open_folder(path: str) { s.note("open $path") }
+    fn reveal(path: str) {}
+    fn properties(hwnd: u64, path: str) { s.note("properties $path") }
+    fn optimize_drives() { s.note("optimize") }
+    fn disk_management() { s.note("disk management") }
+    fn storage_settings() { s.note("storage settings") }
+    fn location_settings() {}
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { false }
+    fn picked() -> desk.Picked { .Nothing }
+}
+
+pub layer StandNet(s: Stand): desk.Net needs { os.Host } {
+    fn sync(mut v: net.NetView) {}
+    fn set_visible(page: Option<net.Page>) {}
+    fn is_scanning() -> bool { false }
+    fn scan() {}
+    fn cancel_scan() {}
+    fn scan_ports(ip: std.sys.Ipv4Addr) {}
+    fn cancel_ports() {}
+    fn ports_scanning(ip: std.sys.Ipv4Addr) -> bool { false }
+    fn watch(key: str, ip: Option<std.sys.Ipv4Addr>) {}
+    fn wake(mac: [u8; 6]) -> Result<(), str> { .Ok(()) }
+    fn rename(key: str, name: Option<str>) {}
+    fn fetch_public_ip() {}
+    fn wifi_scan() {}
+    fn close_conn(c: net.Conn) -> Result<(), str> { .Ok(()) }
+}
+
+pub layer StandGpu(s: Stand): desk.Gpu needs { os.Host } {
+    fn sync(mut v: gpu.GpuView) {}
+    fn set_visible(card: bool, page: Option<gpu.Page>) {}
+    fn set_interval_ms(ms: u32) {}
+}
+
+pub layer StandProcs(s: Stand): desk.Procs needs { os.Host } {
+    fn take() -> collector.News { collector.News { snapshot: .None, icons: [] } }
+    fn give_back(move old: collector.Snapshot) {}
+    fn set_interval_ms(ms: u32) {}
+    fn refresh_now() {}
+    fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> { .Err("") }
+}
+
+/// A window of 1200 by 780 with one of the two pages in it.
+pub struct Bench {
+    pub ui: gui.Ui
+    pub input: gui.Input = gui.Input {}
+    pub frame: gui.Frame = gui.Frame {}
+    pub out: gui.Output = gui.Output {}
+    pub cx: pages.Cx = pages.Cx { hwnd: 7 }
+    pub v: storage.StorView = storage.StorView {}
+    pub overview: State
+    pub disks: storui.disks.State
+    pub show_disks: bool = false
+    pub area: gui.Rect = gui.ltrb(16.0, 60.0, 1184.0, 764.0)
+}
+
+pub fn Bench.new(move v: storage.StorView) -> Bench needs { os.Host } {
+    Bench { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0) }, v: move v, overview: State.new(), disks: storui.disks.State.new() }
+}
+
+/// The made-up PC of the lab at second `t`.
+pub fn lab_view(t: f64) -> storage.StorView needs { os.Host } { demo.StorSim.new(demo.Words {}).view_at(t, os.Instant { ns: 1_000_000_000_000_000 }) }
+
+/// Draws a frame `secs` after the last one.
+pub fn Bench.turn(mut b: Bench, secs: f64) needs { os.Host, desk.All } {
+    b.input.time += secs
+    b.input.frame_dt = 0.016666668
+    b.ui.begin_frame(mut b.input)
+    let bar = gui.ltrb(b.area.min.x + 416.0, b.area.min.y - 40.0, b.area.max.x, b.area.min.y - 6.0)
+    if b.show_disks {
+        storui.disks.toolbar(mut b.ui, bar, mut b.disks, b.v, mut b.cx)
+        storui.disks.body(mut b.ui, b.area, mut b.disks, b.v, mut b.cx)
+    } else {
+        toolbar(mut b.ui, bar, mut b.overview, b.v, mut b.cx)
+        body(mut b.ui, b.area, mut b.overview, b.v, mut b.cx)
+    }
+    b.ui.end_frame(mut b.frame, mut b.out)
+    b.input.events.clear()
+}
+
+/// Enough frames for everything that moves to come to rest.
+pub fn Bench.rest(mut b: Bench) needs { os.Host, desk.All } { for _ in 0..240 { b.turn(0.016666668) } }
+
+/// Puts the pointer at `at`; the window knows what is there a frame later.
+pub fn Bench.hover(mut b: Bench, at: gui.Pos2) needs { os.Host, desk.All } { for _ in 0..2 { b.input.events.push(.PointerMoved(at)); b.turn(0.1) } }
+
+/// A click at `at`, 50 ms long.
+pub fn Bench.click(mut b: Bench, at: gui.Pos2) needs { os.Host, desk.All } {
+    b.hover(at)
+    b.press(at, true)
+    b.press(at, false)
+}
+fn Bench.press(mut b: Bench, at: gui.Pos2, pressed: bool) needs { os.Host, desk.All } {
+    b.input.events.push(.PointerButton { pos: at, button: .Primary, pressed, mods: gui.Mods {} })
+    b.turn(0.05)
+}
+
+pub fn Bench.key(mut b: Bench, key: gui.Key) needs { os.Host, desk.All } {
+    for pressed in [true, false] { b.input.events.push(.Key { key, pressed, repeat: false, mods: gui.Mods {} }); b.turn(0.05) }
+}

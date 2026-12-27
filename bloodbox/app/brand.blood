@@ -1,0 +1,36 @@
+/// The name of this copy of Glassbox, and where it keeps its files. Everything that names the app says
+/// so through here, so this copy and the Rust one can run side by side without touching each other.
+namespace brand
+
+pub const NAME: str = "Bloodbox"
+/// For machines: the AI server's name, link schemes, temporary files.
+pub const ID: str = "bloodbox"
+pub const EXE: str = "Bloodbox.exe"
+pub const VERSION: str = "1.0.0"
+/// Where the Rust app keeps its files, under %APPDATA%. Only ever read here.
+priv const ORIGINAL: str = "Glassbox"
+
+/// The folder for settings, device names and the AI server's key: this user's `AppData\Roaming\Bloodbox`, or `data` next to
+/// the program if Windows doesn't say where that is. `BLOODBOX_DATA` moves it (tests).
+pub fn data_dir() -> str needs { os.Host } {
+    if os.env("BLOODBOX_DATA") is .Some(dir) { return dir }
+    if os.env("APPDATA") is .Some(roaming) { return "$roaming\\$NAME" }
+    let exe = os.exe_path()
+    let cut = std.text.rfind(exe, "\\") ?? 0
+    "${exe[0..cut]}\\data"
+}
+
+/// The text of `name` in our data folder. On the first run, before there is one, what the Rust app saved
+/// for the same user, so both start out looking alike.
+pub fn read_data(name: str) -> Option<str> needs { os.Host } {
+    if os.read_text("${data_dir()}\\$name") is .Some(own) { return .Some(own) }
+    let .Some(roaming) = os.env("APPDATA") else { return .None }
+    os.read_text("$roaming\\$ORIGINAL\\$name")
+}
+
+/// Replaces `name` in our data folder. False if it couldn't be written.
+pub fn write_data(name: str, text: str) -> bool needs { os.Host } {
+    let dir = data_dir()
+    os.make_folders(dir)
+    os.replace_file("$dir\\$name", text)
+}

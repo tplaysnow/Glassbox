@@ -1,0 +1,250 @@
+/// The five stat cards. Port of `card_rects`, `card_split`, `gpu_card_text` and `cards` in src/app.rs.
+namespace procui
+
+/// The cards in order, and their relative widths: CPU is a little wider (its per-core bars need the room).
+priv const CARD_CPU: u64 = 0
+priv const CARD_GPU: u64 = 1
+priv const CARD_MEM: u64 = 2
+priv const CARD_DISK: u64 = 3
+priv const CARD_NET: u64 = 4
+priv const CARD_WEIGHTS: [f32; 5] = [1.3, 1.0, 1.0, 1.0, 1.0]
+priv const CARD_GAP: f32 = 12.0
+/// Narrowest card that keeps its chart beside the text. Below it every card has its chart under the text (one rule
+/// for the whole row, so the cards stay alike).
+priv const CARD_SIDE_MIN: f32 = 205.0
+
+priv const DASH: str = "—"
+priv const DOT: str = " · "
+
+/// The five cards side by side in `r`, and whether they are wide enough for the side-by-side layout.
+priv fn card_rects(r: gui.Rect) -> ([gui.Rect; 5], bool) {
+    let sum: f32 = 0.0
+    for w in CARD_WEIGHTS { sum += w }
+    let unit = (r.width() - CARD_GAP * 4.0) / sum
+    let x = r.min.x
+    let out: [gui.Rect; 5] = [r; 5]
+    for i in 0..5u64 {
+        out[i] = gui.rect_at(gui.pos2(x, r.min.y), unit * CARD_WEIGHTS[i], r.height())
+        x += out[i].width() + CARD_GAP
+    }
+    (out, unit >= CARD_SIDE_MIN)
+}
+
+/// A card's text column and chart. Side by side: text on the left, chart on the right. Stacked: the text fills the
+/// card and the chart runs along its bottom.
+priv fn card_split(r: gui.Rect, side: bool) -> (gui.Rect, gui.Rect) {
+    if side {
+        let cut = r.min.x + std.f32.clamp(r.width() * 0.55, 124.0, 210.0)
+        (gui.rect(r.min, gui.pos2(cut, r.max.y)), gui.ltrb(cut + 4.0, r.min.y + 18.0, r.max.x - 16.0, r.max.y - 16.0))
+    } else { (r, gui.ltrb(r.min.x + 16.0, r.max.y - 36.0, r.max.x - 16.0, r.max.y - 12.0)) }
+}
+
+/// Texts of one card, in memory that is used again: ways to say the line under the value, longest first, then from
+/// `second` on those for the line below it.
+@derive(Default)
+priv struct Lines { texts: Vec<str> = [], n: u64 = 0, second: u64 = 0 }
+
+/// The GPU's short name and temperature, cut to fit. Made again only when one of these changes.
+priv struct GpuLine { name: str = "", tail: str = "", w: f32 = 0.0, ppp: f32 = 0.0, text: str = "" }
+
+priv fn start_lines(mut l: Lines) { l.n = 0; l.second = 0 }
+
+priv fn put_line(mut l: Lines, a: str, b: str, c: str, d: str) {
+    if l.n == l.texts.len() { l.texts.push("") }
+    let i = l.n
+    l.texts[i].clear()
+    l.texts[i].push(a)
+    l.texts[i].push(b)
+    l.texts[i].push(c)
+    l.texts[i].push(d)
+    l.n += 1
+}
+
+/// What `gpu_card_text` says about the primary GPU: its value and unit; the lines are in `l`. `w` is the width of the
+/// text column (to shorten a long GPU name but keep its temperature). Stacked cards have no second line, so there the
+/// first one says the temperature too when it fits.
+priv fn gpu_card_text(mut ui: gui.Ui, mut l: Lines, mut known: GpuLine, v: gpu.GpuView, w: f32, side: bool) -> fmt.Parts {
+    start_lines(mut l)
+    let .Some(g) = v.primary() else {
+        // The error itself when it fits; a cut-off error says nothing, so then a pointer to the GPU tab (the card opens
+        // it), which shows the whole message.
+        if v.error is .Some(e) {
+            put_line(mut l, "Couldn’t read GPUs", "", "", "")
+            put_line(mut l, "Unavailable", "", "", "")
+            l.second = l.n
+            put_line(mut l, e, "", "", "")
+            put_line(mut l, "Open for details", "", "", "")
+        } else {
+            put_line(mut l, if v.updated is .None { "Reading GPU…" } else { "No GPU found" }, "", "", "")
+            l.second = l.n
+        }
+        return fmt.Parts { value: DASH, unit: "" }
+    }
+    let tail: str = ""
+    if g.sensors.temp_c is .Some(t) { tail.push(DOT); tail.push(gpuui.temp(t)) }
+    if gpuui.memory_line(g) is .Some(m) {
+        if !side && !tail.is_empty() { put_line(mut l, m.0, tail, "", "") }
+        put_line(mut l, m.0, " ", m.1, "")
+        put_line(mut l, m.0, "", "", "")
+    } else {
+        if !side && !tail.is_empty() { put_line(mut l, "Memory not reported", tail, "", "") }
+        put_line(mut l, "Memory not reported", "", "", "")
+    }
+    l.second = l.n
+    if known.name != g.name || known.tail != tail || known.w != w || known.ppp != ui.ppp {
+        let text = gpuui.elide_head(mut ui, g.short_name(), tail, w, gui.font(11.5))
+        known = GpuLine { name: g.name.clone(), tail: move tail, w, ppp: ui.ppp, text: move text }
+    }
+    put_line(mut l, known.text, "", "", "")
+    if std.f32.is_finite(g.util) { fmt.Parts { value: fmt.f0(std.f32.clamp(g.util, 0.0, 100.0)), unit: "%" } } else { fmt.Parts { value: DASH, unit: "" } }
+}
+
+/// A card's label, value and lines. Returns where the label is.
+priv fn text_block(mut ui: gui.Ui, r: gui.Rect, side: bool, label: str, value: fmt.Parts, l: Lines, accent: gui.Color) -> gui.Rect {
+    let x = r.min.x + 18.0
+    let lr = glass.caps(mut ui, gui.pos2(x + 13.0, r.min.y + 16.0), label, glass.text2())
+    let dot = gui.pos2(x + 4.0, lr.center().y)
+    glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(accent, 170), 10.0)
+    ui.disc(dot, 3.5, glass.lerp_color(accent, gui.WHITE, 0.25))
+    let w = r.width() - 30.0
+    if side {
+        let _ = glass.big_value(mut ui, gui.pos2(x - 1.0, r.min.y + 34.0), value.value, value.unit, if r.width() >= 150.0 { 27.0 } else { 25.0 })
+        let g = gpuui.fit(mut ui, l.texts.view_of()[0..l.second], w, gui.font(12.5), glass.text2())
+        ui.galley(gui.pos2(x, r.min.y + 74.0), g)
+        if l.n > l.second {
+            let g = gpuui.fit(mut ui, l.texts.view_of()[l.second..l.n], w, gui.font(11.5), glass.text3())
+            ui.galley(gui.pos2(x, r.min.y + 92.0), g)
+        }
+    } else {
+        // Stacked: one line under the value, then the chart.
+        let _ = glass.big_value(mut ui, gui.pos2(x - 1.0, r.min.y + 31.0), value.value, value.unit, 22.0)
+        let g = gpuui.fit(mut ui, l.texts.view_of()[0..l.second], w, gui.font(12.5), glass.text2())
+        ui.galley(gui.pos2(x, r.min.y + 64.0), g)
+    }
+    lr
+}
+
+/// "›" after a card's label: dim at rest, bright and nudged right while hovered.
+priv fn card_link(mut ui: gui.Ui, lr: gui.Rect, hot: f32) {
+    let c = gui.pos2(lr.max.x + 8.0 + 2.0 * hot, lr.center().y)
+    glass.chevron(mut ui, c, 3.0, false, glass.lerp_color(glass.text3(), glass.TEXT, hot))
+}
+
+priv fn last_of(h: Vec<f32>) -> f32 { if h.is_empty() { 0.0 } else { h[h.len() - 1] } }
+
+/// The top of a graph for `h`: a bit above its highest value, and never below `least`.
+priv fn top_of(h: Vec<f32>, least: f32) -> f32 {
+    let m = least
+    for v in h { m = std.f32.max(m, v) }
+    m * 1.15
+}
+
+/// Memory in use, in percent.
+priv fn mem_percent(s: collector.Snapshot) -> f32 { s.mem_used.to_f32() / std.num.max(s.mem_total, 1).to_f32() * 100.0 }
+
+/// The stat cards. GPU, Disk & I/O and Network are buttons that open their tabs: a click returns which one and where
+/// it is.
+priv fn cards(mut ui: gui.Ui, rect: gui.Rect, now: Option<collector.Snapshot>, mut st: State, v: gpu.GpuView) -> Option<(Card, gui.Rect)> {
+    let (rs, side) = card_rects(rect)
+    let .Some(s) = now else {
+        for r in rs { glass.card(mut ui, r, 22.0) }
+        return .None
+    }
+    // The whole card is the button. Its chevron follows the label because the chart fills the top right, and the glass
+    // brightens while it is hovered.
+    let hot: [f32; 5] = [0.0; 5]
+    let go: Option<(Card, gui.Rect)> = .None
+    for i in [CARD_GPU, CARD_DISK, CARD_NET] {
+        let (card, id): (Card, gui.Id) = if i == CARD_GPU { (.Gpu, gui.id("card-gpu")) } else if i == CARD_DISK { (.Disk, gui.id("card-storage")) } else { (.Net, gui.id("card-network")) }
+        let resp = ui.interact(rs[i], id, .Click)
+        hot[i] = ui.animate_bool(id.with("hot"), resp.hovered, 0.16)
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        ui.hover_text(resp, if i == CARD_GPU { "Open GPU" } else if i == CARD_DISK { "Open Storage" } else { "Open Network" })
+        if resp.clicked {
+            // It isn't drawn while the other tab shows: without this the glow would still be on when we come back.
+            hot[i] = ui.animate_bool(id.with("hot"), false, 0.0)
+            go = .Some((card, rs[i]))
+        }
+    }
+
+    // Every card is lit from within by its graph: the graph's colour, as strong as the load.
+    let io_max = top_of(st.io_hist, 1024.0 * 1024.0)
+    let net_max = top_of(st.net_hist, 64.0 * 1024.0)
+    let pct = mem_percent(s)
+    let util: f32 = if v.primary() is .Some(g) && std.f32.is_finite(g.util) { g.util } else { 0.0 }
+    let accents = [glass.BLUE, gpuui.ACCENT, glass.PURPLE, glass.ORANGE, glass.GREEN]
+    let loads = [s.cpu_total / 100.0, util / 100.0, pct / 100.0, last_of(st.io_hist) / io_max, last_of(st.net_hist) / net_max]
+    for i in 0..5u64 {
+        let (_, c) = card_split(rs[i], side)
+        glass.card_lit(mut ui, rs[i], 22.0, accents[i], std.f32.min(loads[i] + 0.35 * hot[i], 1.0), gui.pos2(c.center().x, c.max.y - 6.0))
+    }
+
+    let l = std.mem.take(mut st.lines)
+    cpu_card(mut ui, rs[CARD_CPU], side, s, st.cpu_hist, mut l)
+
+    // GPU: the primary GPU's load, its memory, then its name and temperature.
+    let (t, c) = card_split(rs[CARD_GPU], side)
+    let value = gpu_card_text(mut ui, mut l, mut st.gpu_line, v, t.width() - 30.0, side)
+    let lr = text_block(mut ui, t, side, "GPU", value, l, gpuui.ACCENT)
+    card_link(mut ui, lr, hot[CARD_GPU])
+    if v.primary() is .Some(g) { gpuui.spark(mut ui, c, g.util_hist, 100.0, gpuui.ACCENT) } else {
+        // A quiet baseline where the graph will be.
+        ui.segment(gui.pos2(c.min.x, c.max.y - 1.0), gui.pos2(c.max.x, c.max.y - 1.0), gui.stroke(1.0, glass.white(16)))
+    }
+
+    let (t, c) = card_split(rs[CARD_MEM], side)
+    let total = fmt.bytes(s.mem_total)
+    start_lines(mut l)
+    put_line(mut l, "of ", total, DOT, "${fmt.f0(pct)}%")
+    put_line(mut l, "of ", total, "", "")
+    l.second = l.n
+    put_line(mut l, fmt.bytes(s.mem_total.saturating_sub(s.mem_used)), " free", "", "")
+    let _ = text_block(mut ui, t, side, "Memory", fmt.bytes_parts(s.mem_used), l, glass.PURPLE)
+    glass.sparkline(mut ui, c, st.mem_hist, 100.0, HIST, glass.PURPLE)
+
+    let (t, c) = card_split(rs[CARD_DISK], side)
+    let (rd, wr) = (fmt.rate(s.io_read_ps), fmt.rate(s.io_write_ps))
+    start_lines(mut l)
+    if !side {
+        put_line(mut l, "R ", rd, " · W ", wr)
+    }
+    put_line(mut l, "Read ", rd, "", "")
+    put_line(mut l, "R ", rd, "", "")
+    l.second = l.n
+    put_line(mut l, "Write ", wr, "", "")
+    put_line(mut l, "W ", wr, "", "")
+    let lr = text_block(mut ui, t, side, "Disk & I/O", fmt.rate_parts(s.io_read_ps + s.io_write_ps), l, glass.ORANGE)
+    card_link(mut ui, lr, hot[CARD_DISK])
+    glass.sparkline(mut ui, c, st.io_hist, io_max, HIST, glass.ORANGE)
+
+    let (t, c) = card_split(rs[CARD_NET], side)
+    let (down, up) = (fmt.rate(s.net_rx_ps), fmt.rate(s.net_tx_ps))
+    start_lines(mut l)
+    if !side { put_line(mut l, "↓ ", down, "  ↑ ", up) }
+    put_line(mut l, "↓ ", down, "", "")
+    l.second = l.n
+    put_line(mut l, "↑ ", up, "", "")
+    let lr = text_block(mut ui, t, side, "Network", fmt.rate_parts(s.net_rx_ps + s.net_tx_ps), l, glass.GREEN)
+    card_link(mut ui, lr, hot[CARD_NET])
+    glass.sparkline(mut ui, c, st.net_hist, net_max, HIST, glass.GREEN)
+    st.lines = move l
+    go
+}
+
+priv fn cpu_card(mut ui: gui.Ui, r: gui.Rect, side: bool, s: collector.Snapshot, hist: Vec<f32>, mut l: Lines) {
+    let (t, c) = card_split(r, side)
+    let used = fmt.f1(s.cpu_total / 100.0 * s.logical.to_f32())
+    let unit = if s.physical is .Some(n) && n != s.logical { " threads busy" } else { " cores busy" }
+    let of = "${s.logical}"
+    start_lines(mut l)
+    put_line(mut l, used, " of ", of, unit)
+    put_line(mut l, used, " of ", of, " busy")
+    l.second = l.n
+    put_line(mut l, s.cpu_brand, "", "", "")
+    let _ = text_block(mut ui, t, side, "CPU", fmt.Parts { value: fmt.f0(s.cpu_total), unit: "%" }, l, glass.BLUE)
+    if side && c.width() >= 90.0 {
+        let bars_h: f32 = 22.0
+        glass.sparkline(mut ui, gui.rect(c.min, gui.pos2(c.max.x, c.max.y - bars_h - 8.0)), hist, 100.0, HIST, glass.BLUE)
+        glass.core_bars(mut ui, gui.rect(gui.pos2(c.min.x, c.max.y - bars_h), c.max), s.per_core)
+    } else { glass.sparkline(mut ui, c, hist, 100.0, HIST, glass.BLUE) }
+}

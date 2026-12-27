@@ -1,0 +1,86 @@
+/// The little drawings of the AI page and the request card. Port of the glyphs in src/mcpui/widgets.rs.
+namespace mcpui.widgets
+
+/// What a `tile` shows.
+@derive(Copy, Eq, Show)
+pub enum Glyph { Eye, Bubble, Bolt, Plus }
+
+pub fn Glyph.paint(g: Glyph, mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    match g {
+        .Eye => eye(mut ui, c, color)
+        .Bubble => bubble(mut ui, c, color)
+        .Bolt => bolt(mut ui, c, color)
+        .Plus => plus(mut ui, c, color)
+    }
+}
+
+/// An eye: only looking.
+priv fn eye(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    let s: f32 = 9.0
+    let points = ui.take_points()
+    for i in 0..17 {
+        let x = (i.to_f32() - 8.0) / 8.0
+        points.push(c.add(x * s, -1.0 * (1.0 - x * x) * s * 0.66))
+    }
+    for i in 0..15 {
+        let x = (7.0 - i.to_f32()) / 8.0
+        points.push(c.add(x * s, (1.0 - x * x) * s * 0.66))
+    }
+    ui.closed_line(points, gui.stroke(1.5, color))
+    ui.give_points(move points)
+    ui.disc(c, 2.9, color)
+}
+
+/// A speech bubble with a question mark: asks first.
+priv fn bubble(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    let r = gui.rect_around(c.add(0.0, -1.4), 20.0, 15.5)
+    let points = ui.take_points()
+    glass.rounded_points(mut points, r, 5.6)
+    // The tail hangs from the bottom edge: rounded_points goes clockwise from the top right, so it belongs between
+    // the bottom right corner's points and the bottom left corner's.
+    let at = points.find_index({ q => q.x < c.x && q.y > c.y }) ?? points.len()
+    let i: u64 = 0
+    for q in [gui.vec2(1.4, 0.0), gui.vec2(-3.6, 4.4), gui.vec2(-3.2, 0.0)] {
+        let _ = try points.insert(at + i, gui.pos2(c.x, r.bottom()).plus(q))
+        i += 1
+    }
+    ui.closed_line(points, gui.stroke(1.5, color))
+    ui.give_points(move points)
+    let _ = ui.text(r.center().add(0.0, -0.2), .Center, "?", gui.font_sb(12.0), color)
+}
+
+priv const BOLT: [gui.Vec2; 6] = [gui.vec2(1.6, -9.0), gui.vec2(-5.6, 1.4), gui.vec2(-0.6, 1.4), gui.vec2(-1.8, 9.0), gui.vec2(5.6, -1.6), gui.vec2(0.5, -1.6)]
+
+/// A lightning bolt: acts on its own.
+priv fn bolt(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    let points = ui.take_points()
+    for v in BOLT { points.push(c.plus(v)) }
+    ui.begin_mesh()
+    for p in points { ui.vertex(p, color) }
+    ui.triangle(0, 1, 2)
+    ui.triangle(0, 2, 5)
+    ui.triangle(5, 2, 3)
+    ui.triangle(5, 3, 4)
+    ui.end_mesh()
+    ui.closed_line(points, gui.stroke(1.0, color))
+    ui.give_points(move points)
+}
+
+/// A triangle with an exclamation mark. `s` is half its height.
+pub fn warning(mut ui: gui.Ui, c: gui.Pos2, s: f32, color: gui.Color) {
+    let points = ui.take_points()
+    // Cut corners read as rounded at this size.
+    for v in [gui.vec2(-0.14, -0.96), gui.vec2(0.14, -0.96), gui.vec2(1.06, 0.66), gui.vec2(0.92, 0.90), gui.vec2(-0.92, 0.90), gui.vec2(-1.06, 0.66)] { points.push(c.plus(v.times(s))) }
+    ui.closed_line(points, gui.stroke(1.4, color))
+    ui.give_points(move points)
+    ui.segment(c.add(0.0, -0.34 * s), c.add(0.0, 0.26 * s), gui.stroke(1.5, color))
+    ui.disc(c.add(0.0, 0.58 * s), 0.95, color)
+}
+
+pub fn check(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) { ui.line([c.add(-3.6, 0.2), c.add(-1.0, 2.9), c.add(3.9, -2.9)], gui.stroke(1.6, color)) }
+
+priv fn plus(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    let ink = gui.stroke(1.7, color)
+    ui.segment(c.add(-6.0, 0.0), c.add(6.0, 0.0), ink)
+    ui.segment(c.add(0.0, -6.0), c.add(0.0, 6.0), ink)
+}

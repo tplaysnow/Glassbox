@@ -1,0 +1,83 @@
+/// Pictures the app takes of itself, for automated visual checks (Windows' compositor isn't involved).
+///
+/// GLASSBOX_SNAPSHOT=<file.png>      save one frame as PNG
+/// GLASSBOX_SNAPSHOT_AFTER=<secs>    wait this long first (default 6)
+/// GLASSBOX_SNAPSHOT_EXIT=1          close the app after saving
+///
+/// The frame is put over a dark, softly lit backdrop, so that clear glass reads as it would on a desktop.
+namespace shell
+
+/// `Ui.request_screenshot`'s tag for these.
+priv const SNAPSHOT: u64 = 0x534E_4150
+
+/// Without a `path` it does nothing.
+pub struct Snapper {
+    priv path: str
+    priv at: os.Instant
+    priv requested: bool = false
+    priv exit: bool
+    /// The picture is saved: close at the next frame.
+    priv close: bool = false
+}
+
+pub fn Snapper.from_env() -> Snapper needs { os.Host } {
+    let secs = std.num.parse_f32(os.env("GLASSBOX_SNAPSHOT_AFTER") ?? "6") ?? 6.0
+    // (A number no clock can hold would end the Rust app; here it waits for a day at most.)
+    let wait = if std.f32.is_nan(secs) { 0.5 } else { std.f32.clamp(secs, 0.5, 86_400.0) }
+    Snapper { path: os.env("GLASSBOX_SNAPSHOT") ?? "", at: os.now().plus(wait.to_f64()), exit: os.env("GLASSBOX_SNAPSHOT_EXIT") is .Some(_) }
+}
+
+/// Call once per frame.
+pub fn Snapper.tick(mut s: Snapper, mut ui: gui.Ui) needs { os.Host } {
+    if s.path.is_empty() { return }
+    if s.close { s.close = false; ui.command(.Close); return }
+    if !s.requested && os.now() >= s.at {
+        s.requested = true
+        ui.request_screenshot(SNAPSHOT)
+    }
+    ui.request_repaint_after(0.1)
+}
+
+/// Saves the picture if it is this one's.
+pub fn Snapper.save(mut s: Snapper, shot: gui.Screenshot) needs { os.Host } {
+    if shot.tag != SNAPSHOT { return }
+    let _ = os.write_file(s.path, png(shot, std.u64.MAX))
+    s.close = s.exit
+}
+
+/// Dark wallpaper with a faint blue and purple wash, like a typical dark desktop behind acrylic.
+priv fn wallpaper(x: u64, y: u64, w: u64, h: u64) -> [f32; 3] {
+    let fx = x.to_f32() / std.num.max(w, 1).to_f32()
+    let fy = y.to_f32() / std.num.max(h, 1).to_f32()
+    [24.0 + 10.0 * (1.0 - fx) * (1.0 - fy), 26.0 + 6.0 * fy, 38.0 + 14.0 * fx]
+}
+
+/// A frame of the window as a PNG. Frames wider than `max_w` are halved (thirded...) until they fit: a picture for an
+/// AI gains nothing from a high-DPI screen's extra pixels, nor from the finest shades of the glass. (Rounding those a
+/// little makes the file several times smaller.)
+pub fn png(shot: gui.Screenshot, max_w: u64) -> Vec<u8> {
+    let (w, h) = (shot.w.to_u64(), shot.h.to_u64())
+    let step: f32 = if max_w == std.u64.MAX { 1.0 } else { 8.0 }
+    let fit = std.num.max(max_w, 1)
+    let k = std.num.max(w / fit + (if w % fit > 0 { 1u64 } else { 0 }), 1)
+    let (ow, oh) = (w / k, h / k)
+    let rgba: Vec<u8> = Vec.with_capacity(ow * oh * 4)
+    let n = (k * k).to_f32()
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let sum: [f32; 3] = [0.0; 3]
+            for y in oy * k..(oy + 1) * k {
+                for x in ox * k..(ox + 1) * k {
+                    let at = (y * w + x) * 4
+                    // The pixels are premultiplied: out = src + bg * (1 - a).
+                    let see = 1.0 - shot.rgba[at + 3].to_f32() / 255.0
+                    let bg = wallpaper(x, y, w, h)
+                    for i in 0..3u64 { sum[i] += shot.rgba[at + i].to_f32() + bg[i] * see }
+                }
+            }
+            for i in 0..3u64 { rgba.push(std.f32.clamp(std.f32.round(sum[i] / n / step) * step, 0.0, 255.0).to_u8()) }
+            rgba.push(255)
+        }
+    }
+    gui.png(rgba, ow.to_u32(), oh.to_u32())
+}

@@ -1,0 +1,48 @@
+/// Calls for changing another program's settings file and for running its command. Reading and writing are in `Secrets`,
+/// finding out about a file in `Files`, renaming an open one in `Clean`.
+namespace os
+
+/// `STARTUPINFOW`
+@derive(Copy)
+@repr(C)
+pub struct StartupInfo {
+    pub bytes: u32 = 104, pub pad: u32 = 0
+    pub reserved: u64 = 0, pub desktop: u64 = 0, pub title: u64 = 0
+    pub place: [u32; 7] = [0; 7]
+    pub flags: u32 = 0
+    pub show: u16 = 0, pub reserved_n: u16 = 0, pub pad2: u32 = 0
+    pub reserved2: u64 = 0
+    pub input: u64 = 0, pub output: u64 = 0, pub errors: u64 = 0
+}
+
+/// `PROCESS_INFORMATION`
+@derive(Copy)
+@repr(C)
+pub struct Started { pub process: u64 = 0, pub thread: u64 = 0, pub pid: u32 = 0, pub tid: u32 = 0 }
+
+/// `SECURITY_ATTRIBUTES`
+@derive(Copy)
+@repr(C)
+pub struct Inheritable { pub bytes: u32 = 24, pub pad: u32 = 0, pub descriptor: u64 = 0, pub inherit: i32 = 1, pub pad2: u32 = 0 }
+
+pub const CREATE_NEW: u32 = 1
+pub const DELETE: u32 = 0x1_0000
+pub const FILE_READ_ATTRIBUTES: u32 = 0x80
+pub const HKEY_CLASSES_ROOT: u64 = 0xFFFF_FFFF_8000_0000
+
+pub shareable extern service Connect {
+    // Files
+    fn flush(h: u64) -> i32 = "FlushFileBuffers"
+    fn delete(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn set_times(h: u64, created: FileTime, accessed: Option<Ptr>, written: Option<Ptr>) -> i32 = "SetFileTime"
+
+    // Who may do what with them (a security descriptor)
+    fn security(@ptr path: [u16], which: u32, @ptr mut out: [u64], bytes: u32, mut needed: u32) -> i32 = "GetFileSecurityW"
+    fn set_security(@ptr path: [u16], which: u32, @ptr descriptor: [u64]) -> i32 = "SetFileSecurityW"
+
+    // Starting a program
+    fn system_directory(@ptr mut out: [u16], n: u32) -> u32 = "GetSystemDirectoryW"
+    fn environment() -> Option<Ptr> = "GetEnvironmentStringsW"
+    fn free_environment(at: Option<Ptr>) -> i32 = "FreeEnvironmentStringsW"
+    fn start(@ptr program: [u16], line: Option<Ptr>, process: Option<Ptr>, thread: Option<Ptr>, inherit: i32, flags: u32, env: Option<Ptr>, @ptr dir: [u16], info: StartupInfo, mut out: Started) -> i32 = "CreateProcessW"
+}

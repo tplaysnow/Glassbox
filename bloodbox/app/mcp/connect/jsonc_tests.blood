@@ -1,0 +1,315 @@
+/// Port of the tests of `src/mcp/connect/jsonc.rs`.
+namespace mcp.connect.jsonc
+
+priv const PATH: [str; 2] = ["mcpServers", "bloodbox"]
+
+priv fn parsed(t: str) -> mcp.json.Json { match mcp.json.parse(t) { .Ok(j) => j, .Err(_) => .Str("not JSON: $t") } }
+priv fn entry() -> mcp.json.Json { parsed(r#"{"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]}"#) }
+
+/// `t` without what is at PATH; what is wrong instead, if it is refused.
+priv fn without(t: str) -> str { match try cut(t, PATH) { .Ok(s) => s, .Err(e) => "$e" } }
+priv fn with_ours(t: str, value: mcp.json.Json) -> str { match try put(t, PATH, value) { .Ok(s) => s, .Err(e) => "$e" } }
+
+/// Adds our entry and takes it out again; checks both, and that nothing is left of it.
+priv fn there_and_back(t: str) -> str {
+    let new = with_ours(t, entry())
+    assert (try get(new, PATH)) == .Ok(.Some(entry()))
+    assert without(new) == t
+    new
+}
+
+test "looks like the rest of the file" {
+    // Two spaces, a neighbour over several lines.
+    assert there_and_back("{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"files\": {\n      \"command\": \"npx\"\n    }\n  },\n  \"other\": 1\n}\n")
+        == "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"files\": {\n      \"command\": \"npx\"\n    },\n    \"bloodbox\": {\n      \"command\": \"C:\\\\Apps\\\\Bloodbox.exe\",\n      \"args\": [\"--mcp\"]\n    }\n  },\n  \"other\": 1\n}\n"
+    // An empty list, the way most apps create it.
+    assert there_and_back("{\n  \"mcpServers\": {}\n}")
+        == "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"command\": \"C:\\\\Apps\\\\Bloodbox.exe\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}"
+    // Tabs and CRLF.
+    assert there_and_back("{\r\n\t\"mcpServers\": {\r\n\t\t\"a\": {\r\n\t\t\t\"command\": \"x\"\r\n\t\t}\r\n\t}\r\n}\r\n")
+        == "{\r\n\t\"mcpServers\": {\r\n\t\t\"a\": {\r\n\t\t\t\"command\": \"x\"\r\n\t\t},\r\n\t\t\"bloodbox\": {\r\n\t\t\t\"command\": \"C:\\\\Apps\\\\Bloodbox.exe\",\r\n\t\t\t\"args\": [\"--mcp\"]\r\n\t\t}\r\n\t}\r\n}\r\n"
+    // A neighbour on one line, and trailing commas.
+    assert there_and_back("{\n    \"mcpServers\": {\n        \"a\": {\"command\": \"x\"}, // mine\n    },\n}")
+        == "{\n    \"mcpServers\": {\n        \"a\": {\"command\": \"x\"}, // mine\n        \"bloodbox\": {\"command\": \"C:\\\\Apps\\\\Bloodbox.exe\", \"args\": [\"--mcp\"]},\n    },\n}"
+    // All on one line.
+    assert there_and_back(r#"{"mcpServers":{"a":{"command":"x"}},"b":1}"#)
+        == r#"{"mcpServers":{"a":{"command":"x"}, "bloodbox": {"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]}},"b":1}"#
+    assert there_and_back(r#"{ "mcpServers": { } }"#) == r#"{ "mcpServers": { "bloodbox": {"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]} } }"#
+}
+
+/// Files with the list in them, as odd as people make them.
+priv fn odd() -> Vec<str> { [
+    r#"{"mcpServers":{}}"#,
+    r#"{"mcpServers":{ }}"#,
+    "{\"mcpServers\":{\n}}",
+    "{\n\"mcpServers\": {}\n}",
+    "{\n\"mcpServers\": {\n}\n}\n",
+    "{\n  \"mcpServers\": { }\n}",
+    "{\n  \"mcpServers\": {\n  }\n}",
+    "{\n  \"mcpServers\": {\n\n\n  }\n}",
+    "{\n  \"mcpServers\": {   \n  }\n}",
+    "{\r\n  \"mcpServers\": {\r\n  }\r\n}\r\n",
+    "{\r\n  \"mcpServers\": {}\r\n}\r\n",
+    "{\r\n  \"mcpServers\": {\t}\r\n}",
+    "\u{FEFF}{\r\n  \"mcpServers\": {}\r\n}\r\n",
+    // Comments, wherever they can be.
+    "// top\n{ // open\n  /* a */ \"mcpServers\" /* b */ : /* c */ { // none yet\n  } // end\n}\n// bottom\n",
+    "{\n  \"mcpServers\": {\n    // add servers here\n  }\n}",
+    "{\n  \"mcpServers\": { /* none */ }\n}",
+    "{\"mcpServers\": {/* none */}}",
+    "{\n  \"mcpServers\": {\n    \"a\": {} // a\n    // \"b\": {}\n  }\n}",
+    "{\n  \"mcpServers\": {\n    \"a\": {} /* a */ , // still a\n    /* \"bloodbox\": {} */\n  }\n}",
+    "{\n  \"mcpServers\": {\n    \"a\": {} // a, with spaces after   \n  }\n}",
+    "{ \"mcpServers\": { \"a\": 1 /* x */ } }",
+    "{ \"mcpServers\": { \"a\": 1 /* x */, } }",
+    // Braces and commas in odd places.
+    "{\n  \"mcpServers\": {\n    \"a\": 1,\n    \"b\": 2}}",
+    "{\n  \"mcpServers\": { \"a\": {\n    \"command\": \"x\"\n  }, \"b\": {\n    \"command\": \"y\"\n  } }\n}",
+    "{\n  \"mcpServers\":\n  {\n    \"a\": 1\n    ,\n    \"b\": 2\n  }\n}",
+    "{\n  \"mcpServers\": {\n    \"a\": 1\n    ,\n  }\n}",
+    "{\"mcpServers\"\n:\n{\"a\"\n:\n1}}",
+    "{\r\"mcpServers\":\r{\r\"a\":1\r}\r}",
+    // Strings that look like something else.
+    r#"{"url": "https://example.com/*x*/", "mcpServers": {"bloodbox-old": {"command": "// \"bloodbox\": {}"}}}"#,
+    r#"{"a": "\\", "b": "\"mcpServers\": {", "mcpServers": {"x\"y": 1}}"#,
+    r#"{"mcpServers": {"blood\nbox": 1, "Bloodbox": 2, "": 3}}"#,
+    // Names that need a closer look: this is "mcpServers".
+    r#"{"mcp\u0053ervers": {"a": 1}}"#,
+    // Our name elsewhere.
+    r#"{"bloodbox": 1, "projects": {"C:/x": {"mcpServers": {"bloodbox": {"command": "y"}}}}, "mcpServers": {"a": {"bloodbox": 2}}}"#,
+    // Not only ASCII.
+    "{\n  \"größe\": \"日本 😀\",\n  \"mcpServers\": {\n    \"é\": \"ü\"\n  }\n}",
+    // Numbers and words as they are written.
+    r#"{"n": [1.50, -0, 1E+2, 99999999999999999999, true, null], "mcpServers": {"a": 1.0}}"#,
+    // The last of two lists is the one that counts.
+    r#"{"mcpServers": {"a": 1}, "mcpServers": {"b": 2}}"#,
+] }
+
+test "leaves no trace" {
+    let texts = odd()
+    assert texts.len() == 36
+    for t in texts {
+        let _ = there_and_back(t)
+        // The same with Windows line endings.
+        if !t.contains("\r") { let _ = there_and_back(std.text.replace(t, "\n", "\r\n")) }
+    }
+}
+
+test "makes the list if it is missing" {
+    let full = "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"command\": \"C:\\\\Apps\\\\Bloodbox.exe\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}"
+    for t in ["", "  \r\n", "\u{FEFF}"] { assert with_ours(t, entry()) == "$full\n" }
+    assert with_ours("{}", entry()) == full
+    assert with_ours("{\n}\n", entry()) == "$full\n"
+    assert with_ours("{\n  \"a\": 1\n}", entry()) == "{\n  \"a\": 1,\n${full[2..]}"
+    assert with_ours("{\n  \"mcpServers\": null\n}", entry()) == full
+    assert with_ours(r#"{"a":1}"#, entry()) == r#"{"a":1, "mcpServers": {"bloodbox": {"command": "C:\\Apps\\Bloodbox.exe", "args": ["--mcp"]}}}"#
+    // Taking it out leaves the empty list.
+    assert without(full) == "{\n  \"mcpServers\": {}\n}"
+    // Two steps at once.
+    assert (put("{\n  \"a\": 1\n}", ["mcp", "servers", "bloodbox"], .Int(1))?) == "{\n  \"a\": 1,\n  \"mcp\": {\n    \"servers\": {\n      \"bloodbox\": 1\n    }\n  }\n}"
+}
+
+test "changes one value in place" {
+    let t = "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      // my own copy\n      \"command\": \"C:\\\\Old\\\\Bloodbox.exe\", // moved\n      \"timeout\": 60\n    }, \"b\": 1\n  }\n}"
+    let at = ["mcpServers", "bloodbox", "command"]
+    assert (put(t, at, .Str(r"C:\New\Bloodbox.exe"))?) == std.text.replace(t, r"C:\\Old", r"C:\\New")
+    // Setting what is there already changes nothing.
+    assert (put(t, at, .Str(r"C:\Old\Bloodbox.exe"))?) == t
+    // The whole entry, on several lines and on one.
+    assert with_ours(t, entry()) == "{\n  \"mcpServers\": {\n    \"bloodbox\": {\n      \"command\": \"C:\\\\Apps\\\\Bloodbox.exe\",\n      \"args\": [\"--mcp\"]\n    }, \"b\": 1\n  }\n}"
+    let a = parsed(r#"{"a": 1}"#)
+    assert with_ours(r#"{"mcpServers": {"bloodbox": {"url": "x"}}}"#, a) == r#"{"mcpServers": {"bloodbox": {"a": 1}}}"#
+    assert with_ours(r#"{"mcpServers": {"bloodbox": null, "c": 2}}"#, a) == r#"{"mcpServers": {"bloodbox": {"a": 1}, "c": 2}}"#
+}
+
+test "cuts only ours" {
+    for (list, left) in [
+        (r#""bloodbox": 1, "b": 2"#, r#""b": 2"#)
+        (r#""a": 1, "bloodbox": 1, "b": 2"#, r#""a": 1, "b": 2"#)
+        (r#""a": 1, "bloodbox": 1"#, r#""a": 1"#)
+        (r#""a": 1, "bloodbox": 1,"#, r#""a": 1,"#)
+        ("\n  \"bloodbox\": {\n    \"x\": 1\n  },\n  \"b\": 2\n", "\n  \"b\": 2\n")
+        ("\n  \"bloodbox\": 1, \"b\": 2\n", "\n  \"b\": 2\n")
+        // Comments around it are the user's.
+        ("\n  // ours\n  \"bloodbox\": 1, // a task manager\n  \"b\": 2\n", "\n  // ours\n  // a task manager\n  \"b\": 2\n")
+        ("\n  \"a\": 1, // first\n  \"bloodbox\": 1 // second\n", "\n  \"a\": 1 // first\n  // second\n")
+        ("\"bloodbox\": 1 /* x */, \"b\": 2", "/* x */ \"b\": 2")
+        // Pulled up into the line above, "b" would become part of the comment.
+        ("// ours\n\"bloodbox\": 1, \"b\": 2", "// ours\n\"b\": 2")
+        ("\"a\": 1, // ours\n\"bloodbox\": 1", "\"a\": 1 // ours\n")
+        ("// ours\n\"bloodbox\": 1 }, \"x\": {", "// ours\n}, \"x\": {")
+        // There twice: both are ours, and either could be the one an app uses.
+        (r#""bloodbox": 1, "a": 2, "bloodb\u006fx": 3"#, r#""a": 2"#)
+        // Not there: nothing changes.
+        (r#""a": 1"#, r#""a": 1"#)
+    ] { assert without("{\"mcpServers\": {$list}}") == "{\"mcpServers\": {$left}}" }
+    for t in ["{ }", "", r#"{"mcpServers": []}"#] { assert without(t) == t }
+}
+
+test "refuses what it cannot change safely" {
+    for t in ["[]", "1", "\"x\"", "null", r#"{"mcpServers": []}"#, r#"{"mcpServers": "x"}"#, r#"{"mcpServers": 1}"#, r#"{"mcpServers": false}"#] {
+        assert (try put(t, PATH, entry())) == .Err(.Shape)
+    }
+    for t in [
+        "{", "}", "{\"a\"}", "{\"a\":}", "{a: 1}", "{'a': 1}", "{\"a\": 1 \"b\": 2}", "{\"a\": 1}}", "{} {}", "{,}", "{\"a\": 1,,}", "{\"a\": [,]}", "{\"a\": [1,,]}"
+        "{\"a\": nul}", "{\"a\": 01}", "{\"a\": \"\n\"}", "{\"a\": \"x}", "{\"a\": \"\\x\"}", "{ /* }", "{ / }", "{} /", "// only a comment", "{\"a\": 1} x", "\u{0}\u{0}\u{0}\u{0}"
+        // Whether "b" is in the comment depends on who reads it.
+        "{\"a\": 1, // x\r\"b\": 2}"
+    ] {
+        assert (try put(t, PATH, entry())) == .Err(.Broken)
+        assert (try put("{\"mcpServers\": {}, \"x\": $t}", PATH, entry())) == .Err(.Broken)
+    }
+    let _ = there_and_back(deep(63))
+    for n in [64u64, 65, 100, 100_000] {
+        assert (try put(deep(n), PATH, entry())) == .Err(.Broken)
+        assert (try check(deep(n))) == .Err(.Broken)
+    }
+    assert (try put(std.text.repeat("{\"mcpServers\":", 100_000), PATH, entry())) == .Err(.Broken)
+    assert (try put("{}", [], entry())) == .Err(.Shape)
+}
+
+priv fn deep(n: u64) -> str { "{\"mcpServers\": {}, \"d\": ${std.text.repeat("[", n)}1${std.text.repeat("]", n)}}" }
+
+test "reads" {
+    let t = "{ // x\n \"mcpServers\": {\"a\": [1, 2,], /* */ \"bloodbox\": {\"command\": \"x\", // y\n \"args\": [\"--mcp\",],}}}"
+    assert (get(t, PATH)?) == .Some(parsed(r#"{"command": "x", "args": ["--mcp"]}"#))
+    assert (get(t, ["mcpServers", "b"])?) == .None
+    assert (get(t, ["mcpServers", "a", "bloodbox"])?) == .None
+    assert (get("", PATH)?) == .None
+    // Ours only at the top, not in a project; and the last one of two.
+    assert (get(r#"{"projects": {"x": {"mcpServers": {"bloodbox": 1}}}}"#, PATH)?) == .None
+    assert (get(r#"{"mcpServers": {"bloodbox": 1, "bloodbox": 2}}"#, PATH)?) == .Some(.Int(2))
+    assert (get(r#"{"mcpServers": {"bloodbox": 1}, "mcpServers": {}}"#, PATH)?) == .None
+    assert (try get("{\"mcpServers\": {\"bloodbox\": ", PATH)) == .Err(.Broken)
+}
+
+/// Damaged files give an error or a change that is right, never a trap.
+test "never traps" {
+    let t = "\u{FEFF}{ // é\r\n  \"a\": [1, {\"b\": null,},], /* 😀 */\r\n  \"mcpServers\": {\r\n    \"é\": \"\\u00e9\\\\\", // x\r\n    \"bloodbox\": {\"command\": \"C:\\\\x\"},\r\n  },\r\n}\r\n"
+    let _ = there_and_back(without(t))
+    for i in 0..=t.len() {
+        if !t.is_char_boundary(i) { continue }
+        let head = t[0..i].clone()
+        let tail = t[i..].clone()
+        let _ = try put(head, PATH, entry())
+        let _ = try cut(head, PATH)
+        let _ = try get(tail, PATH)
+        for junk in ["\"", "\\", "{", "}", "[", "]", ",", ":", "/", "//", "/*", "*/", "\r", "\n", "é", "1", "\u{0}"] {
+            let bad = "$head$junk$tail"
+            let c = try check(bad)
+            assert (c is .Ok(_) || c == .Err(.Shape)) == ((try tree(bad)) is .Ok(_))
+            let _ = try get(bad, PATH)
+            if (try put(bad, PATH, entry())) is .Ok(new) { assert (get(new, PATH)?) == .Some(entry()) }
+            if (try cut(bad, PATH)) is .Ok(new) { assert (get(new, PATH)?) == .None }
+        }
+    }
+}
+
+/// Makes up files. (The same numbers as the Rust test, so the same files.)
+priv struct Dice { n: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.n ^= d.n << 13
+    d.n ^= d.n >> 7
+    d.n ^= d.n << 17
+    d.n % n
+}
+priv fn Dice.pick(mut d: Dice, of: [str]) -> str { of[d.roll(of.len())].clone() }
+
+priv fn Dice.gap(mut d: Dice, nl: str) -> str {
+    let s = ""
+    for _ in 0..d.roll(3) {
+        let n = d.roll(9)
+        if n == 0 { s.push("//${d.pick(["", " \"bloodbox\": {", " }", " é, ", " /* ", "  "])}$nl") }
+        else if n == 1 { s.push(d.pick(["/**/", "/* } */", "/* \"a\": 1, */", "/* // */", "/* é\n */", "/***/"])) }
+        else if n <= 4 { s.push(nl) }
+        else if n <= 6 { s.push(d.pick(["  ", "\t", "    "])) }
+        else { s.push(" ") }
+    }
+    s
+}
+
+priv fn Dice.value(mut d: Dice, nl: str, depth: u64) -> str {
+    let n = d.roll(if depth > 3 { 4 } else { 7 })
+    if n == 0 { return d.pick(["1", "-0.50", "true", "null", "1E3"]) }
+    if n <= 3 { return d.pick(["\"\"", "\"x\"", "\"// }\"", "\"\\\"\"", "\"é\\\\\"", "\"bloodbox\""]) }
+    let list: Vec<str> = []
+    for _ in 0..d.roll(4) {
+        if n == 4 {
+            let a = d.gap(nl)
+            let v = d.value(nl, depth + 1)
+            list.push("$a$v${d.gap(nl)}")
+        } else {
+            list.push(d.member(["a", "b", "mcpServers", "é", "x y", "c\\\\"], nl, depth))
+        }
+    }
+    if n == 4 { d.close("[", list, "]", nl) } else { d.close("{", list, "}", nl) }
+}
+
+priv fn Dice.member(mut d: Dice, keys: [str], nl: str, depth: u64) -> str {
+    let key = d.pick(keys)
+    let (a, b, c) = (d.gap(nl), d.gap(nl), d.gap(nl))
+    let v = d.value(nl, depth + 1)
+    "$a\"$key\"$b:$c$v${d.gap(nl)}"
+}
+
+priv fn Dice.close(mut d: Dice, open: str, list: [str], close: str, nl: str) -> str {
+    let comma = if list.len() > 0 && d.roll(3) == 0 { "," } else { "" }
+    let end = if list.len() == 0 || comma != "" { d.gap(nl) } else { "" }
+    let out = open.clone()
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push(list[i])
+    }
+    "$out$comma$end$close"
+}
+
+/// Files nobody would think of: random ones, with comments, commas and white space everywhere.
+test "random files" {
+    let d = Dice { n: 0x9E37_79B9_7F4A_7C15 }
+    let with_list: u64 = 0
+    for _ in 0..30_000u64 {
+        let nl = d.pick(["\n", "\r\n"])
+        let list: Vec<str> = []
+        for _ in 0..d.roll(3) { list.push(d.member(["a", "b", "c", "é", "x y", "d"], nl, 1)) }
+        let servers: Vec<str> = []
+        for _ in 0..d.roll(3) { servers.push(d.member(["a", "b", "bloodbox2", "é", "x y", "\\\\"], nl, 2)) }
+        let has = d.roll(4) > 0
+        if has {
+            let all = d.close("{", servers, "}", nl)
+            let at = d.roll(list.len() + 1)
+            let (a, b, c) = (d.gap(nl), d.gap(nl), d.gap(nl))
+            list.insert(at, "$a\"mcpServers\"$b:$c$all${d.gap(nl)}")?
+            with_list += 1
+        }
+        let a = d.gap(nl)
+        let body = d.close("{", list, "}", nl)
+        let t = "$a$body${d.gap(nl)}"
+        assert (try tree(t)) is .Ok(_)
+        if has {
+            let _ = there_and_back(t)
+        } else {
+            let back = without(with_ours(t, entry()))
+            assert (get(back, ["mcpServers"])?) == .Some(.Obj([]))
+        }
+    }
+    assert with_list > 20_000
+}
+
+/// Claude Code keeps years of history in the file its servers are in.
+test "many megabytes" {
+    let project = r#"{"history": ["a \"quoted\" thing // not a comment", "ünï"], "mcpServers": {"bloodbox": {"command": "y"}}, "n": [1, 2.5, true]}"#
+    let t = "{\n  \"projects\": {\n"
+    for i in 0..40_000u64 { t.push("${if i > 0 { ",\n" } else { "" }}    \"C:/work/$i\": $project") }
+    t.push("\n  },\n  \"mcpServers\": {},\n  \"z\": 1\n}\n")
+    assert t.len() > 5_000_000
+    provide { std.sys.Host } {
+        let start = os.now()
+        assert (get(t, PATH)?) == .None
+        std.sys.Stdio.eprintln("read ${t.len() / 1_000_000} MB in ${start.elapsed()} s")
+        start = os.now()
+        let _ = there_and_back(t)
+        std.sys.Stdio.eprintln("added and cut in ${start.elapsed()} s")
+    }
+}

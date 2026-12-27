@@ -1,0 +1,54 @@
+/// Calls that change something: the Recycle Bin, drives, cleaning up. And what decides whether they may.
+namespace os
+
+/// `SHELLEXECUTEINFOW`. The texts are addresses (`os.pin_wide`).
+@derive(Copy)
+@repr(C)
+pub struct Launch {
+    pub size: u32 = 112, pub mask: u32 = 0
+    pub hwnd: u64 = 0
+    pub verb: u64 = 0, pub file: u64 = 0, pub args: u64 = 0, pub dir: u64 = 0
+    pub show: i32 = 0
+    pub instance: u64 = 0, pub id_list: u64 = 0, pub class: u64 = 0, pub class_key: u64 = 0
+    pub hot_key: u32 = 0
+    pub icon: u64 = 0, pub process: u64 = 0
+}
+
+/// `SHFILEOPSTRUCTW`. `from` is the address of a list of paths, each ended by a NUL and all by one more.
+@derive(Copy)
+@repr(C)
+pub struct FileOperation {
+    pub hwnd: u64 = 0
+    pub what: u32 = 0
+    pub from: u64 = 0, pub to: u64 = 0
+    pub flags: u16 = 0
+    pub aborted: i32 = 0
+    pub mappings: u64 = 0, pub title: u64 = 0
+}
+
+/// `SHQUERYRBINFO`
+@derive(Copy)
+@repr(C)
+pub struct BinInfo { pub size: u32 = 24, pub bytes: i64 = 0, pub items: i64 = 0 }
+
+pub shareable extern service Actions {
+    // Finding out
+    fn known_folder(id: Guid, flags: u32, token: Option<Ptr>, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+    fn profiles_directory(@ptr mut out: [u16], mut n: u32) -> i32 = "GetProfilesDirectoryW"
+    fn bin_info(root: Option<Ptr>, mut info: BinInfo) -> i32 = "SHQueryRecycleBinW"
+    fn parent_device(mut parent: u32, device: u32, flags: u32) -> u32 = "CM_Get_Parent"
+
+    // Opening Windows' own windows
+    fn launch(mut what: Launch) -> i32 = "ShellExecuteExW"
+    fn object_properties(hwnd: u64, kind: u32, @ptr name: [u16], page: Option<Ptr>) -> i32 = "SHObjectProperties"
+    fn thread_windows(thread: u32, each: std.ffi.CFn<fn(u64, i64) -> i32>, param: i64) -> i32 = "EnumThreadWindows"
+    fn format_drive(hwnd: u64, drive: u32, format: u32, options: u32) -> u32 = "SHFormatDrive"
+
+    // Changing something
+    fn set_label(@ptr root: [u16], label: Option<Ptr>) -> i32 = "SetVolumeLabelW"
+    fn request_eject(device: u32, mut veto: i32, @ptr mut name: [u16], n: u32, flags: u32) -> u32 = "CM_Request_Device_EjectW"
+    fn file_operation(mut op: FileOperation) -> i32 = "SHFileOperationW"
+    fn empty_bin(hwnd: u64, root: Option<Ptr>, flags: u32) -> i32 = "SHEmptyRecycleBinW"
+
+    @c_symbol("bloodbox_visible_window") fn visible_window() -> std.ffi.CFn<fn(u64, i64) -> i32>
+}

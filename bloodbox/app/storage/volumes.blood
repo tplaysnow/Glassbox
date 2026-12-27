@@ -1,0 +1,660 @@
+/// Mounted volumes: letters, labels, file systems, capacity, which physical disk they live on. Port of
+/// `src/storage/volumes.rs`.
+///
+/// `Lister.refresh` runs every 2 s on the storage worker. Finding the volumes (mount manager) is done right
+/// there; what is asked of each file system (free space every time, the rest every 30 s) runs on helper
+/// threads: one for all local volumes (normally < 1 ms) and one for each network, optical or removable volume
+/// (those can block for seconds: sleeping servers, spinning discs, card readers). `refresh` waits for them for
+/// 30 ms in all; what answers later is shown the next time.
+///
+/// Helper threads are kept and used again, and a round in which nothing changed allocates nothing.
+namespace storage.volumes
+
+// GetDriveTypeW results.
+priv const DRIVE_NO_ROOT_DIR: u32 = 1
+priv const DRIVE_REMOVABLE: u32 = 2
+priv const DRIVE_FIXED: u32 = 3
+priv const DRIVE_REMOTE: u32 = 4
+priv const DRIVE_CDROM: u32 = 5
+priv const DRIVE_RAMDISK: u32 = 6
+// GetVolumeInformationW flags.
+priv const FILE_VOLUME_IS_COMPRESSED: u32 = 0x8000
+priv const FILE_READ_ONLY_VOLUME: u32 = 0x8_0000
+
+priv const ERROR_NOT_READY: u32 = 21
+priv const ERROR_SHARING_VIOLATION: u32 = 32
+priv const ERROR_CONNECTION_UNAVAIL: u32 = 1201
+priv const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x56_0000
+
+/// Static facts (label, file system, extents…) are re-read this often, in seconds.
+priv const FACTS_TTL: f64 = 30.0
+/// How long one `refresh` may wait, in total, for its probes.
+priv const PROBE_BUDGET: f64 = 0.030
+/// A batch of local volumes stuck for this long lets another one start.
+priv const BATCH_STUCK: f64 = 1.0
+
+/// One piece of a volume on a physical disk.
+@derive(Copy, Eq, Show)
+pub struct Extent { pub disk: u32, pub offset: u64, pub length: u64 }
+
+/// `dev` is "\\?\Volume{…}" (no trailing slash) or "\\.\C:".
+pub fn disk_extents(dev: str) -> Vec<Extent> needs { os.Host } {
+    let .Ok(h) = os.open_device(dev, 0) else { return [] }
+    defer { let _ = os.Kernel.close(h) }
+    let count: u64 = 4
+    for _i in 0..4u64 {
+        let head: [u8; 4] = [0; 4]
+        match os.ioctl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, [], 8 + count * 24, mut head) {
+            .Ok(b) => { return parse_extents(b) }
+            .Err(e) if e == os.ERROR_MORE_DATA => {
+                // The fixed part is filled in: it says how many extents there are.
+                let n = std.bytes.load_u32_le(head, 0).to_u64()
+                count = if n > count { std.num.min(n, 4096) } else { count * 4 }
+            }
+            .Err(e) if e == os.ERROR_INSUFFICIENT_BUFFER => { count *= 4 }
+            .Err(_) => { return [] }
+        }
+    }
+    []
+}
+
+/// `VOLUME_DISK_EXTENTS`: a count, then 24 bytes for each extent from offset 8.
+priv fn parse_extents(b: [u8]) -> Vec<Extent> {
+    if b.len() < 4 { return [] }
+    let n = std.num.min(std.bytes.load_u32_le(b, 0).to_u64(), b.len().saturating_sub(8) / 24)
+    [Extent {
+        disk: std.bytes.load_u32_le(b, 8 + i * 24)
+        offset: std.num.max(std.bytes.load_i64_le(b, 16 + i * 24), 0).to_u64()
+        length: std.num.max(std.bytes.load_i64_le(b, 24 + i * 24), 0).to_u64()
+    } for i in 0..n]
+}
+
+// ------------------------------------------------------------------ what is known of each volume
+
+@derive(Eq)
+priv struct Facts {
+    label: str = "", fs: str = "", serial: u32 = 0, flags: u32 = 0, cluster: u32 = 0
+    extents: Vec<Extent> = [], has_pagefile: bool = false
+}
+
+/// A mounted volume and what its last probes found.
+priv struct Entry {
+    /// For helper threads, which can't hold on to a position in the list.
+    id: u32
+    /// The volume GUID path, or the root for network drives.
+    key: str
+    /// `key` for Windows. A probe takes it along and brings it back.
+    path: Vec<u16>
+    letter: Option<u8>
+    root: str
+    kind: storage.DriveKind
+    facts: Option<Facts> = .None
+    facts_at: Option<os.Instant> = .None
+    /// (total, free to caller).
+    space: Option<(u64, u64)> = .None
+    /// The last probe said "no media" (empty card reader / optical drive).
+    no_media: bool = false
+    /// A helper thread is probing this volume right now.
+    probing: bool = false
+    /// Waits for the thread that does the local volumes.
+    queued: bool = false
+    /// The next probe reads the facts too, not only the space.
+    want_facts: bool = false
+    /// Invalidated while a probe was in flight: whatever it read may predate the change, so re-read again.
+    recheck: bool = false
+}
+
+/// How much of the list the latest answers changed.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Same
+    /// Only capacity and free space.
+    Space
+    All
+}
+
+priv fn Change.or(a: Change, b: Change) -> Change { if a is .All || b is .All { .All } else if a is .Space { a } else { b } }
+
+/// A thread that probes, over and over.
+@derive(Copy)
+priv struct Helper {
+    wake: os.Signal
+    /// The entry it works on, or `LOCAL`. None: free.
+    turn: Option<u32> = .None
+    /// The `refresh` that started this turn.
+    round: u64 = 0
+}
+
+/// A helper's turn that does every queued local volume.
+priv const LOCAL: u32 = 0
+
+priv struct State {
+    entries: Vec<Entry> = []
+    last_id: u32 = LOCAL
+    helpers: Vec<Helper> = []
+    /// Start of the local turn in flight (one at a time, unless it looks stuck).
+    batch: Option<os.Instant> = .None
+    round: u64 = 0
+    /// Turns of this round still going on.
+    open: u64 = 0
+    /// What probes changed since the last `refresh` looked.
+    change: Change = .Same
+}
+
+/// What is known of the volumes, shared by the lister, its helper threads and `invalidate`.
+@derive(Copy)
+pub struct Cache { priv state: os.Global, priv done: os.Signal }
+
+pub fn Cache.new() -> Cache needs { os.Host } { Cache { state: os.Global.new(State {}), done: os.Signal.new() } }
+
+priv fn with<R>(c: Cache, body: (mut State) -> R from { body }) -> R needs { os.Host } { c.state.with<State, R>(body) }
+
+priv fn position(s: State, id: u32) -> Option<u64> { s.entries.find_index { e => e.id == id } }
+
+// ------------------------------------------------------------------ probes
+
+/// What a helper thread needs to know of the volume it probes.
+priv struct Probe {
+    id: u32, key: str, path: Vec<u16>, letter: Option<u8>, root: str, kind: storage.DriveKind, want_facts: bool
+}
+
+/// Marks entry `i` as being probed by this thread.
+priv fn claim(mut s: State, i: u64) -> Probe {
+    s.entries[i].probing = true
+    s.entries[i].queued = false
+    let path = std.mem.take(mut s.entries[i].path)
+    let e = s.entries[i]
+    Probe { id: e.id, key: if e.want_facts { e.key.clone() } else { "" }, path, letter: e.letter, root: e.root.clone(), kind: e.kind, want_facts: e.want_facts }
+}
+
+priv fn claim_id(mut s: State, id: u32) -> Option<Probe> {
+    if position(s, id) is .Some(i) { .Some(claim(mut s, i)) } else { .None }
+}
+
+priv fn file_exists(path: str) -> bool needs { os.Host } {
+    // pagefile.sys is held open exclusively; a sharing violation still proves it is there.
+    os.Kernel.file_attributes(os.wide(path)) != os.INVALID_FILE_ATTRIBUTES || os.Kernel.last_error() == ERROR_SHARING_VIOLATION
+}
+
+/// Remote name of a mapped drive, formatted like Explorer: "share (\\server)".
+priv fn network_name(letter: u8) -> Option<str> needs { os.Host } {
+    let local = os.wide("${storage.letter_text(letter)}:")
+    let len: u32 = 512
+    for _i in 0..3u64 {
+        let buf: Vec<u16> = Vec.filled(len.to_u64(), 0u16)
+        let n = len
+        let r = os.Storage.net_connection(local, mut buf, mut n)
+        if r == 0 || r == ERROR_CONNECTION_UNAVAIL { return share_name(os.from_wide(buf)) }
+        if r != os.ERROR_MORE_DATA { return .None }
+        len = std.num.min(std.num.max(n, len * 2), 65536)
+    }
+    .None
+}
+
+priv fn share_name(remote: str) -> Option<str> {
+    if remote.is_empty() { return .None }
+    let at: u64 = 0
+    while at < remote.len() && remote.byte(at) == '\\' { at += 1 }
+    let rest = remote[at..].clone()
+    if util.split_once(rest, "\\") is .Some(p) && !p.1.is_empty() {
+        return .Some("${util.trim_end_matches(p.1, "\\")} (\\\\${p.0})")
+    }
+    .Some(remote.clone())
+}
+
+/// Label, file system, serial, flags, cluster size, extents, page file; or Windows' error if unreadable.
+priv fn read_facts(p: Probe) -> Result<Facts, u32> needs { os.Host } {
+    let label: [u16; 261] = [0; 261]
+    let fs: [u16; 261] = [0; 261]
+    let f = Facts {}
+    let longest: u32 = 0
+    if os.Kernel.volume_info(p.path, mut label, 261, mut f.serial, mut longest, mut f.flags, mut fs, 261) == 0 {
+        return .Err(os.Kernel.last_error())
+    }
+    f.label = os.from_wide(label)
+    f.fs = os.from_wide(fs)
+    let (sectors, bytes, free, total): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    if os.Storage.clusters(p.path, mut sectors, mut bytes, mut free, mut total) != 0 { f.cluster = sectors.saturating_mul(bytes) }
+    if p.kind is .Network {
+        if f.label.is_empty() && p.letter is .Some(l) { f.label = network_name(l) ?? "" }
+    } else if is_guid(p.key) {
+        f.extents = disk_extents(util.trim_end_matches(p.key, "\\"))
+        if p.letter is .Some(_) { f.has_pagefile = file_exists("${p.root}pagefile.sys") }
+    }
+    .Ok(f)
+}
+
+/// A volume of the mount manager, not a network drive.
+priv fn is_guid(key: str) -> bool { key.starts_with("\\\\?\\") }
+
+/// (total, free to caller).
+priv fn read_space(path: [u16]) -> Option<(u64, u64)> needs { os.Host } {
+    let (caller, total, all): (u64, u64, u64) = (0, 0, 0)
+    if os.Storage.free_space(path, mut caller, mut total, mut all) == 0 { .None } else { .Some((total, caller)) }
+}
+
+/// Asks the volume and keeps the answers in its entry.
+priv fn probe(c: Cache, move p: Probe) needs { os.Host } {
+    let facts: Option<Result<Facts, u32>> = if p.want_facts { .Some(read_facts(p)) } else { .None }
+    let space = if facts is .Some(.Err(_)) { Option<(u64, u64)>.None } else { read_space(p.path) }
+    let now = os.now()
+    with(c) { mut s =>
+        if position(s, p.id) is .Some(i) {
+            s.entries[i].path = std.mem.take(mut p.path)
+            let change = s.entries[i].learn(std.mem.take(mut facts), space, now)
+            s.change = s.change.or(change)
+        }
+    }
+}
+
+priv fn Entry.learn(mut e: Entry, move facts: Option<Result<Facts, u32>>, space: Option<(u64, u64)>, now: os.Instant) -> Change {
+    e.probing = false
+    let change: Change = .Same
+    let want_facts = facts is .Some(_)
+    match move facts {
+        .Some(.Ok(f)) => {
+            let same = if e.facts is .Some(old) { old == f && !e.no_media } else { false }
+            if !same { change = .All }
+            e.facts = .Some(move f)
+            e.facts_at = .Some(now)
+            e.no_media = false
+        }
+        .Some(.Err(error)) => {
+            // Keep the last good facts of a volume that hiccuped; forget them when the media is gone.
+            let gone = error == ERROR_NOT_READY
+            if gone != e.no_media || (gone && e.facts is .Some(_)) { change = .All }
+            e.facts_at = .Some(now)
+            e.no_media = gone
+            if gone { e.facts = .None }
+        }
+        .None => {}
+    }
+    if (space is .Some(_) || want_facts) && e.space != space {
+        e.space = space
+        change = change.or(.Space)
+    }
+    if e.recheck { e.facts_at = .None }
+    e.recheck = false
+    change
+}
+
+/// The next queued local volume. When there is none, this turn is over.
+priv fn next_local(mut s: State) -> Option<Probe> {
+    if s.entries.find_index({ e => e.queued && !e.probing }) is .Some(i) { return .Some(claim(mut s, i)) }
+    .None
+}
+
+priv fn helper(c: Cache, n: u64, wake: os.Signal) needs { os.Host } {
+    let _ = os.quiet_errors()
+    while true {
+        if with(c, { mut s => s.helpers[n].turn }) is .Some(turn) {
+            if turn == LOCAL {
+                let me = with(c) { mut s => s.batch }
+                while with(c, { mut s => next_local(mut s) }) is .Some(p) { probe(c, move p) }
+                with(c) { mut s => if s.batch == me { s.batch = .None } }
+            } else {
+                if with(c, { mut s => claim_id(mut s, turn) }) is .Some(p) { probe(c, move p) }
+            }
+            let last = with(c) { mut s =>
+                s.helpers[n].turn = .None
+                if s.helpers[n].round == s.round { s.open -= 1 }
+                s.helpers[n].round == s.round && s.open == 0
+            }
+            if last { c.done.set() }
+        }
+        wake.wait_forever()
+    }
+}
+
+@derive(Copy)
+priv struct Start { cache: Cache, n: u64, wake: os.Signal }
+
+/// Gives `turn` to a free helper thread, or to a new one. False if Windows couldn't start one.
+priv fn start(c: Cache, turn: u32) -> bool needs { os.Host } {
+    if with(c, { mut s => employ(mut s, turn) }) is .Some(wake) { wake.set(); return true }
+    let wake = os.Signal.new()
+    let n = with(c) { mut s =>
+        s.helpers.push(Helper { wake, turn: .Some(turn), round: s.round })
+        s.open += 1
+        s.helpers.len() - 1
+    }
+    if os.launched(std.sys.Thread.spawn(Start { cache: c, n, wake }, os.named("${brand.ID}-volprobe")) { move a => helper(a.cache, a.n, a.wake) }) { return true }
+    with(c) { mut s => s.helpers[n].turn = .None; s.open -= 1 }
+    false
+}
+
+/// Books a free helper for `turn` and returns what wakes it.
+priv fn employ(mut s: State, turn: u32) -> Option<os.Signal> {
+    let .Some(n) = s.helpers.find_index { h => h.turn is .None } else { return .None }
+    s.open += 1
+    s.helpers[n].turn = .Some(turn)
+    s.helpers[n].round = s.round
+    .Some(s.helpers[n].wake)
+}
+
+/// Forgets a volume's facts (label, file system, media), so the next `refresh` reads them again: after a
+/// rename, a format or an eject. `root` is "D:\" or a folder mount point. When the volume can't be resolved
+/// any more (ejected), every volume is re-read; that's cheap and rare.
+pub fn Cache.invalidate(c: Cache, root: str) needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let path = if root.ends_with("\\") { root.clone() } else { "$root\\" }
+    let guid = guid_of(os.wide(path))
+    with(c) { mut s =>
+        // Network drives are known by their root, volumes by their GUID path.
+        let known = s.entries.any { e => e.is_at(path, guid) }
+        for e in mut s.entries {
+            if !known || e.is_at(path, guid) {
+                e.facts_at = .None
+                e.recheck = e.probing
+            }
+        }
+    }
+}
+
+priv fn Entry.is_at(e: Entry, path: str, guid: str) -> bool {
+    std.text.eq_ignore_ascii_case(e.key, path) || (!guid.is_empty() && std.text.eq_ignore_ascii_case(e.key, guid))
+}
+
+/// The volume GUID path behind a mount point, or "".
+priv fn guid_of(mount: [u16]) -> str needs { os.Host } {
+    let guid: [u16; 64] = [0; 64]
+    if os.Kernel.volume_name_for_mount_point(mount, mut guid, 64) == 0 { "" } else { os.from_wide(guid) }
+}
+
+/// Disk extents of a listed volume, for labelling partitions (as last read; asked now if not known yet).
+pub fn Cache.extents_of(c: Cache, v: storage.Volume) -> Vec<Extent> needs { os.Host } {
+    let known: Vec<Extent> = with(c) { mut s =>
+        for e in s.entries { if e.key == v.guid_path && e.facts is .Some(f) { return f.extents.clone() } }
+        []
+    }
+    if !known.is_empty() { return known }
+    if is_guid(v.guid_path) && !(v.kind is .Network) { disk_extents(util.trim_end_matches(v.guid_path, "\\")) } else { [] }
+}
+
+// ------------------------------------------------------------------ finding them
+
+/// A volume as Windows last named it, to see at a glance that nothing changed.
+priv struct Found {
+    key: str
+    /// `key` for Windows.
+    path: Vec<u16>
+    /// All its mount points, as Windows lists them. Empty for a drive that isn't the mount manager's.
+    mounts: Vec<u16> = []
+    letter: Option<u8>
+    root: str
+    drive: u32
+}
+
+/// Keeps the list of volumes. Belongs to one thread.
+pub struct Lister {
+    priv cache: Cache
+    priv found: Vec<Found> = []
+    /// Room for a volume's mount points.
+    priv buf: Vec<u16>
+    /// The volume GUID path of the running Windows installation.
+    priv system: str
+    /// All mounted volumes with a drive letter or folder mount point, sorted by letter. A network drive has no
+    /// GUID: its `guid_path` is its root ("Z:\") so it stays unique.
+    pub list: Vec<storage.Volume> = []
+}
+
+pub fn Lister.new(cache: Cache) -> Lister needs { os.Host } {
+    Lister { cache, buf: Vec.filled(512, 0u16), system: system_volume() }
+}
+
+priv fn system_volume() -> str needs { os.Host } {
+    let win: [u16; 512] = [0; 512]
+    let n = os.Kernel.windows_directory(mut win, 512)
+    if n == 0 || n >= 512 { return "" }
+    let mount: [u16; 512] = [0; 512]
+    if os.Kernel.volume_path_name(win, mut mount, 512) == 0 { return "" }
+    guid_of(mount)
+}
+
+priv fn kind_of(drive: u32) -> storage.DriveKind {
+    match drive {
+        DRIVE_FIXED => .Fixed
+        DRIVE_REMOVABLE => .Removable
+        DRIVE_REMOTE => .Network
+        DRIVE_CDROM => .Optical
+        DRIVE_RAMDISK => .RamDisk
+        _ => .Unknown
+    }
+}
+
+/// Kinds whose probes are fast, in-memory file-system queries.
+priv fn is_local(kind: storage.DriveKind) -> bool { kind is .Fixed | .RamDisk }
+
+/// How many units the texts at the start of `list` take, up to the empty one that ends them.
+priv fn texts_len(list: [u16]) -> u64 {
+    let n: u64 = 0
+    while n < list.len() && list[n] != 0 {
+        while n < list.len() && list[n] != 0 { n += 1 }
+        n += 1
+    }
+    std.num.min(n, list.len())
+}
+
+/// The drive letter and root in a list of mount points ("C:\", "D:\mnt\x\"): the first letter, or else the
+/// first folder. None if it isn't mounted anywhere.
+priv fn root_in(mounts: [u16]) -> Option<(Option<u8>, str)> {
+    if mounts.len() == 0 { return .None }
+    let at: u64 = 0
+    while at < mounts.len() {
+        let end = at
+        while end < mounts.len() && mounts[end] != 0 { end += 1 }
+        if end - at == 3 && mounts[at + 1] == ':' && mounts[at + 2] == '\\' && mounts[at] < 128 && std.text.is_ascii_alpha(mounts[at].to_u8()) {
+            let letter = std.text.ascii_upper(mounts[at].to_u8())
+            return .Some((.Some(letter), "${storage.letter_text(letter)}:\\"))
+        }
+        at = end + 1
+    }
+    .Some((.None, os.from_wide(mounts)))
+}
+
+/// Fills `buf` with a volume's mount points and returns how many units they take.
+priv fn Lister.read_mounts(mut l: Lister, guid: [u16]) -> u64 needs { os.Host } {
+    for _i in 0..4u64 {
+        let len = l.buf.len().to_u32()
+        let need: u32 = 0
+        if os.Storage.mount_paths(guid, mut l.buf, len, mut need) != 0 { return texts_len(l.buf) }
+        if os.Kernel.last_error() != os.ERROR_MORE_DATA { return 0 }
+        l.buf = Vec.filled(std.num.min(std.num.max(need, len * 2), 1 << 20).to_u64(), 0u16)
+    }
+    0
+}
+
+/// Takes note of the volume that comes `at` that place in the list. True if it isn't the one that was there.
+priv fn Lister.note(mut l: Lister, at: u64, path: [u16], mounts: u64, drive: u32) -> bool {
+    if at < l.found.len() {
+        let f = l.found[at]
+        if f.drive == drive && std.slice.eq(f.path, path) && std.slice.eq(f.mounts, l.buf.view_of()[0..mounts]) { return false }
+    }
+    let key = os.from_wide(path)
+    let (letter, root) = root_in(l.buf.view_of()[0..mounts]) ?? (.Some(key.byte(0)), key.clone())
+    let f = Found { key, path: path.to_vec(), mounts: l.buf.view_of()[0..mounts].to_vec(), letter, root, drive }
+    l.found.truncate(at)
+    l.found.push(move f)
+    true
+}
+
+/// Everything mounted: volumes from the mount manager plus network (and other letter-only) drives. True if
+/// that isn't what was there the last time.
+priv fn Lister.enumerate(mut l: Lister) -> bool needs { os.Host } {
+    let n: u64 = 0
+    let changed = false
+    let name: [u16; 260] = [0; 260]
+    let find = os.Kernel.first_volume(mut name, 260)
+    if find != os.INVALID_HANDLE {
+        while true {
+            let len: u64 = 0
+            while len < 259 && name[len] != 0 { len += 1 }
+            let path: [u16] = name[0..len + 1]
+            let mounts = l.read_mounts(path)
+            if mounts > 0 {
+                if l.note(n, path, mounts, os.Kernel.drive_type(path)) { changed = true }
+                n += 1
+            }
+            if os.Kernel.next_volume(find, mut name, 260) == 0 { break }
+        }
+        let _ = os.Kernel.volume_close(find)
+    }
+    // Network drives (and RAM disks some drivers create) are not mount-manager volumes.
+    let mask = os.Kernel.logical_drives()
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 { continue }
+        let letter = 'A' + i.to_u8()
+        if has_letter(l.found.view_of()[0..n], letter) { continue }
+        let root: [u16; 4] = [letter.to_u16(), ':', '\\', 0]
+        let drive = os.Kernel.drive_type(root)
+        if drive != DRIVE_REMOTE && (drive <= DRIVE_NO_ROOT_DIR || is_subst(letter)) { continue }
+        if l.note(n, root, 0, drive) { changed = true }
+        n += 1
+    }
+    if n < l.found.len() {
+        l.found.truncate(n)
+        changed = true
+    }
+    changed
+}
+
+priv fn has_letter(found: [Found], letter: u8) -> bool {
+    for f in found { if f.letter == .Some(letter) { return true } }
+    false
+}
+
+/// `subst` drives point into another volume ("\??\C:\path"): not a volume of their own.
+priv fn is_subst(letter: u8) -> bool needs { os.Host } {
+    let name: [u16; 3] = [letter.to_u16(), ':', 0]
+    let target: [u16; 512] = [0; 512]
+    os.Kernel.dos_device(name, mut target, 512) == 0 || os.from_wide(target).starts_with("\\??\\")
+}
+
+// ------------------------------------------------------------------ list
+
+/// Makes the entries match what was found. A volume being probed keeps its entry until that is over.
+priv fn adopt(mut s: State, found: Vec<Found>) {
+    s.entries.retain { e => e.probing || found.any { f => f.key == e.key } }
+    for f in found {
+        if s.entries.find_index({ e => e.key == f.key }) is .Some(i) {
+            s.entries[i].letter = f.letter
+            s.entries[i].root = f.root.clone()
+            s.entries[i].kind = kind_of(f.drive)
+        } else {
+            s.last_id += 1
+            s.entries.push(Entry { id: s.last_id, key: f.key.clone(), path: f.path.clone(), letter: f.letter, root: f.root.clone(), kind: kind_of(f.drive) })
+        }
+    }
+}
+
+/// Plans this round: queues the local volumes and gives the others a thread each, so one hung server can't
+/// hold up the rest. Calls Windows only to start threads.
+priv fn Lister.probe_all(l: Lister, now: os.Instant) needs { os.Host } {
+    let slow: Vec<u32> = []
+    let local = with(l.cache) { mut s =>
+        s.round += 1
+        s.open = 0
+        for e in mut s.entries {
+            // Still busy from an earlier round: what is known has to do, no pile-up.
+            if e.probing { continue }
+            // An empty card-reader slot is checked every time (it fails fast), so an inserted card shows at once.
+            let old = if e.facts_at is .Some(t) { now.since(t) >= FACTS_TTL } else { true }
+            e.want_facts = old || (e.kind is .Removable && e.no_media)
+            if is_local(e.kind) { e.queued = true } else { e.probing = true; slow.push(e.id) }
+        }
+        // Local volumes answer from memory in microseconds, but NTFS can stall a query for a few hundred ms under
+        // heavy I/O (or while a USB disk spins up): one thread does them one by one, so a stall delays only that
+        // volume's numbers. If it is stuck for over a second another one starts.
+        let free = if s.batch is .Some(t) { now.since(t) >= BATCH_STUCK } else { true }
+        let go = free && s.entries.any { e => e.queued }
+        if go { s.batch = .Some(now) }
+        go
+    }
+    for id in slow {
+        if !start(l.cache, id) { with(l.cache) { mut s => if position(s, id) is .Some(i) { s.entries[i].probing = false } } }
+    }
+    if local && !start(l.cache, LOCAL) { with(l.cache) { mut s => s.batch = .None } }
+    let deadline = now.plus(PROBE_BUDGET)
+    while with(l.cache, { mut s => s.open }) > 0 {
+        let left = deadline.since(os.now())
+        if left <= 0.0 || !l.cache.done.wait(left) { return }
+    }
+}
+
+priv fn Found.volume(f: Found, e: Entry, system: str) -> storage.Volume {
+    let v = storage.Volume {
+        letter: f.letter
+        is_system: is_guid(f.key) && std.text.eq_ignore_ascii_case(f.key, system)
+        guid_path: f.key.clone()
+        root: f.root.clone()
+        kind: kind_of(f.drive)
+    }
+    if e.facts is .Some(x) {
+        v.label = x.label.clone()
+        v.fs = x.fs.clone()
+        v.cluster = x.cluster
+        v.serial = x.serial
+        v.read_only = (x.flags & FILE_READ_ONLY_VOLUME) != 0
+        v.compressed = (x.flags & FILE_VOLUME_IS_COMPRESSED) != 0
+        v.has_pagefile = x.has_pagefile
+        for p in x.extents { if !v.disks.contains(p.disk) { v.disks.push(p.disk) } }
+    }
+    v.set_space(e.space)
+    v
+}
+
+priv fn storage.Volume.set_space(mut v: storage.Volume, space: Option<(u64, u64)>) {
+    let (total, free) = space ?? (0, 0)
+    v.total = total
+    v.free = std.num.min(free, total)
+}
+
+priv fn by_letter(a: storage.Volume, b: storage.Volume) -> Ordering {
+    match (a.letter, b.letter) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => std.text.ascii_lower_str(a.root).cmp(std.text.ascii_lower_str(b.root))
+    }
+}
+
+/// Brings `list` up to date and says how much of it changed. Called every 2 s while the Storage tab is
+/// visible: it must stay cheap and never hang on a slow network or optical drive.
+pub fn Lister.refresh(mut l: Lister) -> Result<Change, str> needs { os.Host } {
+    let start = os.now()
+    let moved = l.enumerate()
+    if l.found.is_empty() { return .Err("No drives were found.") }
+    .Ok(ask(mut l, moved, start))
+}
+
+/// Asks the found volumes and puts the answers in `list`. `moved`: there are others than the last time.
+priv fn ask(mut l: Lister, moved: bool, start: os.Instant) -> Change needs { os.Host } {
+    if moved { with(l.cache) { mut s => adopt(mut s, l.found) } }
+    l.probe_all(start)
+    let cache = l.cache
+    let change = with(cache) { mut s =>
+        let c = if moved { Change.All } else { s.change }
+        s.change = .Same
+        match c {
+            .Same => {}
+            .Space => {
+                for v in mut l.list {
+                    for e in s.entries { if e.key == v.guid_path { v.set_space(e.space) } }
+                }
+            }
+            .All => {
+                l.list.clear()
+                for f in l.found {
+                    for e in s.entries {
+                        // Not an empty card-reader slot.
+                        if e.key == f.key && !(e.kind is .Removable && e.no_media) { l.list.push(f.volume(e, l.system)) }
+                    }
+                }
+            }
+        }
+        c
+    }
+    if change is .All { l.list.sort_by { a, b => by_letter(a, b) } }
+    change
+}

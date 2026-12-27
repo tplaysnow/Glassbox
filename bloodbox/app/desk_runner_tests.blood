@@ -1,0 +1,19 @@
+namespace desk
+
+test "the runner makes calls in order, answers, and leaves out repeats" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let waker = os.Waker.none()
+        let (n, s, p) = (net.NetHub.new(waker), storage.StorHub.new(waker), storage.Picker.new(waker))
+        let r = Runner.start(n, s, p)
+        assert r.runs
+        // Nothing is shown and nothing is asked for: no hub starts to work.
+        assert r.run(.Nothing)
+        for _ in 0..200 { assert r.run(.ShowNet(.None)) }
+        let before = std.perf.heap_allocs()
+        for _ in 0..100 { r.show_net(.None); r.show_stor(.None, false) }
+        assert std.perf.heap_allocs() == before
+        // Items that aren't there.
+        assert r.run(.Clean("nothing by this name"))
+        assert s.take_notices().is_empty()
+    } }
+}

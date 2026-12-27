@@ -1,0 +1,219 @@
+/// Devices remembered across runs: first-seen time and user-given names. Port of `src/net/known.rs`.
+///
+/// Stored in `devices.tsv` in our data folder (see `brand`), one device per line, the same format as the Rust
+/// app's: `key \t first_seen \t last_seen \t custom_name \t label` (unix seconds; `\t`, `\n`, `\r`, `\\`
+/// escaped). Unreadable lines are skipped; saving replaces the file in one step.
+namespace net.known
+
+/// Keep the file small: beyond this, the longest-unseen unnamed devices are forgotten
+/// (phones with rotating private MACs would otherwise grow it forever).
+priv const MAX_ENTRIES: u64 = 2000
+priv const FILE: str = "devices.tsv"
+
+@derive(Eq)
+struct Entry {
+    key: str
+    first_seen: u64
+    last_seen: u64
+    name: Option<str> = .None
+    label: Option<str> = .None
+}
+
+/// What is remembered, sorted by key.
+pub struct Book {
+    priv all: Vec<Entry> = []
+    /// Generation of the latest `text`.
+    priv taken: u64 = 0
+}
+
+/// The one book of a hub. Copies may be held by any thread.
+@derive(Copy)
+pub struct Store {
+    priv book: os.Global
+    /// Generation last written to disk. Held for the whole write, so writes never overlap and an older
+    /// text finishing late can't overwrite a newer file. Never taken on the UI thread.
+    priv written: os.Global
+}
+
+/// The file's contents at one moment, to be written outside the store's lock (see `Store.snapshot`).
+pub struct Snapshot { priv text: str, priv generation: u64, priv written: os.Global }
+
+pub fn Store.load() -> Store needs { os.Host } {
+    let text = brand.read_data(FILE) ?? ""
+    Store { book: os.Global.new(Book { all: parse(text) }), written: os.Global.new<u64>(0) }
+}
+
+/// Runs `body` on the book while no other thread can touch it. Keep it short.
+pub fn Store.with<R>(s: Store, body: (mut Book) -> R from { body }) -> R needs { os.Host } { s.book.with<Book, R>(body) }
+
+/// Render the file's contents now (in memory, quick); write it with `Snapshot.write` on a thread that may wait.
+pub fn Store.snapshot(s: Store) -> Snapshot needs { os.Host } {
+    let (text, generation) = s.with { mut b => (b.text(), b.taken) }
+    Snapshot { text, generation, written: s.written }
+}
+
+/// Replaces the file. Blocking file I/O: call it off the UI thread. Skipped when a newer one was already written.
+pub fn Snapshot.write(s: Snapshot) needs { os.Host } {
+    s.written.with<u64, ()> { mut written =>
+        if written < s.generation {
+            written = s.generation
+            let _ = brand.write_data(FILE, s.text)
+        }
+    }
+}
+
+/// Snapshot and write in one go.
+pub fn Store.save(s: Store) needs { os.Host } { s.snapshot().write() }
+
+priv fn place(all: Vec<Entry>, key: str) -> (u64, bool) {
+    let i = all.view_of().partition_point() { e => e.key < key }
+    (i, i < all.len() && all[i].key == key)
+}
+
+/// Name the user gave this device, if any.
+pub fn Book.name(b: Book, key: str) -> Option<str> {
+    let (i, there) = place(b.all, key)
+    if there { b.all[i].name.clone() } else { .None }
+}
+
+/// The best automatic name an earlier scan found for this device.
+pub fn Book.label(b: Book, key: str) -> Option<str> {
+    let (i, there) = place(b.all, key)
+    if there { b.all[i].label.clone() } else { .None }
+}
+
+/// When the device was first ever seen (unix secs), if known.
+pub fn Book.first_seen(b: Book, key: str) -> Option<u64> {
+    let (i, there) = place(b.all, key)
+    if there && b.all[i].first_seen > 0 { .Some(b.all[i].first_seen) } else { .None }
+}
+
+/// True until the first device is remembered.
+pub fn Book.is_empty(b: Book) -> bool { b.all.is_empty() }
+
+/// Set or clear the user's name for a device at `now` (unix secs). `Store.save` afterwards.
+pub fn Book.set_name(mut b: Book, key: str, name: Option<str>, now: u64) {
+    let clean = tidy(name)
+    if clean is .Some(n) { clean = .Some(n.replace("\t", " ").replace("\r", " ").replace("\n", " ")) }
+    let (i, there) = place(b.all, key)
+    if there { b.all[i].name = clean } else if clean is .Some(_) {
+        let _ = try b.all.insert(i, Entry { key: key.clone(), first_seen: now, last_seen: now, name: clean })
+    }
+}
+
+/// Record a sighting. Returns true if the device had never been seen before.
+/// `label` is the best automatic name, kept so the file stays human-readable.
+pub fn Book.seen(mut b: Book, key: str, now: u64, label: Option<str>) -> bool {
+    let clean = tidy(label)
+    let (i, there) = place(b.all, key)
+    if !there {
+        let _ = try b.all.insert(i, Entry { key: key.clone(), first_seen: now, last_seen: now, label: clean })
+        return true
+    }
+    if b.all[i].first_seen == 0 { b.all[i].first_seen = now }
+    b.all[i].last_seen = std.num.max(b.all[i].last_seen, now)
+    if clean is .Some(_) { b.all[i].label = clean }
+    false
+}
+
+/// Without the space around it; None when nothing is left.
+priv fn tidy(s: Option<str>) -> Option<str> {
+    let .Some(raw) = s else { return .None }
+    let t = trim(raw)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Spaces outside ASCII, which people paste into names. (U+0085, U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029,
+/// U+202F, U+205F and U+3000: with ASCII's, all that Rust's `trim` removes.)
+priv const SPACES: [str; 19] = [
+    "\u{85}", "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}"
+    "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}"
+]
+
+/// `s` without any kind of space around it.
+pub fn trim(s: str) -> str {
+    let t = s.trim()
+    loop {
+        let before = t.len()
+        for w in SPACES {
+            if t.starts_with(w) { t = t[w.len()..].trim() }
+            if t.ends_with(w) { t = t[0..t.len() - w.len()].trim() }
+        }
+        if t.len() == before { return t }
+    }
+}
+
+fn Book.text(mut b: Book) -> str {
+    b.taken += 1
+    if b.all.len() <= MAX_ENTRIES { return render(b.all, .None) }
+    // Forget the longest-unseen unnamed devices.
+    let seen: Vec<u64> = []
+    for e in b.all { if e.name is .None { seen.push(e.last_seen) } }
+    seen.sort()
+    let extra = b.all.len() - MAX_ENTRIES
+    // Of those last seen at the limit itself, only as many as needed.
+    let limit = if extra <= seen.len() { seen[extra - 1] } else { std.u64.MAX }
+    let ties = std.num.min(extra, seen.len()) - seen.view_of().partition_point() { t => t < limit }
+    render(b.all, .Some((limit, ties)))
+}
+
+/// The file. `drop`: leave out unnamed devices last seen before this moment, and this many last seen at it.
+priv fn render(all: Vec<Entry>, forget: Option<(u64, u64)>) -> str {
+    let out: Vec<u8> = Vec.with_capacity(64 * (all.len() + 1))
+    out.push_str("# ${brand.NAME} devices v1: key\tfirst_seen\tlast_seen\tcustom_name\tlabel\n")
+    let ties: u64 = if forget is .Some(f) { f.1 } else { 0 }
+    for e in all {
+        if forget is .Some(f) && e.name is .None {
+            if e.last_seen < f.0 { continue }
+            if e.last_seen == f.0 && ties > 0 { ties -= 1; continue }
+        }
+        out.push_str("${escape(e.key)}\t${e.first_seen}\t${e.last_seen}\t${escape(e.name ?? "")}\t${escape(e.label ?? "")}\n")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn escape(s: str) -> str { s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") }
+
+priv fn unescape(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == 92 {
+            if i == s.len() { break }
+            // What isn't one of ours stands for itself.
+            c = match s.byte(i) { 116 => 9, 110 => 10, 114 => 13, o => o }
+            i += 1
+        }
+        out.push(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The text of field `i`, None when it is missing or blank.
+priv fn field(f: Vec<str>, i: u64) -> Option<str> {
+    if i >= f.len() { return .None }
+    let s = unescape(f[i])
+    if trim(s).is_empty() { .None } else { .Some(s) }
+}
+
+priv fn number(f: Vec<str>, i: u64) -> Option<u64> { if i < f.len() { (try std.num.parse_u64(std.text.trim_view(f[i]))).ok() } else { .None } }
+
+priv fn parse(text: str) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    for raw in text.split_views("\n") {
+        let line = raw
+        while line.ends_with("\r") { line = line[0..line.len() - 1] }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let f = line.to_owned().split("\t")
+        let key = trim(unescape(f[0]))
+        if key.is_empty() || key.len() > 64 { continue }
+        let (.Some(first_seen), .Some(last)) = (number(f, 1), number(f, 2)) else { continue }
+        let e = Entry { key, first_seen, last_seen: std.num.max(last, first_seen), name: field(f, 3), label: field(f, 4) }
+        // Our own files are in order; the last line about a device counts.
+        let (i, there) = place(all, e.key)
+        if there { all[i] = move e } else { let _ = try all.insert(i, move e) }
+    }
+    all
+}

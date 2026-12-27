@@ -1,0 +1,141 @@
+/// Building blocks that all pages share. Port of src/netui/widgets.rs.
+namespace netui.widgets
+
+pub const ROW_H: f32 = 34.0
+pub const DETAIL_W: f32 = 340.0
+pub const RADIUS: f32 = 22.0
+/// Values that can be clicked.
+pub const LINK: gui.Color = gui.rgb(120, 190, 255)
+
+/// A plain glass panel, the material of the process table and the detail panels.
+pub fn panel(mut ui: gui.Ui, r: gui.Rect) { glass.card(mut ui, r, RADIUS) }
+
+/// A table row under the pointer. Paint it before the row's text.
+pub fn row_hover(mut ui: gui.Ui, r: gui.Rect) {
+    glass.material(mut ui, r.shrink2(4.0, 2.0), 12.0, glass.Mat { fill: (12, 5), band: 5.0, band_strength: 0.6, rim: 0.45, shadow: .None, spot: 26 })
+}
+
+/// The springy blue glass that marks the selected row. `y` is the row's top on screen: pass the spring's value
+/// (`glass.spring`) and it slides.
+pub fn selection_pill(mut ui: gui.Ui, left: f32, width: f32, y: f32, row_h: f32, stretch: f32) {
+    let pill = gui.rect_at(gui.pos2(left + 4.0, y + 2.0 - stretch * 0.5), width - 8.0, row_h - 4.0 + stretch)
+    glass.glow(mut ui, pill, 12.0, glass.rgba(glass.BLUE, 64), 22.0)
+    glass.material(mut ui, pill, 12.0, glass.Mat {
+        fill: (30, 12), tint: .Some((glass.BLUE, 0.30)), edge_tint: .Some((glass.TEAL, 0.25)), band: 7.0, band_strength: 1.35
+        rim: 1.25, shadow: .Some((14, 3, 36)), spot: 24
+    })
+}
+
+/// A column's title. `active` and `desc` draw the sort arrow. True when it is clicked.
+pub fn header_cell(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, label: str, right_align: bool, active: bool, desc: bool) -> bool {
+    let resp = ui.interact(r.expand2(4.0, 0.0), id, .Click)
+    let color = if active { glass.TEXT } else if resp.hovered { glass.white(215) } else { glass.text2() }
+    let y = r.center().y
+    let t = if right_align { ui.text(gui.pos2(r.max.x, y), .RightCenter, label, gui.font_sb(12.0), color) } else { ui.text(gui.pos2(r.min.x, y), .LeftCenter, label, gui.font_sb(12.0), color) }
+    if active { glass.sort_arrow(mut ui, gui.pos2(if right_align { t.min.x - 8.0 } else { t.max.x + 8.0 }, y), desc, glass.BLUE) }
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    resp.clicked
+}
+
+/// A thin line under a header.
+pub fn hline(mut ui: gui.Ui, x0: f32, x1: f32, y: f32) { ui.segment(gui.pos2(x0, y), gui.pos2(x1, y), gui.stroke(1.0, glass.white(20))) }
+
+/// A row of a detail panel: what it is on the left, its value on the right. With `copy` a click on it means
+/// "copy the value". Returns where the row is and whether it was clicked.
+pub fn kv(mut ui: gui.Ui, w: f32, key: str, value: str, copy: bool) -> (gui.Rect, bool) {
+    let (r, resp) = ui.allocate(w, 24.0, if copy { .Click } else { .Hover })
+    let _ = ui.text(r.left_center(), .LeftCenter, key, gui.font(12.5), glass.text2())
+    let g = glass.elided(mut ui, value, w * 0.64, gui.font_sb(12.5), glass.TEXT)
+    let x = r.max.x - g.rect.width()
+    if copy && resp.hovered {
+        ui.rect(gui.rect_at(gui.pos2(x - 5.0, r.min.y + 1.0), g.rect.width() + 10.0, r.height() - 2.0), 6.0, glass.white(12))
+        ui.set_cursor(.Copy)
+    }
+    ui.galley(gui.pos2(x, r.center().y - g.rect.height() / 2.0), g)
+    (r, copy && resp.clicked)
+}
+
+/// The same with a link as the value. True when it is clicked.
+pub fn kv_link(mut ui: gui.Ui, w: f32, key: str, value: str) -> bool {
+    let (r, resp) = ui.allocate(w, 24.0, .Click)
+    let _ = ui.text(r.left_center(), .LeftCenter, key, gui.font(12.5), glass.text2())
+    let g = glass.elided(mut ui, value, w * 0.64, gui.font_sb(12.5), LINK)
+    let at = gui.pos2(r.max.x - g.rect.width(), r.center().y - g.rect.height() / 2.0)
+    ui.galley(at, g)
+    if resp.hovered {
+        ui.segment(at.add(0.0, 16.0), at.add(g.rect.width(), 16.0), gui.stroke(1.0, LINK))
+        ui.set_cursor(.PointingHand)
+    }
+    resp.clicked
+}
+
+/// A thin line between parts of a detail panel.
+pub fn divider(mut ui: gui.Ui, w: f32) {
+    let (r, _) = ui.allocate(w, 13.0, .Hover)
+    ui.segment(r.left_center(), r.right_center(), gui.stroke(1.0, glass.white(18)))
+}
+
+/// The label of a part, in small capitals.
+pub fn section(mut ui: gui.Ui, w: f32, label: str) {
+    let (r, _) = ui.allocate(w, 20.0, .Hover)
+    let _ = glass.caps(mut ui, r.min.add(0.0, 2.0), label, glass.text2())
+}
+
+/// A message in the middle, for pages that are empty or loading. `detail` may be "".
+pub fn empty_state(mut ui: gui.Ui, r: gui.Rect, title: str, detail: str) {
+    let c = r.center()
+    let _ = ui.text(c.add(0.0, if detail.is_empty() { 0.0 } else { -10.0 }), .Center, title, gui.font_sb(14.5), glass.text2())
+    if detail.is_empty() { return }
+    let g = glass.wrapped(mut ui, detail, std.f32.clamp(r.width() - 60.0, 120.0, 460.0), gui.font(12.5), glass.text3(), 3)
+    ui.galley(gui.pos2(c.x - g.rect.width() / 2.0, c.y + 4.0), g)
+}
+
+/// A glass capsule to search with, as above the process table. True if the text changed.
+pub fn search_field(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, mut text: str, hint: str) -> bool {
+    let focused = ui.has_focus(id)
+    let radius = r.height() / 2.0
+    if focused { glass.glow(mut ui, r.expand(1.0), radius + 1.0, glass.rgba(glass.BLUE, 95), 18.0) }
+    let hot: f32 = if focused { 0.7 } else if ui.contains_pointer(r) { 0.35 } else { 0.0 }
+    let y = r.center().y
+    glass.capsule(mut ui, r, hot, if focused { .Some((glass.BLUE, 0.16)) } else { .None })
+    glass.magnifier(mut ui, gui.pos2(r.min.x + 18.0, y), if focused { glass.TEXT } else { glass.text2() })
+    let space = gui.ltrb(r.min.x + 32.0, y - 10.0, r.max.x - (if text.is_empty() { 12.0 } else { 32.0 }), y + 10.0)
+    let changed = ui.text_field(space, id, mut text, hint, gui.FieldStyle { font: gui.font(13.5), hint_color: glass.text3(), color: glass.TEXT }).changed
+    if !text.is_empty() {
+        let c = gui.pos2(r.max.x - 17.0, y)
+        let clear = ui.interact(gui.rect_around(c, 20.0, 20.0), id.with("clear"), .Click)
+        ui.disc(c, 8.0, glass.white(if clear.hovered { 70 } else { 40 }))
+        glass.cross(mut ui, c, 3.0, gui.stroke(1.3, gui.black(190)))
+        if clear.clicked { text.clear(); changed = true }
+    }
+    changed
+}
+
+/// A tinted glass chip with a word in it: "New", "Online", "Internet".
+pub fn chip(mut ui: gui.Ui, left_center: gui.Pos2, text: str, tint: gui.Color, glow: bool) -> gui.Rect {
+    let g = ui.line_of(text, gui.font_sb(11.0), glass.TEXT)
+    let r = gui.rect_at(gui.pos2(left_center.x, left_center.y - 10.0), g.rect.width() + 16.0, 20.0)
+    if glow { glass.glow(mut ui, r, 10.0, glass.rgba(tint, 60), 12.0) }
+    glass.capsule(mut ui, r, 0.0, .Some((tint, 0.32)))
+    ui.galley(gui.pos2(r.min.x + 8.0, r.center().y - g.rect.height() / 2.0), g)
+    r
+}
+
+/// A dot that glows while something is on.
+pub fn status_dot(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color, on: bool) {
+    if !on { ui.ring(c, 3.2, gui.stroke(1.2, glass.text3())); return }
+    glass.glow(mut ui, gui.rect_around(c, 9.0, 9.0), 4.5, glass.rgba(color, 150), 10.0)
+    ui.disc(c, 3.6, color)
+}
+
+/// A capsule that fills with liquid from the left. `t` is 0..1.
+pub fn progress(mut ui: gui.Ui, r: gui.Rect, t: f32, color: gui.Color) {
+    let radius = r.height() / 2.0
+    glass.capsule(mut ui, r, 0.0, .None)
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    if !(k > 0.0) { return }
+    let fill = gui.rect_at(r.min, std.f32.max(r.width() * k, r.height()), r.height())
+    glass.glow(mut ui, fill, radius, glass.rgba(color, 80), 14.0)
+    glass.gradient_rrect(mut ui, fill, radius, glass.rgba(color, 230), glass.rgba(color, 150))
+    glass.rim_tinted(mut ui, fill, radius, 0.8, .Some((color, 0.3)))
+}

@@ -1,0 +1,238 @@
+/// Reads the glyphs that Windows' fonts lack from `symbols.blood`: 2,300 of them in a quarter of the room they take in their
+/// fonts. `tools/symbols.py` writes them and explains how; the two ask the same questions in the same order.
+///
+/// Nothing is read until a character needs it, and then only as far as that character.
+namespace gui
+
+/// One of the built-in fonts: its measures, and where its parts are in `SPARE_DATA`.
+priv struct SpareFont { upem: f32, ascent: f32, descent: f32, line_gap: f32, runs: u64, glyphs: u64, end: u64 }
+
+/// The glyphs of a built-in font read so far.
+struct Spare {
+    font: u64
+    /// Points one after the other: x and y with 4096 added, in 13 bits each, whether it ends its contour, whether it is on the
+    /// outline. The start of every contour, and of every glyph.
+    points: Vec<u32> = []
+    contours: Vec<u32> = []
+    glyphs: Vec<u32> = []
+    advances: Vec<u32> = []
+    /// How often each question was answered with yes (upper half, of 65535), and how often it was asked, up to `FASTEST`.
+    odds: Vec<u32> = []
+    // The decoder.
+    at: u64 = 0
+    x: u32 = 0
+    lo: u32 = 0
+    hi: u32 = 0xFFFF_FFFF
+    // The last contour that was the same as an earlier one, and how far it had moved. The last width.
+    last: u32 = 0xFFFF_FFFF
+    shift_x: i32 = 0
+    shift_y: i32 = 0
+    width: u32 = 0
+}
+
+priv const ODDS: u64 = 15104
+priv const FASTEST: u32 = 30
+/// How far a question's odds move with its answer: less each time.
+priv const RATES: [u32; 31] = rates()
+priv fn rates() -> [u32; 31] {
+    let out = [0u32; 31]
+    for n in 0..31u32 { out[n.to_u64()] = 131072 / (2 * n + 3) }
+    out
+}
+
+@inline
+priv fn spare_byte(at: u64) -> u32 { SPARE_DATA[at / 64][at % 64].to_u32() }
+
+/// A signed number of the table of characters.
+priv fn small(mut at: u64) -> i64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = spare_byte(at).to_u64()
+        at += 1
+        v |= (b & 127) << shift
+        shift += 7
+        if b < 128 { break }
+    }
+    if (v & 1) == 0 { (v >> 1).to_i64() } else { -((v >> 1).to_i64()) - 1 }
+}
+
+/// The glyph for a character, counted from 1, and its number in the whole font. (0, 0) if it isn't there.
+fn Spare.glyph_id(s: Spare, c: u32) -> (u32, u32) {
+    let info = SPARE_FONTS[s.font]
+    let at = info.runs
+    let (first, number, before): (i64, i64, i64) = (0, 0, 1)
+    while at < info.glyphs {
+        first += small(mut at)
+        let n = small(mut at)
+        number += small(mut at)
+        let i = c.to_i64() - first
+        if i >= 0 && i < n { return ((before + i).to_u32(), (number + i).to_u32()) }
+        first += n
+        number += n
+        before += n
+    }
+    (0, 0)
+}
+
+/// How far the pen moves after a glyph.
+fn Spare.advance(mut s: Spare, glyph: u32) -> f32 {
+    s.read_to(glyph)
+    s.advances[glyph.to_u64() - 1].to_f32()
+}
+
+/// The outline of a glyph, point by point.
+fn Spare.points_of(s: Spare, glyph: u32) -> [u32] {
+    let i = glyph.to_u64()
+    if i < s.glyphs.len() { s.points[s.glyphs[i - 1].to_u64()..s.glyphs[i].to_u64()] } else { s.points[0..0] }
+}
+
+priv fn Spare.read_to(mut s: Spare, glyph: u32) {
+    if s.glyphs.is_empty() {
+        s.odds = Vec.filled(ODDS, 32768u32 << 16)
+        s.at = SPARE_FONTS[s.font].glyphs
+        for _ in 0..4 { s.x = (s.x << 8) | s.next() }
+        s.glyphs.push(0)
+    }
+    while s.advances.len() < glyph.to_u64() { s.read_glyph() }
+}
+
+priv fn Spare.next(mut s: Spare) -> u32 {
+    s.at += 1
+    if s.at <= SPARE_FONTS[s.font].end { spare_byte(s.at - 1) } else { 0 }
+}
+
+/// Takes one answer out of the stream; `p` of 65536 say yes.
+@inline
+priv fn Spare.split(mut s: Spare, p: u32) -> bool {
+    let mid = s.lo + (((s.hi - s.lo).to_u64() * p.to_u64()) >> 16).to_u32()
+    let yes = s.x <= mid
+    if yes { s.hi = mid } else { s.lo = mid + 1 }
+    while (s.lo ^ s.hi) >> 24 == 0 {
+        s.lo = (s.lo & 0xFF_FFFF) << 8
+        s.hi = ((s.hi & 0xFF_FFFF) << 8) | 255
+        s.x = ((s.x & 0xFF_FFFF) << 8) | s.next()
+    }
+    yes
+}
+
+/// The answer to question `q`.
+priv fn Spare.bit(mut s: Spare, q: u64) -> bool {
+    let odds = s.odds[q]
+    let p = odds >> 16
+    let n = odds & 0xFFFF
+    let yes = s.split(if p < 64 { 64 } else if p > 65472 { 65472 } else { p })
+    let rate = RATES[n.to_u64()]
+    p = if yes { p + (((65535 - p) * rate) >> 16) } else { p - ((p * rate) >> 16) }
+    s.odds[q] = (p << 16) | (if n < FASTEST { n + 1 } else { n })
+    yes
+}
+@inline
+priv fn Spare.ask(mut s: Spare, q: u64) -> u64 { if s.bit(q) { 1 } else { 0 } }
+
+/// `bits` bits that nothing is known about.
+priv fn Spare.raw(mut s: Spare, bits: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..bits { v = (v << 1) | (if s.split(32768) { 1 } else { 0 }) }
+    v
+}
+
+/// 0 to 15.
+priv fn Spare.tree(mut s: Spare, q: u64) -> u32 {
+    let k: u64 = 1
+    for _ in 0..4 { k = (k << 1) | s.ask(q + k) }
+    (k - 16).to_u32()
+}
+
+priv fn Spare.count(mut s: Spare, q: u64) -> u32 {
+    let n = s.tree(q)
+    if n == 0 { 0 } else { (1u32 << (n - 1)) | s.raw(n - 1) }
+}
+
+priv fn Spare.number(mut s: Spare, kind: u64, tree: u64, sign: u64) -> i32 {
+    let n = s.tree(tree)
+    if n == 0 { return 0 }
+    let minus = s.bit(sign)
+    let v: u32 = 1
+    for i in 0..n - 1 {
+        let one = if i < 2 { s.bit(128 + kind * 64 + n.to_u64() * 4 + v.to_u64()) } else { s.split(32768) }
+        v = (v << 1) | (if one { 1 } else { 0 })
+    }
+    if minus { -v.to_i32() } else { v.to_i32() }
+}
+
+/// How many bits `v` has, 9 at most.
+@inline
+priv fn size_of_step(v: i32) -> u64 {
+    let a = if v < 0 { -v } else { v }
+    let n: u64 = 0
+    while a > 0 && n < 9 { a >>= 1; n += 1 }
+    n
+}
+@inline
+priv fn sign_of(v: i32) -> i32 { if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+
+priv fn pack(x: i32, y: i32, on: bool) -> u32 { ((x + 4096).to_u32() << 15) | ((y + 4096).to_u32() << 2) | (if on { 1 } else { 0 }) }
+fn spare_x(p: u32) -> i32 { (p >> 15).to_i32() - 4096 }
+fn spare_y(p: u32) -> i32 { ((p >> 2) & 8191).to_i32() - 4096 }
+
+priv fn Spare.read_glyph(mut s: Spare) {
+    if !s.bit(9) { s.width = s.raw(13) }
+    s.advances.push(s.width)
+    let (x, y) = (0i32, 0i32)
+    for i in 0..s.count(16) {
+        let start = s.points.len()
+        if s.bit(5) {
+            // The same as an earlier contour, but for its place.
+            let known = s.contours.len().to_u32()
+            let bits: u32 = 32 - known.leading_zeros()
+            let old = if s.bit(6) { s.last.wrapping_add(1) } else { s.raw(bits) }
+            if !s.bit(if i == 0 { 8 } else { 7 }) {
+                s.shift_x = s.number(6, 736, 54)
+                s.shift_y = s.number(7, 752, 55)
+            }
+            s.last = old
+            let from = s.contours[old.to_u64()].to_u64()
+            while true {
+                let p = s.points[from]
+                from += 1
+                s.points.push(pack(spare_x(p) + s.shift_x, spare_y(p) + s.shift_y, (p & 1) != 0) | (p & 2))
+                if (p & 2) != 0 { break }
+            }
+        } else {
+            let k: u64 = if i == 0 { 2 } else { 4 }
+            x += s.number(k, 640 + k * 16, 48 + k)
+            y += s.number(k + 1, 656 + k * 16, 49 + k)
+            s.read_steps(x, y)
+        }
+        s.contours.push(start.to_u32())
+        x = spare_x(s.points[start])
+        y = spare_y(s.points[start])
+    }
+    s.glyphs.push(s.points.len().to_u32())
+}
+
+/// A contour that starts at (`x`, `y`). What a step looks like is guessed from the one before.
+priv fn Spare.read_steps(mut s: Spare, start_x: i32, start_y: i32) {
+    let (x, y) = (start_x, start_y)
+    let n = s.count(32)
+    let on = s.ask(4)
+    let before: u64 = 1
+    let (px, py) = (0i32, 0i32)
+    s.points.push(pack(x, y, on != 0))
+    for _ in 1..n {
+        let o = s.ask(on * 2 + before)
+        let h = o * 4 + on * 2 + before
+        let dx = s.number(0, 1024 + (h * 10 + size_of_step(px)) * 16, 768 + (sign_of(px) + 1).to_u64() * 8 + h)
+        let side = ((sign_of(py) + 1) * 3 + sign_of(px) * sign_of(dx) + 1).to_u64()
+        let dy = s.number(1, 2304 + ((h * 10 + size_of_step(py)) * 10 + size_of_step(dx)) * 16, 800 + side * 8 + h)
+        x += dx
+        y += dy
+        s.points.push(pack(x, y, o != 0))
+        before = on
+        on = o
+        px = dx
+        py = dy
+    }
+    s.points[s.points.len() - 1] |= 2
+}

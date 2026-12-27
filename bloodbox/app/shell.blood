@@ -1,0 +1,210 @@
+/// The window of the app: its frame, the title bar with the tabs, and everything that isn't a page of its own. Port of
+/// the parts of src/app.rs that aren't the Processes tab.
+///
+/// `App.frame` makes one frame, in the order of Rust's `raw_input_hook` and `update`. `main.blood` and `lab.blood` put
+/// it into a window, with the real PC or the made-up one behind `desk`.
+namespace shell
+
+pub struct App {
+    pub ui: gui.Ui
+    /// What the title bar says.
+    title: str
+    tab: Tab = .Processes
+    pub procs: procui.State
+    net_ui: netui.State
+    net: net.NetView = net.NetView {}
+    stor_ui: storui.State
+    stor: storage.StorView = storage.StorView {}
+    gpu_ui: gpuui.State
+    gpu: gpu.GpuView = gpu.GpuView {}
+    cx: pages.Cx
+    toast: Option<Toast> = .None
+    /// Position in `SPEEDS`.
+    speed: u64 = 1
+    glass_ok: bool
+
+    settings: Settings
+    settings_open: bool
+    settings_dirty: bool = false
+    /// Where the button for them is.
+    settings_btn: gui.Rect = gui.NOTHING
+    /// Settings are read from the disk and saved. Not in the lab.
+    saves: bool
+
+    /// After a click on a stat card has changed the tab: until when, and where, the rest of a double-click is dropped.
+    guard: Option<(os.Instant, gui.Rect)> = .None
+    guard_held: bool = false
+
+    snapper: Snapper
+    script: PointerScript
+    pub ai: AiApps
+    frame_log: FrameLog
+    fps_log: FrameLog
+}
+
+/// `hub` serves AI apps. `lab`: nothing is read from the user's settings or saved, and GLASSBOX_POINTER is somebody else's.
+pub fn App.new(mut w: gui.Window, title: str, hub: mcp.McpHub, lab: bool) -> App needs { os.Host, desk.All } {
+    let hwnd = w.hwnd()
+    let glass_ok = win.apply_glass(hwnd)
+    let settings = if lab { Settings {} } else { Settings.parse(brand.read_data("settings.ini") ?? "") }
+    if !settings.frosted { desk.Pc.set_backdrop(hwnd, false) }
+    let a = App {
+        ui: gui.Ui.for_textures(w.max_texture_side()), title: title.clone(), procs: procui.State.new(), net_ui: netui.State.new(), stor_ui: storui.State.new(), gpu_ui: gpuui.State.new()
+        cx: pages.Cx { hwnd, is_admin: desk.Pc.is_admin() }
+        glass_ok, settings, saves: !lab
+        settings_open: os.env("GLASSBOX_SETTINGS_OPEN") is .Some(_)
+        snapper: Snapper.from_env(), ai: AiApps.new(hub)
+        script: PointerScript.parse(if lab { "" } else { os.env("GLASSBOX_POINTER") ?? "" }, os.now())
+        frame_log: FrameLog.from_env("GLASSBOX_FRAMELOG"), fps_log: FrameLog.from_env("GLASSBOX_FPSLOG")
+    }
+    // GLASSBOX_TAB=network opens the Network tab (testing); GLASSBOX_NETPAGE picks the page.
+    let tab = (os.env("GLASSBOX_TAB") ?? "").lower()
+    if tab == "network" { a.tab = .Network }
+    if tab == "storage" { a.tab = .Storage }
+    if tab == "gpu" { a.tab = .Gpu }
+    if tab == "ai" { a.tab = .Ai }
+    desk.Gpu.set_interval_ms(SPEEDS[a.speed])
+    a
+}
+
+/// Makes one frame. `input` is what the window saw; `frame` and `out` are what it has to show and do.
+pub fn App.frame(mut a: App, mut input: gui.Input, mut frame: gui.Frame, mut out: gui.Output) needs { os.Host, desk.All } {
+    let now = os.now()
+    a.script.feed(mut input.events, now)
+    // Before the frame begins: that is when presses are read.
+    if a.guard is .Some((until, rect)) {
+        let active = now < until
+        guard_clicks(mut input.events, rect, active, mut a.guard_held)
+        if !active && !a.guard_held { a.guard = .None }
+    }
+    a.ui.take_back(mut frame)
+    a.ui.begin_frame(mut input)
+    a.update(now)
+    a.ui.end_frame(mut frame, mut out)
+}
+
+/// The window's picture of an earlier frame, for whoever asked for it.
+pub fn App.keep(mut a: App, move shot: gui.Screenshot) needs { os.Host } { if shot.tag == SHOT_FOR_AI { a.ai.keep(move shot) } else { a.snapper.save(shot) } }
+
+fn App.update(mut a: App, now: os.Instant) needs { os.Host, desk.All } {
+    a.ui.glow = a.settings.glow
+    a.ui.shine = a.settings.shine
+    a.procs.pump(mut a.ui)
+    a.apply_ai()
+    a.frame_log.count(1.0, now) { n, _ => "fps=$n" }
+    a.handle_keys()
+
+    let maximized = a.ui.maximized
+    let full = a.ui.max_rect()
+    paint_backdrop(mut a.ui, a.settings, full, maximized)
+    let pad: f32 = 16.0
+    let title = gui.rect(full.min, gui.pos2(full.right(), full.top() + TITLE_H))
+    a.title_bar(title, maximized)
+    // Minimized: nothing is on screen, so the Network, Storage and GPU workers stop polling (pings, LAN rescans, PDH,
+    // SMART, GPU counters) until the window is restored.
+    let hidden = a.ui.minimized
+    desk.Net.set_visible(if !hidden && a.tab == .Network { .Some(a.net_ui.page) } else { .None })
+    desk.Stor.set_visible(if !hidden && a.tab == .Storage { .Some(a.stor_ui.page) } else { .None }, a.ui.focused)
+    desk.Gpu.set_visible(!hidden && a.tab == .Processes, if !hidden && a.tab == .Gpu { .Some(a.gpu_ui.page) } else { .None })
+    for n in desk.Stor.take_notices() { a.notify(n.text, n.error) }
+    a.report_to_ai(hidden)
+
+    let area = gui.ltrb(full.left() + pad, title.bottom() + 4.0, full.right() - pad, full.bottom() - pad)
+    match a.tab {
+        .Processes => {
+            desk.Gpu.sync(mut a.gpu)
+            if procui.show(mut a.ui, full, title.bottom(), mut a.procs, a.gpu, mut a.cx) is .Some((card, at)) {
+                a.tab = match card { .Gpu => .Gpu, .Disk => .Storage, .Net => .Network }
+                let hold = std.f32.clamp(desk.Pc.double_click_secs(), 0.2, 1.0)
+                a.guard = .Some((os.now().plus(hold.to_f64()), at.expand(8.0)))
+            }
+        }
+        .Network => {
+            // Process names and icons are only needed by the Connections page.
+            if a.net_ui.needs_procs() { a.procs.fill_procs(mut a.cx) }
+            desk.Net.sync(mut a.net)
+            netui.show(mut a.ui, area, mut a.net_ui, a.net, mut a.cx)
+        }
+        .Storage => {
+            desk.Stor.sync(mut a.stor)
+            storui.show(mut a.ui, area, mut a.stor_ui, a.stor, mut a.cx)
+        }
+        .Gpu => {
+            desk.Gpu.sync(mut a.gpu)
+            if a.gpu_ui.needs_procs() { a.procs.fill_procs(mut a.cx) }
+            gpuui.show(mut a.ui, area, mut a.gpu_ui, a.gpu, mut a.cx)
+        }
+        .Ai => a.ai_tab(area)
+    }
+    a.apply_actions()
+    if a.toast is .Some(t) && !paint_toast(mut a.ui, t, full, os.now()) { a.toast = .None }
+    if !maximized { resize_handles(mut a.ui, full) }
+    a.settings_popover()
+    a.request_card(full)
+
+    a.snapper.tick(mut a.ui)
+    a.script.schedule(mut a.ui, os.now())
+    a.fps_log.count(5.0, os.now()) { n, secs => "$n frames in ${fmt.f1(secs)} s" }
+    if a.settings_dirty && !a.ui.pointer.any_down() {
+        if a.saves { let _ = brand.write_data("settings.ini", a.settings.to_text()) }
+        a.settings_dirty = false
+    }
+}
+
+fn App.handle_keys(mut a: App) needs { os.Host, desk.All } {
+    // Esc closes the Appearance popover and does nothing else: consume it so the page underneath (which reads its keys
+    // later this frame) doesn't act on it too. (Both run: the first also matches Shift and Alt with Esc.)
+    if a.settings_open {
+        let plain = a.ui.consume_key(gui.Mods {}, .Escape)
+        let ctrl = a.ui.consume_key(gui.Mods { ctrl: true }, .Escape)
+        if plain || ctrl { a.settings_open = false; return }
+    }
+    if a.tab == .Processes {
+        a.procs.keys(mut a.ui, mut a.cx)
+        a.apply_actions()
+    }
+}
+
+/// What a page asked the window to do.
+fn App.apply_actions(mut a: App) needs { os.Host, desk.All } {
+    if a.cx.actions.is_empty() { return }
+    for action in std.mem.take(mut a.cx.actions) {
+        match action {
+            .ShowProcess(pid) => { a.tab = .Processes; a.procs.show_process(pid) }
+            .Toast(text, error) => a.notify(text, error)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ test hooks
+
+/// Writes how many frames were made to a file, over and over. Without a `path` it does nothing.
+priv struct FrameLog { path: str, since: os.Instant, frames: u64 = 0 }
+
+priv fn FrameLog.from_env(name: str) -> FrameLog needs { os.Host } { FrameLog { path: os.env(name) ?? "", since: os.now() } }
+
+/// Counts a frame. Every `secs` it adds the `line` for (frames, seconds) to the file.
+priv fn FrameLog.count(mut l: FrameLog, secs: f64, now: os.Instant, line: (u64, f32) -> str) needs { os.Host } {
+    if l.path.is_empty() { return }
+    l.frames += 1
+    if now.since(l.since) < secs { return }
+    os.append_line(l.path, line(l.frames, secs_between(l.since, now)))
+    l.since = now
+    l.frames = 0
+}
+
+// ------------------------------------------------------------------ the loop
+
+/// Shows the app in `w` until the window closes.
+pub fn run(mut w: gui.Window, mut a: App) needs { os.Host, desk.All } {
+    let input = gui.Input {}
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    while w.next(mut input) {
+        a.frame(mut input, mut frame, mut out)
+        w.set_zoom(a.ui.zoom)
+        w.set_ime(a.ui.typing_at())
+        w.present(frame, mut out)
+        for shot in move w.take_screenshots() { a.keep(move shot) }
+    }
+}

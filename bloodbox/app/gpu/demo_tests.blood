@@ -1,0 +1,40 @@
+namespace gpu
+
+priv fn show(scenario: str) -> GpuView needs { os.Crt } { demo_view(1.5, scenario, os.Instant { ns: 5 }) }
+
+test "the demo view is complete" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let v = show("")
+        assert v.gpus.len() == 2 && v.procs.len() == 5 && v.procs_ready && v.updated == .Some(os.Instant { ns: 5 })
+        for g in v.gpus {
+            assert g.util_hist.len() == HIST && g.mem_hist.len() == HIST && g.temp_hist.len() == HIST && g.power_hist.len() == HIST
+            for e in g.engines { assert e.hist.len() == HIST && e.util >= 0.0 && e.util <= 100.0 }
+        }
+    } }
+}
+
+test "every scenario" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert show("one").gpus.len() == 1 && show("one").procs.len() == 4
+        let three = show(" Three ")
+        assert [g.key for g in three.gpus] == [DEMO_BIG, DEMO_AMD, DEMO_SMALL] && three.procs.len() == 6
+        assert show("long").gpus[0].name.ends_with("Technologies")
+        assert show("error").error is .Some(_) && show("error").gpus.is_empty()
+        assert show("reading").updated is .None
+        assert show("nogpu").updated is .Some(_) && show("nogpu").gpus.is_empty()
+        let nan = show("nan")
+        assert std.f32.is_nan(nan.gpus[0].util_hist[80]) && !std.f32.is_nan(nan.gpus[0].util_hist[81]) && !nan.procs_ready && nan.procs.len() == 5
+        assert show("idle").procs.is_empty() && show("idle").procs_ready
+        assert show("measuring").procs.is_empty() && !show("measuring").procs_ready
+        assert show("noprocs").procs_error is .Some(_)
+    } }
+}
+
+test "demo processes can borrow real PIDs" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let v = show("three")
+        adopt_pids(mut v, [71, 72])
+        // The same process on two GPUs keeps one PID; those without a real one keep theirs.
+        assert [p.pid for p in v.procs] == [71, 72, 1512, 11308, 6120, 71]
+    } }
+}

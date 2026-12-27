@@ -1,0 +1,161 @@
+/// The program's icon: Glassbox's glass tile and pulse line in blood red, drawn from numbers. Port of `build.rs`:
+/// only the colours differ; `tools\resources.ps1` draws the same picture into the finished exe.
+namespace gui.platform
+
+/// Red, green and blue, 0 to 1.
+@derive(Copy)
+priv struct Shade { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0 }
+
+priv const WHITE_SHADE: Shade = Shade { r: 1.0, g: 1.0, b: 1.0 }
+
+priv fn unit(v: f32) -> f32 { std.f32.clamp(v, 0.0, 1.0) }
+
+priv fn mix(a: Shade, b: Shade, t: f32) -> Shade {
+    let t = unit(t)
+    Shade { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+/// The pulse line's corners, on a tile 1 wide and high.
+priv const PULSE: [(f32, f32); 7] = [(0.19, 0.56), (0.36, 0.56), (0.44, 0.33), (0.54, 0.75), (0.62, 0.47), (0.68, 0.56), (0.81, 0.56)]
+
+priv fn segment_distance(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1)
+    let (wx, wy) = (px - a.0, py - a.1)
+    let t = unit((wx * vx + wy * vy) / (vx * vx + vy * vy))
+    let (dx, dy) = (wx - t * vx, wy - t * vy)
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// The colour at (`u`, `v`) of an icon `s` pixels wide, or `.None` outside the tile.
+priv fn shade(u: f32, v: f32, s: f32) -> Option<Shade> {
+    let m: f32 = 0.055
+    let r: f32 = 0.225
+    let h: f32 = 0.5 - m
+    let (qx, qy) = (std.f32.abs(u - 0.5) - (h - r), std.f32.abs(v - 0.5) - (h - r))
+    let d = std.f32.hypot(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+    if d > 0.0 { return .None }
+    let t = unit(((u + v) * 0.5 - m) / (1.0 - 2.0 * m))
+    let crimson = Shade { r: 0.90, g: 0.07, b: 0.17 }
+    let c = if t < 0.55 { mix(Shade { r: 1.0, g: 0.36, b: 0.30 }, crimson, t / 0.55) } else { mix(crimson, Shade { r: 0.42, g: 0.01, b: 0.12 }, (t - 0.55) / 0.45) }
+    // Glass sheen across the upper half, depth toward the bottom.
+    c = mix(c, WHITE_SHADE, std.f32.pow(unit(1.0 - (v - m) / 0.5), 1.6) * 0.30)
+    c = mix(c, Shade { r: 0.10, g: 0.0, b: 0.03 }, unit((v - 0.55) / 0.4) * 0.3)
+    // Specular rim.
+    let rim = unit(1.0 + d / std.f32.max(1.6 / s, 0.018))
+    c = mix(c, WHITE_SHADE, rim * (0.22 + 0.55 * (1.0 - v)))
+    // Pulse line with a soft glow.
+    let half = std.f32.max(0.045, 0.75 / s)
+    let dist = std.f32.MAX
+    for i in 0..6u64 { dist = std.f32.min(dist, segment_distance(u, v, PULSE[i], PULSE[i + 1])) }
+    if dist < half {
+        c = mix(c, WHITE_SHADE, 0.97)
+    } else if dist < half + 0.04 {
+        let g = 1.0 - (dist - half) / 0.04
+        c = mix(c, WHITE_SHADE, g * g * 0.28)
+    }
+    .Some(c)
+}
+
+/// The icon at `size` by `size` pixels: RGBA, not premultiplied, rows from the top.
+pub fn render_icon(size: u32) -> Vec<u8> {
+    let s = size.to_f32()
+    let out: Vec<u8> = Vec.filled((size * size * 4).to_u64(), 0u8)
+    let at: u64 = 0
+    for py in 0..size {
+        for px in 0..size {
+            // 4 by 4 samples a pixel
+            let sum = Shade {}
+            let hits: f32 = 0.0
+            for sy in 0..4u32 {
+                for sx in 0..4u32 {
+                    let u = (px.to_f32() + (sx.to_f32() + 0.5) / 4.0) / s
+                    let v = (py.to_f32() + (sy.to_f32() + 0.5) / 4.0) / s
+                    if shade(u, v, s) is .Some(c) { sum = Shade { r: sum.r + c.r, g: sum.g + c.g, b: sum.b + c.b }; hits += 1.0 }
+                }
+            }
+            if hits > 0.0 {
+                out[at] = (unit(sum.r / hits) * 255.0 + 0.5).to_u8()
+                out[at + 1] = (unit(sum.g / hits) * 255.0 + 0.5).to_u8()
+                out[at + 2] = (unit(sum.b / hits) * 255.0 + 0.5).to_u8()
+                out[at + 3] = (hits / 16.0 * 255.0 + 0.5).to_u8()
+            }
+            at += 4
+        }
+    }
+    out
+}
+
+priv fn sinc(t: f32) -> f32 {
+    let a = t * std.f32.PI
+    if t == 0.0 { 1.0 } else { std.f32.sin(a) / a }
+}
+
+priv fn lanczos3(x: f32) -> f32 { if std.f32.abs(x) < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 } }
+
+/// The source pixels that make up pixel `at` of `to`, out of `from`: the first one, and the weight of each.
+priv fn weights(at: u32, from: u32, to: u32) -> (u64, Vec<f32>) {
+    let ratio = from.to_f32() / to.to_f32()
+    let wide = std.f32.max(ratio, 1.0)
+    let reach = 3.0 * wide
+    let middle = (at.to_f32() + 0.5) * ratio
+    let left = std.num.clamp(std.f32.floor(middle - reach).to_i64(), 0, from.to_i64() - 1)
+    let right = std.num.clamp(std.f32.ceil(middle + reach).to_i64(), left + 1, from.to_i64())
+    let ws = [lanczos3((i.to_f32() - (middle - 0.5)) / wide) for i in left..right]
+    let sum: f32 = 0.0
+    for w in ws { sum += w }
+    (left.to_u64(), [w / sum for w in ws])
+}
+
+/// A square RGBA picture at another size: the `image` crate's Lanczos3, which eframe scales icons with.
+pub fn resize_icon(rgba: [u8], from: u32, to: u32) -> Vec<u8> {
+    if from == to { return [b for b in rgba] }
+    let (n, m) = (from.to_u64(), to.to_u64())
+    // Rows first, then columns.
+    let tall: Vec<f32> = Vec.filled(n * m * 4, 0.0f32)
+    for y in 0..m {
+        let (first, ws) = weights(y.to_u32(), from, to)
+        for x in 0..n * 4 {
+            let sum: f32 = 0.0
+            for i in 0..ws.len() { sum += rgba[(first + i) * n * 4 + x].to_f32() * ws[i] }
+            tall[y * n * 4 + x] = sum
+        }
+    }
+    let out: Vec<u8> = Vec.filled(m * m * 4, 0u8)
+    for x in 0..m {
+        let (first, ws) = weights(x.to_u32(), from, to)
+        for y in 0..m {
+            for k in 0..4u64 {
+                let sum: f32 = 0.0
+                for i in 0..ws.len() { sum += tall[(y * n + first + i) * 4 + k] * ws[i] }
+                out[(y * m + x) * 4 + k] = std.f32.round(std.f32.clamp(sum, 0.0, 255.0)).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// An icon as it is stored in an exe: a bitmap of twice the height, its colours from the bottom up, then a mask.
+pub fn icon_image(rgba: [u8], size: u32) -> Vec<u8> {
+    let n = size.to_u64()
+    let mask = (n + 31) / 32 * 4 * n
+    let out: Vec<u8> = Vec.filled(40 + n * n * 4 + mask, 0u8)
+    let header: [u32; 6] = [40, size, size * 2, 1 | 32 << 16, 0, (n * n * 4 + mask).to_u32()]
+    for i in 0..6u64 { std.bytes.store_u32_le_slice(mut out, i * 4, header[i]) }
+    for y in 0..n {
+        for x in 0..n {
+            let (a, b) = (40 + ((n - 1 - y) * n + x) * 4, (y * n + x) * 4)
+            out[a] = rgba[b + 2]
+            out[a + 1] = rgba[b + 1]
+            out[a + 2] = rgba[b]
+            out[a + 3] = rgba[b + 3]
+        }
+    }
+    out
+}
+
+/// A Windows icon from a 64 by 64 picture, at the size of system metric `metric` (`SM_CXICON`, `SM_CXSMICON`).
+pub fn make_icon(rgba: [u8], metric: i32) -> u64 needs { os.User } {
+    let size = std.num.clamp(os.User.system_metric(metric), 8, 256).to_u32()
+    let image = icon_image(resize_icon(rgba, 64, size), size)
+    os.User.create_icon(image, image.len().to_u32(), 1, 0x3_0000, size.to_i32(), size.to_i32(), 0)
+}

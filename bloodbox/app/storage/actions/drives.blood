@@ -1,0 +1,400 @@
+/// Drives: which may be formatted, renamed or ejected, and doing it. Port of that part of `src/storage/actions.rs`.
+namespace storage.actions
+
+// GetDriveType results (`os.DRIVE_REMOTE` is 4).
+priv const DRIVE_UNKNOWN: u32 = 0
+priv const DRIVE_NO_ROOT_DIR: u32 = 1
+priv const DRIVE_REMOVABLE: u32 = 2
+priv const DRIVE_FIXED: u32 = 3
+priv const DRIVE_CDROM: u32 = 5
+priv const DRIVE_RAMDISK: u32 = 6
+
+priv const IOCTL_DISK_GET_PARTITION_INFO_EX: u32 = 0x7_0048
+priv const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x2D_1080
+priv const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x2D_1400
+priv const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x2D_4804
+priv const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x2D_4808
+priv const FSCTL_LOCK_VOLUME: u32 = 0x9_0018
+priv const FSCTL_DISMOUNT_VOLUME: u32 = 0x9_0020
+
+/// `letter` as a capital, if it is a letter.
+priv fn drive_letter(letter: u8) -> Option<u8> { if std.text.is_ascii_alpha(letter) { .Some(std.text.ascii_upper(letter)) } else { .None } }
+
+priv fn drive_present(l: u8) -> bool needs { os.Host } { (os.Kernel.logical_drives() & (1u32 << (l - 'A').to_u32())) != 0 }
+
+priv fn drive_type(l: u8) -> u32 needs { os.Host } { os.Kernel.drive_type(os.wide("${storage.letter_text(l)}:\\")) }
+
+/// `DeviceIoControl` for its answer only: `cap` bytes at most.
+priv fn ask(h: u64, code: u32, question: [u8], cap: u64) -> Option<Vec<u8>> needs { os.Host } {
+    let none: [u8; 1] = [0]
+    (match move os.ioctl(h, code, question, cap, mut none) { .Ok(d) => .Some(d), .Err(_) => .None })
+}
+
+/// `ask` about the device `path`, which is opened for it. No access rights are needed.
+priv fn ask_device(path: str, code: u32, question: [u8], cap: u64) -> Option<Vec<u8>> needs { os.Host } {
+    let .Ok(h) = os.open_device(path, 0) else { return .None }
+    defer { let _ = os.Kernel.close(h) }
+    ask(h, code, question, cap)
+}
+
+// ------------------------------------------------------------------ what a drive is needed for
+
+/// Drive letters holding an active page file (from the memory manager's own list).
+priv fn page_file_drives() -> Vec<u8> needs { os.Host } {
+    let out: Vec<u8> = []
+    for entry in reg_strings(os.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", "ExistingPageFiles") {
+        if letter_of_page_file(entry) is .Some(l) { if !out.contains(l) { out.push(l) } }
+    }
+    out
+}
+
+/// "\??\C:\pagefile.sys" -> 'C'.
+priv fn letter_of_page_file(entry: str) -> Option<u8> {
+    match (try entry.find(":")).ok() { .Some(i) if i > 0 => drive_letter(entry.byte(i - 1)), _ => .None }
+}
+
+/// The root of drive `l` has one of these entries.
+priv fn has_any(l: u8, names: [str]) -> bool needs { os.Host } {
+    for n in names { if os.Kernel.file_attributes(os.wide("${storage.letter_text(l)}:\\$n")) != os.INVALID_FILE_ATTRIBUTES { return true } }
+    false
+}
+
+/// The drive holds Windows' page, hibernation or swap file.
+priv fn holds_system_files(l: u8) -> bool needs { os.Host } { page_file_drives().contains(l) || has_any(l, ["pagefile.sys", "hiberfil.sys", "swapfile.sys"]) }
+
+/// The drive holds Windows Boot Manager files (a boot partition of this or another Windows installation).
+priv fn holds_boot_files(l: u8) -> bool needs { os.Host } { has_any(l, ["bootmgr", "Boot\\BCD", "EFI\\Microsoft\\Boot\\BCD"]) }
+
+priv fn running_from(l: u8) -> bool needs { os.Host } {
+    let exe = plain_path(os.exe_path())
+    !exe.is_empty() && std.text.ascii_upper(exe.byte(0)) == l
+}
+
+/// What a volume's partition is, as far as formatting goes.
+@derive(Eq, Show)
+priv enum PartCheck {
+    /// An ordinary data partition (or a disk with no partition table at all).
+    Data
+    /// A partition Windows or the firmware needs to start or recover ("EFI system", "recovery"…).
+    Special(str)
+    /// Windows didn't say.
+    Unknown
+}
+
+// Partition types: both halves of the GUID as it is written.
+priv const EFI_SYSTEM: (u64, u64) = (0xC12A7328_F81F_11D2, 0xBA4B_00A0C93EC93B)
+priv const MS_RESERVED: (u64, u64) = (0xE3C9E316_0B5C_4DB8, 0x817D_F92DF00215AE)
+priv const MS_RECOVERY: (u64, u64) = (0xDE94BBA4_06D1_4D40, 0xA16A_BFD50179D6AC)
+
+/// Classifies the PARTITION_INFORMATION_EX bytes IOCTL_DISK_GET_PARTITION_INFO_EX returned.
+priv fn classify_partition(b: [u8]) -> PartCheck {
+    if b.len() < 4 { return .Unknown }
+    match std.bytes.load_u32_le(b, 0) {
+        // MBR: the type is one byte.
+        0 => {
+            if b.len() < 33 { return .Unknown }
+            match b[32] { 0xEF => .Special("EFI system"), 0x27 => .Special("recovery"), _ => .Data }
+        }
+        // GPT: a type GUID, and attributes 32 bytes after its start.
+        1 => {
+            if b.len() < 72 { return .Unknown }
+            // A GUID's first three numbers are little endian, the rest is plain bytes.
+            let hi = (std.bytes.load_u32_le(b, 32).to_u64() << 32) | (std.bytes.load_u16_le(b, 36).to_u64() << 16) | std.bytes.load_u16_le(b, 38).to_u64()
+            let kind = (hi, std.bytes.load_u64_be(b, 40))
+            if kind == EFI_SYSTEM { return .Special("EFI system") }
+            if kind == MS_RECOVERY { return .Special("recovery") }
+            if kind == MS_RESERVED { return .Special("Microsoft reserved") }
+            // OEM tools and other partitions the platform says it can't work without.
+            if (std.bytes.load_u64_le(b, 64) & 1) != 0 { .Special("system-required") } else { .Data }
+        }
+        // No partition table ("superfloppy" media): nothing there can be an EFI or recovery partition.
+        2 => .Data
+        _ => .Unknown
+    }
+}
+
+/// The partition behind a volume device ("\\.\E:", "\\?\Volume{…}").
+priv fn partition_check(device: str) -> PartCheck needs { os.Host } {
+    if ask_device(device, IOCTL_DISK_GET_PARTITION_INFO_EX, [], 152) is .Some(b) { classify_partition(b) } else { .Unknown }
+}
+
+/// The volume is the system partition this PC started from (where the boot manager lives: the EFI system partition, or
+/// "System Reserved" on BIOS PCs). Windows records it at every boot. `dos` is "E:" or "Volume{…}".
+priv fn is_boot_partition(dos: str) -> bool needs { os.Host } {
+    let .Some(system) = reg_string(os.HKEY_LOCAL_MACHINE, "SYSTEM\\Setup", "SystemPartition") else { return false }
+    // The device behind the name: "\Device\HarddiskVolume3".
+    let out: [u16; 1024] = [0; 1024]
+    if os.Kernel.dos_device(os.wide(dos), mut out, 1024) == 0 { return false }
+    let device = os.from_wide(out)
+    !device.is_empty() && std.text.eq_ignore_ascii_case(device, trimmed(system))
+}
+
+/// The bus a volume's disk hangs off (STORAGE_BUS_TYPE), from the storage stack.
+priv fn bus_type(l: u8) -> Option<u32> needs { os.Host } {
+    // STORAGE_PROPERTY_QUERY { StorageDeviceProperty, PropertyStandardQuery }
+    let question: [u8; 12] = [0; 12]
+    match ask_device("\\\\.\\${storage.letter_text(l)}:", IOCTL_STORAGE_QUERY_PROPERTY, question, 1024) {
+        // STORAGE_DEVICE_DESCRIPTOR.BusType sits at byte offset 28.
+        .Some(d) if d.len() >= 32 => .Some(std.bytes.load_u32_le(d, 28))
+        _ => .None
+    }
+}
+
+/// USB, FireWire, SD card or MMC.
+priv fn is_plugged_in(l: u8) -> bool needs { os.Host } { bus_type(l) is .Some(7 | 4 | 12 | 13) }
+
+// ------------------------------------------------------------------ format
+
+/// Why the app refuses to open the Format dialog for this drive (None = allowed).
+pub fn format_refusal(letter: u8) -> Option<str> needs { os.Host } {
+    let .Some(l) = drive_letter(letter) else { return .Some("That isn't a drive letter.") }
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let d = storage.letter_text(l)
+    if !drive_present(l) { return .Some("Drive $d: isn't connected.") }
+    if system_drive() == .Some(l) { return .Some("$d: holds Windows, so it can't be formatted while Windows is running from it.") }
+    let kind = drive_type(l)
+    if kind == os.DRIVE_REMOTE { return .Some("$d: is a network drive; it can only be formatted on the PC that shares it.") }
+    if kind == DRIVE_UNKNOWN || kind == DRIVE_NO_ROOT_DIR { return .Some("Drive $d: isn't connected.") }
+    match partition_check("\\\\.\\$d:") {
+        .Data => {}
+        .Special(what) => { return .Some("$d: is the $what partition your PC needs to start or recover, so ${brand.NAME} won't format it.") }
+        .Unknown => { return .Some("${brand.NAME} couldn't tell what kind of partition $d: is, so it won't format it.") }
+    }
+    // Boot files on an internal disk mean another Windows can start from it. On USB sticks and SD cards they are
+    // normal (every Windows install stick has them), and wiping those sticks is a common, legitimate job.
+    let internal = kind == DRIVE_FIXED && !is_plugged_in(l)
+    if is_boot_partition("$d:") || (internal && holds_boot_files(l)) {
+        return .Some("$d: holds the files Windows starts from, so ${brand.NAME} won't format it.")
+    }
+    if holds_system_files(l) { return .Some("$d: holds the Windows page file, so it can't be formatted.") }
+    if running_from(l) { return .Some("${brand.NAME} is running from $d:, so it can't format it.") }
+    .None
+}
+
+/// Windows' own Format dialog for a drive. Refuses the system drive, EFI/recovery partitions, boot partitions and
+/// drives holding the page file.
+pub fn format_dialog(hwnd: u64, letter: u8) -> Result<(), str> needs { os.Host } {
+    if format_refusal(letter) is .Some(why) { return .Err(why) }
+    // The Format dialog must have an owner window.
+    if hwnd == 0 { return .Err("The Format dialog needs the ${brand.NAME} window; try again.") }
+    let .Some(l) = drive_letter(letter) else { return .Err("That isn't a drive letter.") }
+    let undo = com()
+    defer if undo { os.Shell.co_uninit() }
+    // SHFMT_ID_DEFAULT; the answers are SHFMT_NOFORMAT, SHFMT_ERROR, and among the rest SHFMT_CANCEL.
+    match os.Actions.format_drive(hwnd, (l - 'A').to_u32(), 0xFFFF, 0) {
+        0xFFFF_FFFD => .Err("Windows can't format ${storage.letter_text(l)}:.")
+        0xFFFF_FFFF => .Err("${storage.letter_text(l)}: wasn't formatted.")
+        _ => .Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ names
+
+/// "E", "E:", "E:\" -> "E:\"; folder mount points and "\\?\Volume{…}\" get a trailing backslash.
+priv fn volume_root(root: str) -> Option<str> {
+    let r = trimmed(root).replace("/", "\\")
+    let letter_only = r.len() == 1 && std.text.is_ascii_alpha(r.byte(0)) || has_drive(r) && (r.len() == 2 || (r.len() == 3 && r.byte(2) == '\\'))
+    if letter_only { return .Some("${storage.letter_text(std.text.ascii_upper(r.byte(0)))}:\\") }
+    if r.len() > 3 && NPath.parse(r) is .Some(_) { .Some(if r.ends_with("\\") { r } else { "$r\\" }) } else { .None }
+}
+
+/// (label, file system) of a mounted volume.
+priv fn volume_info(root: str) -> Option<(str, str)> needs { os.Host } {
+    let name: [u16; 261] = [0; 261]
+    let fs: [u16; 261] = [0; 261]
+    let serial: u32 = 0
+    let max_name: u32 = 0
+    let flags: u32 = 0
+    if os.Kernel.volume_info(os.wide(root), mut name, 261, mut serial, mut max_name, mut flags, mut fs, 261) == 0 { return .None }
+    .Some((os.from_wide(name), os.from_wide(fs)))
+}
+
+priv fn label_limit(fs: str) -> u64 { match std.text.ascii_upper_str(fs) { "FAT" | "FAT32" => 11, "EXFAT" => 15, _ => 32 } }
+
+/// Has a character of Unicode's class "control": U+0000 to U+001F, U+007F to U+009F.
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7F || (b == 0xC2 && s.byte(i + 1) < 0xA0) { return true }
+    }
+    false
+}
+
+/// Rename a volume ("C:\\" -> label).
+pub fn set_label(root: str, label: str) -> Result<(), str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let .Some(r) = volume_root(root) else { return .Err("That isn't a drive.") }
+    let name = trimmed(label)
+    if has_control(name) { return .Err("A drive name can't contain control characters.") }
+    let .Some((current, fs)) = volume_info(r) else {
+        return .Err(match os.Kernel.drive_type(os.wide(r)) {
+            DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR => "That drive isn't connected."
+            _ => "The drive isn't ready."
+        })
+    }
+    if label_refusal(name, fs) is .Some(why) { return .Err(why) }
+    if current == name { return .Ok(()) }
+    set_label_raw(r, name)
+}
+
+/// Why a drive with file system `fs` can't be called `label`.
+priv fn label_refusal(label: str, fs: str) -> Option<str> {
+    let max = label_limit(fs)
+    if os.wide(label).len() - 1 > max { return .Some("That name is too long; $fs drives allow $max characters.") }
+    if std.text.ascii_upper_str(fs).starts_with("FAT") {
+        for i in 0..label.len() {
+            if label.byte(i) is '*' | '?' | '.' | '/' | '\\' | '|' | ',' | ';' | ':' | '+' | '=' | '<' | '>' | '[' | ']' | '"' {
+                return .Some("FAT drive names can't contain * ? . , ; : / \\ | + = < > [ ] or quotes.")
+            }
+        }
+    }
+    .None
+}
+
+/// SetVolumeLabel with friendly errors (no "unchanged" shortcut). An empty label takes the name away.
+pub fn set_label_raw(root: str, label: str) -> Result<(), str> needs { os.Host } {
+    let at = if label.is_empty() { 0 } else { os.pin_wide(label) }
+    defer os.free(at)
+    if os.Actions.set_label(os.wide(root), os.ptr(at)) != 0 { return .Ok(()) }
+    .Err(match os.Kernel.last_error() {
+        os.ERROR_ACCESS_DENIED => "Renaming this drive needs administrator rights."
+        19 => "This drive is write-protected."
+        21 => "The drive isn't ready."
+        3 | 15 => "That drive wasn't found."
+        123 => "That name contains characters this drive doesn't allow."
+        154 => "That name is too long for this drive."
+        e => "Windows couldn't rename the drive (error $e)."
+    })
+}
+
+// ------------------------------------------------------------------ eject
+
+@derive(Copy, Eq, Show)
+priv enum EjectPlan {
+    /// Optical drive: open the tray.
+    Media
+    /// Removable / USB device: ask Plug and Play to stop it (like "Safely Remove Hardware").
+    Device
+}
+
+/// How to eject a drive, or why not. `l` is a capital letter.
+priv fn eject_plan(l: u8) -> Result<EjectPlan, str> needs { os.Host } {
+    let d = storage.letter_text(l)
+    if !drive_present(l) { return .Err("Drive $d: isn't connected.") }
+    if system_drive() == .Some(l) { return .Err("$d: holds Windows and can't be ejected.") }
+    match drive_type(l) {
+        DRIVE_CDROM => .Ok(.Media)
+        DRIVE_REMOVABLE => .Ok(.Device)
+        DRIVE_FIXED => {
+            if holds_system_files(l) { return .Err("$d: holds the Windows page file and can't be ejected.") }
+            if is_plugged_in(l) { .Ok(.Device) } else { .Err("$d: is an internal drive. Only removable and USB drives can be ejected.") }
+        }
+        os.DRIVE_REMOTE => .Err("$d: is a network drive; disconnect it from File Explorer instead.")
+        DRIVE_RAMDISK => .Err("$d: is a RAM disk and can't be ejected.")
+        _ => .Err("Drive $d: isn't connected.")
+    }
+}
+
+/// Safely remove a removable drive.
+pub fn eject(letter: u8) -> Result<(), str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let .Some(l) = drive_letter(letter) else { return .Err("That isn't a drive letter.") }
+    match eject_plan(l) {
+        .Err(why) => .Err(why.clone())
+        .Ok(.Media) => eject_media(l)
+        .Ok(.Device) => eject_device(l)
+    }
+}
+
+/// Kind and number of the storage device behind `path`.
+priv fn device_number(path: str) -> Option<(u32, u32)> needs { os.Host } {
+    match ask_device(path, IOCTL_STORAGE_GET_DEVICE_NUMBER, [], 12) {
+        .Some(d) if d.len() >= 8 => .Some((std.bytes.load_u32_le(d, 0), std.bytes.load_u32_le(d, 4)))
+        _ => .None
+    }
+}
+
+/// Device instance of the disk (or CD-ROM) whose storage device number is `want`.
+priv fn device_instance(kind: os.Guid, want: (u32, u32)) -> Option<u32> needs { os.Host } {
+    let set = os.Setup.class_devs(kind, .None, 0, os.DIGCF_PRESENT | os.DIGCF_DEVICEINTERFACE)
+    if set == os.INVALID_HANDLE || set == 0 { return .None }
+    defer { let _ = os.Setup.destroy(set) }
+    // SP_DEVINFO_DATA: its size, a GUID, the instance at byte 20, and 8 bytes more.
+    let device = os.alloc(32)
+    defer os.free(device)
+    for i in 0..256u32 {
+        let found = os.DeviceInterface {}
+        if os.Setup.enum_interfaces(set, .None, kind, i, mut found) == 0 { break }
+        let need: u32 = 0
+        let _ = os.Setup.interface_detail(set, found, .None, 0, mut need, .None)
+        if need < 8 || need > 65536 { continue }
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W: its fixed size, then the path at byte 4.
+        let detail = os.alloc(need.to_u64() + 16)
+        defer os.free(detail)
+        os.store_u32(detail, 8)
+        os.store_u32(device, 32)
+        let room = need
+        if os.Setup.interface_detail(set, found, os.ptr(detail), room, mut need, os.ptr(device)) == 0 { continue }
+        if device_number(os.wide_at(detail + 4)) == .Some(want) { return .Some(os.load_u32(device + 20)) }
+    }
+    .None
+}
+
+priv const DISKS: os.Guid = os.Guid { a: 0x53F5_6307, b: 0xB6BF, c: 0x11D0, d: [0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B] }
+priv const OPTICAL: os.Guid = os.Guid { a: 0x53F5_6308, b: 0xB6BF, c: 0x11D0, d: [0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B] }
+priv const CR_ACCESS_DENIED: u32 = 51
+
+priv fn eject_device(l: u8) -> Result<(), str> needs { os.Host } {
+    let d = storage.letter_text(l)
+    let .Some(number) = device_number("\\\\.\\$d:") else { return .Err("Couldn't find the device behind $d:.") }
+    // FILE_DEVICE_CD_ROM
+    let .Some(device) = device_instance(if number.0 == 2 { OPTICAL } else { DISKS }, number) else { return .Err("Couldn't find the device behind $d:.") }
+    // The ejectable device is the disk's parent (the USB mass-storage device).
+    let parent: u32 = 0
+    let target = if os.Actions.parent_device(mut parent, device, 0) == 0 { parent } else { device }
+    let code: u32 = 0
+    let veto: i32 = 0
+    let by: str = ""
+    for attempt in 0..3u32 {
+        if attempt > 0 { os.sleep_ms(500) }
+        let name: [u16; 512] = [0; 512]
+        veto = 0
+        code = os.Actions.request_eject(target, mut veto, mut name, 512, 0)
+        if code == 0 && veto == 0 { return .Ok(()) }
+        by = os.from_wide(name)
+        if code == CR_ACCESS_DENIED { break }
+    }
+    .Err(eject_error(d, code, veto, by))
+}
+
+/// `veto` 0 is "nobody objected"; otherwise `by` is often the path of the app holding the drive open.
+priv fn eject_error(d: str, code: u32, veto: i32, by: str) -> str {
+    if code == CR_ACCESS_DENIED { return "Ejecting $d: needs administrator rights." }
+    if veto == 0 { return "Windows couldn't eject $d: (error $code)." }
+    let app = last_part(by)
+    if std.text.ascii_lower_str(app).ends_with(".exe") { "$d: is in use by $app. Close it and try again." } else { "$d: is in use. Close any files or windows using it and try again." }
+}
+
+priv fn eject_media(l: u8) -> Result<(), str> needs { os.Host } {
+    let d = storage.letter_text(l)
+    let path = "\\\\.\\$d:"
+    let opened = os.open_device(path, os.GENERIC_READ | os.GENERIC_WRITE)
+    if opened is .Err(_) { opened = os.open_device(path, os.GENERIC_READ) }
+    let .Ok(h) = opened else { return .Err("Couldn't open $d:.") }
+    defer { let _ = os.Kernel.close(h) }
+    let locked = false
+    for _ in 0..10 {
+        if ask(h, FSCTL_LOCK_VOLUME, [], 0) is .Some(_) { locked = true; break }
+        os.sleep_ms(200)
+    }
+    if !locked { return .Err("$d: is in use. Close any files on it and try again.") }
+    let _ = ask(h, FSCTL_DISMOUNT_VOLUME, [], 0)
+    // PREVENT_MEDIA_REMOVAL: no.
+    let allow: [u8; 1] = [0]
+    let _ = ask(h, IOCTL_STORAGE_MEDIA_REMOVAL, allow, 0)
+    if ask(h, IOCTL_STORAGE_EJECT_MEDIA, [], 0) is .None { return .Err("Windows couldn't eject the disc in $d:.") }
+    .Ok(())
+}

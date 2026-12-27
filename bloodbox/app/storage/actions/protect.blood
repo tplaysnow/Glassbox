@@ -1,0 +1,323 @@
+/// Which paths are never touched: Windows, Program Files, profiles, drive roots, and every folder that holds one of
+/// them. Port of the protected paths in `src/storage/actions.rs`.
+namespace storage.actions
+
+// Known folders, for `known_folder`.
+pub const DESKTOP: os.Guid = os.Guid { a: 0xB4BF_CC3A, b: 0xDB2C, c: 0x424C, d: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41] }
+pub const DOCUMENTS: os.Guid = os.Guid { a: 0xFDD3_9AD0, b: 0x238F, c: 0x46AF, d: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7] }
+pub const DOWNLOADS: os.Guid = os.Guid { a: 0x374D_E290, b: 0x123F, c: 0x4565, d: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B] }
+pub const FAVORITES: os.Guid = os.Guid { a: 0x1777_F761, b: 0x68AD, c: 0x4D8A, d: [0x87, 0xBD, 0x30, 0xB7, 0x59, 0xFA, 0x33, 0xDD] }
+pub const LOCAL_APP_DATA: os.Guid = os.Guid { a: 0xF1B3_2785, b: 0x6FBA, c: 0x4FCF, d: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91] }
+pub const LOCAL_APP_DATA_LOW: os.Guid = os.Guid { a: 0xA520_A1A4, b: 0x1780, c: 0x4FF6, d: [0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16] }
+pub const MUSIC: os.Guid = os.Guid { a: 0x4BD8_D571, b: 0x6D19, c: 0x48D3, d: [0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43] }
+pub const PICTURES: os.Guid = os.Guid { a: 0x33E2_8130, b: 0x4E1E, c: 0x4676, d: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB] }
+pub const PROFILE: os.Guid = os.Guid { a: 0x5E6C_858F, b: 0x0E22, c: 0x4760, d: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73] }
+pub const PROGRAM_DATA: os.Guid = os.Guid { a: 0x62AB_5D82, b: 0xFDC1, c: 0x4DC3, d: [0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97] }
+pub const PROGRAM_FILES: os.Guid = os.Guid { a: 0x905E_63B6, b: 0xC1BF, c: 0x494E, d: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A] }
+pub const PROGRAM_FILES_X86: os.Guid = os.Guid { a: 0x7C5A_40EF, b: 0xA0FB, c: 0x4BFC, d: [0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E] }
+pub const PUBLIC: os.Guid = os.Guid { a: 0xDFDF_76A2, b: 0xC82A, c: 0x4D63, d: [0x90, 0x6A, 0x56, 0x44, 0xAC, 0x45, 0x73, 0x85] }
+pub const ROAMING_APP_DATA: os.Guid = os.Guid { a: 0x3EB6_85DB, b: 0x65F9, c: 0x4CF6, d: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D] }
+pub const SAVED_GAMES: os.Guid = os.Guid { a: 0x4C5C_32FF, b: 0xBB9D, c: 0x43B0, d: [0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4] }
+pub const SKY_DRIVE: os.Guid = os.Guid { a: 0xA52B_BA46, b: 0xE9E1, c: 0x435F, d: [0xB3, 0xD9, 0x28, 0xDA, 0xA6, 0x48, 0xC0, 0xF6] }
+pub const VIDEOS: os.Guid = os.Guid { a: 0x1898_9B1D, b: 0x99B5, c: 0x455B, d: [0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC] }
+pub const WINDOWS: os.Guid = os.Guid { a: 0xF38B_F404, b: 0x1D43, c: 0x42F2, d: [0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23] }
+
+/// A path split for comparisons: lowercase root ("c:", "\\server\share", "\\?\volume{…}") + lowercase parts, with
+/// "\\?\", forward slashes, ".", "..", doubled separators, trailing dots/spaces and stream names resolved.
+@derive(Eq, Show)
+priv struct NPath { root: str, parts: Vec<str> = [] }
+
+/// `s` in lower case for comparing. Rust's full mapping where it matters: "İ" is an "i" with a dot above. All small
+/// sigmas are one letter, as they are to Windows.
+priv fn folded(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    std.text.lower(s.replace("\u{130}", "i\u{307}")).replace("ς", "σ")
+}
+
+/// `s` up to `cut` and what comes after it; all of it and "" when there is none.
+priv fn cut_at(s: str, cut: str) -> (str, str) { util.split_once(s, cut) ?? (s.clone(), "") }
+
+priv fn drive_root(s: str) -> bool { has_drive(s) && (s.len() == 2 || s.byte(2) == '\\') }
+
+/// "server\share\rest" -> ("\\server\share", "rest"). A bare server is a root too.
+priv fn unc_root(s: str) -> Option<(str, str)> {
+    let (server, more) = cut_at(s, "\\")
+    if server.is_empty() { return .None }
+    let (share, rest) = cut_at(more, "\\")
+    .Some(if share.is_empty() { ("\\\\$server", "") } else { ("\\\\$server\\$share", rest) })
+}
+
+/// None for what isn't a full path, or what is too odd to reason about.
+pub fn NPath.parse(path: str) -> Option<NPath> {
+    let lower = folded(path.trim().replace("/", "\\"))
+    let verbatim = lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\") || lower.starts_with("\\??\\")
+    let (root, rest) = if verbatim {
+        let r = lower[4..].clone()
+        if util.after(r, "unc\\") is .Some(unc) { unc_root(unc)? } else if drive_root(r) { (r[0..2].clone(), r[2..].clone()) } else {
+            let (first, more) = cut_at(r, "\\")
+            if first.is_empty() { return .None }
+            ("\\\\?\\$first", more)
+        }
+    } else if util.after(lower, "\\\\") is .Some(unc) { unc_root(unc)? } else if drive_root(lower) { (lower[0..2].clone(), lower[2..].clone()) } else {
+        // Relative ("foo\bar") or drive-relative ("C:foo"): not something we can reason about.
+        return .None
+    }
+    let n = NPath { root }
+    while !rest.is_empty() {
+        let (part, more) = cut_at(rest, "\\")
+        rest = more
+        // Alternate data streams ("file::$$DATA", "folder:stream") name the same file or folder.
+        let name = cut_at(part, ":").0
+        if name.is_empty() || name == "." { continue }
+        if name == ".." { let _ = try n.parts.pop(); continue }
+        // Win32 drops trailing dots and spaces from every component ("Windows. " is "Windows").
+        if !verbatim { while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len() - 1].clone() } }
+        // "...", ".. " and friends: ambiguous, so not something to reason about.
+        if name.is_empty() || name == "." || name == ".." { return .None }
+        n.parts.push(name)
+    }
+    .Some(n)
+}
+
+/// `other` is this path or beneath it.
+priv fn NPath.contains(n: NPath, other: NPath) -> bool {
+    if n.root != other.root || other.parts.len() < n.parts.len() { return false }
+    for i in 0..n.parts.len() { if n.parts[i] != other.parts[i] { return false } }
+    true
+}
+
+/// Folders at the root of any drive that are protected with everything beneath them.
+priv const ROOT_SUBTREE: [str; 7] = [
+    "windows", "system volume information", "recovery", "boot", "efi", "config.msi", "documents and settings"
+]
+
+/// Entries at the root of any drive that are protected themselves (their contents may be cleaned).
+priv const ROOT_ITEMS: [str; 18] = [
+    "program files", "program files (x86)", "programdata", "users", "pagefile.sys", "hiberfil.sys", "swapfile.sys"
+    "bootmgr", "bootnxt", "bootsect.bak", "boot.ini", "ntldr", "ntdetect.com", "dumpstack.log", "dumpstack.log.tmp"
+    "perflogs", "inetpub", "onedrivetemp"
+]
+
+/// Top-level entries of a user profile that are protected themselves.
+priv const USER_TOP: [str; 27] = [
+    "desktop", "documents", "downloads", "pictures", "videos", "music", "appdata", "favorites", "contacts", "links"
+    "saved games", "searches", "3d objects", "dropbox", "google drive", "my documents", "application data"
+    "local settings", "cookies", "nethood", "printhood", "recent", "sendto", "start menu", "templates"
+    "creative cloud files", "box"
+]
+
+priv fn is_one_of(s: str, list: [str]) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+priv struct Rules {
+    /// The running Windows folder(s): protected with everything beneath, except the contents of its Temp folder.
+    windows: Vec<NPath> = []
+    /// Protected themselves (known folders, Program Files, ProgramData, profile roots…).
+    exact: Vec<NPath> = []
+    /// Protected with everything beneath.
+    subtree: Vec<NPath> = []
+    /// Folders holding user profiles (C:\Users): every child is a profile root.
+    profile_dirs: Vec<NPath> = []
+    /// Every user's profile root, wherever it lives.
+    profile_roots: Vec<NPath> = []
+}
+
+/// Lends this PC's rules, which are looked up once.
+priv fn with_rules<R>(body: (mut Rules) -> R from { body }) -> R needs { os.Host } {
+    os.shared_once<Rules>(os.ONCE_PROTECTED, { => load_rules() }).with<Rules, R>(body)
+}
+
+/// Every path that says something, once.
+priv fn parse_all(paths: Vec<Option<str>>) -> Vec<NPath> {
+    let out: Vec<NPath> = []
+    for p in paths {
+        let .Some(text) = p else { continue }
+        if NPath.parse(text) is .Some(n) { if !n.parts.is_empty() && !out.contains(n) { out.push(n) } }
+    }
+    out
+}
+
+priv const PROFILE_LIST: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"
+
+priv fn load_rules() -> Rules needs { os.Host } {
+    let windows = parse_all([.Some(windows_dir()), os.env("SystemRoot"), os.env("windir"), known_folder(WINDOWS)])
+    let files = first_of(known_folder(PROGRAM_FILES), "ProgramFiles")
+    let files_x86 = first_of(known_folder(PROGRAM_FILES_X86), "ProgramFiles(x86)")
+    let data = first_of(known_folder(PROGRAM_DATA), "ProgramData")
+
+    let exact: Vec<Option<str>> = [
+        files.clone(), files_x86.clone(), os.env("ProgramW6432"), data.clone(), os.env("ALLUSERSPROFILE"), known_folder(PUBLIC), os.env("PUBLIC")
+        known_folder(DESKTOP), known_folder(DOCUMENTS), known_folder(DOWNLOADS), known_folder(PICTURES), known_folder(VIDEOS)
+        known_folder(MUSIC), known_folder(FAVORITES), known_folder(SAVED_GAMES), known_folder(SKY_DRIVE)
+        known_folder(LOCAL_APP_DATA), known_folder(LOCAL_APP_DATA_LOW), known_folder(ROAMING_APP_DATA)
+        os.env("LOCALAPPDATA"), os.env("APPDATA"), os.env("OneDrive"), os.env("OneDriveConsumer"), os.env("OneDriveCommercial")
+        beneath(files, "Common Files"), beneath(files_x86, "Common Files"), beneath(data, "Microsoft")
+        beneath(data, "Microsoft\\Windows"), beneath(data, "Microsoft\\Windows\\Start Menu"), beneath(data, "Microsoft\\Windows\\WER")
+        beneath(data, "Packages")
+    ]
+    let profile_dirs: Vec<Option<str>> = []
+    let out: [u16; 512] = [0; 512]
+    let n: u32 = 512
+    if os.Actions.profiles_directory(mut out, mut n) != 0 { profile_dirs.push(.Some(os.from_wide(out))) }
+    profile_dirs.push(reg_string(os.HKEY_LOCAL_MACHINE, PROFILE_LIST, "ProfilesDirectory"))
+    let roots: Vec<Option<str>> = [known_folder(PROFILE), os.env("USERPROFILE")]
+    for sid in reg_subkeys(os.HKEY_LOCAL_MACHINE, PROFILE_LIST) { roots.push(reg_string(os.HKEY_LOCAL_MACHINE, "$PROFILE_LIST\\$sid", "ProfileImagePath")) }
+    for name in ["Default", "Public"] { roots.push(reg_string(os.HKEY_LOCAL_MACHINE, PROFILE_LIST, name)) }
+    for r in roots { exact.push(r.clone()) }
+    let subtree: Vec<Option<str>> = [
+        beneath(files, "WindowsApps"), beneath(files, "Windows Defender"), beneath(files, "Windows Defender Advanced Threat Protection")
+        beneath(data, "Microsoft\\Crypto"), beneath(data, "Microsoft\\Protect"), beneath(data, "Microsoft\\Windows Defender")
+        beneath(data, "Microsoft\\Windows Defender Advanced Threat Protection")
+    ]
+    Rules { windows, exact: parse_all(exact), subtree: parse_all(subtree), profile_dirs: parse_all(profile_dirs), profile_roots: parse_all(roots) }
+}
+
+priv fn first_of(known: Option<str>, variable: str) -> Option<str> needs { os.Host } { if known is .Some(p) { .Some(p.clone()) } else { os.env(variable) } }
+
+priv fn beneath(folder: Option<str>, name: str) -> Option<str> { if folder is .Some(f) { .Some("${util.trim_end_matches(f, "\\")}\\$name") } else { .None } }
+
+/// `p[at..]` is relative to a user's profile root, and isn't empty.
+priv fn user_part_protected(p: [str], at: u64) -> bool {
+    let a = p[at]
+    match p.len() - at {
+        1 => is_one_of(a, USER_TOP) || a.starts_with("onedrive") || a.starts_with("ntuser") || a.starts_with("icloud") || a.starts_with("usrclass")
+        2 => a == "appdata" && is_one_of(p[at + 1], ["local", "roaming", "locallow"])
+        3 => {
+            if a != "appdata" { return false }
+            match p[at + 1] {
+                "local" => is_one_of(p[at + 2], ["microsoft", "temp", "packages", "programs"])
+                "roaming" | "locallow" => p[at + 2] == "microsoft"
+                _ => false
+            }
+        }
+        4 => a == "appdata" && is_one_of(p[at + 1], ["local", "roaming"]) && p[at + 2] == "microsoft" && p[at + 3] == "windows"
+        _ => false
+    }
+}
+
+/// `p[at..]` is a profile's name, or that and something protected in it, or nothing at all.
+priv fn profile_part_protected(p: [str], at: u64) -> bool { p.len() <= at + 1 || user_part_protected(p, at + 1) }
+
+/// Where the part of `n` below its user profile root starts ("Documents\x"), if it lies inside a profile.
+priv fn below_profile(n: NPath, r: Rules) -> Option<u64> {
+    if n.parts.len() >= 2 && n.parts[0] == "users" { return .Some(2) }
+    for d in r.profile_dirs { if d.contains(n) && n.parts.len() > d.parts.len() { return .Some(d.parts.len() + 1) } }
+    for d in r.profile_roots { if d.contains(n) { return .Some(d.parts.len()) } }
+    .None
+}
+
+/// Device namespace paths other than volumes (\\.\PhysicalDrive0, \\?\GLOBALROOT\…).
+priv fn is_device(n: NPath) -> bool { n.root.starts_with("\\\\?\\") && !n.root.starts_with("\\\\?\\volume{") }
+
+priv fn is_protected_itself(n: NPath, r: Rules) -> bool {
+    let p = n.parts.view_of()
+    // Roots of drives, shares and volumes; and devices, which are never files to delete.
+    if p.is_empty() || is_device(n) { return true }
+    // The running Windows: everything beneath, except what's inside Windows\Temp.
+    for w in r.windows {
+        let at = w.parts.len()
+        if w.contains(n) { return !(p.len() >= at + 2 && p[at] == "temp") }
+    }
+    // Well-known entries at the root of any drive.
+    if p[0].starts_with("$$") || is_one_of(p[0], ROOT_SUBTREE) { return true }
+    if p.len() == 1 && is_one_of(p[0], ROOT_ITEMS) { return true }
+    // Profiles: "<any drive>\Users\<name>", the real profiles folder, and every known profile root.
+    if p[0] == "users" && profile_part_protected(p, 1) { return true }
+    for d in r.profile_dirs { if d.contains(n) && profile_part_protected(p, d.parts.len()) { return true } }
+    for d in r.profile_roots { if d.contains(n) && (p.len() == d.parts.len() || user_part_protected(p, d.parts.len())) { return true } }
+    for e in r.exact { if e == n { return true } }
+    for s in r.subtree { if s.contains(n) { return true } }
+    false
+}
+
+/// `n` is a critical folder or one of its ancestors (removing `n` would take that folder with it).
+priv fn holds_protected(n: NPath, r: Rules) -> bool {
+    holds_any(n, r.windows) || holds_any(n, r.exact) || holds_any(n, r.subtree) || holds_any(n, r.profile_dirs) || holds_any(n, r.profile_roots)
+}
+
+priv fn holds_any(n: NPath, paths: [NPath]) -> bool {
+    for p in paths { if n.contains(p) { return true } }
+    false
+}
+
+/// The lexical protection test: `n` itself is protected, or it contains something that is (a known folder or profile
+/// moved to "D:\Data\Documents" makes "D:\Data" protected too).
+priv fn protected_by(n: NPath, r: Rules) -> bool { is_protected_itself(n, r) || holds_protected(n, r) }
+
+/// Expands 8.3 short names ("PROGRA~1") of an existing path.
+pub fn long_name(path: str) -> Option<str> needs { os.Host } {
+    let units = os.wide(path.trim())
+    let cap: u64 = 1024
+    for _ in 0..3 {
+        let out: Vec<u16> = Vec.filled(cap, 0u16)
+        let n = os.Files.long_path(units, mut out, cap.to_u32()).to_u64()
+        if n == 0 { return .None }
+        if n < cap { return .Some(os.from_wide(out)) }
+        cap = n + 1
+    }
+    .None
+}
+
+/// On a network share or a mapped network drive. Answered locally (GetDriveType doesn't touch the network, even for a
+/// drive whose server is unreachable).
+priv fn is_remote(n: NPath) -> bool needs { os.Host } {
+    // "\\server\share"; "\\?\Volume{…}" and other "\\?\" roots are local.
+    if n.root.starts_with("\\\\") { return !n.root.starts_with("\\\\?\\") }
+    n.root.len() == 2 && has_drive(n.root) && drive_type(n.root.byte(0)) == os.DRIVE_REMOTE
+}
+
+/// A volume mounted in a folder: GetVolumePathName returns the path itself. Local paths only: for a network path it
+/// queries the server for every prefix (and blocks for ~20 s when it's unreachable).
+priv fn is_mount_point(path: str, n: NPath) -> bool needs { os.Host } {
+    if is_remote(n) { return false }
+    let out: [u16; 1024] = [0; 1024]
+    if os.Kernel.volume_path_name(os.wide(plain_path(path)), mut out, 1024) == 0 { return false }
+    if NPath.parse(os.from_wide(out)) is .Some(v) { v == n } else { false }
+}
+
+priv fn has_short_name(n: NPath) -> bool {
+    for p in n.parts { for i in 1..p.len() { if p.byte(i - 1) == '~' && std.text.is_ascii_digit(p.byte(i)) { return true } } }
+    false
+}
+
+/// True for paths that must never be deleted (drive roots, Windows, Program Files, user profile roots…, and every
+/// folder that contains one of them). No network I/O: cheap enough to call while drawing a frame.
+pub fn is_protected(path: str) -> bool needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let .Some(n) = NPath.parse(path) else { return true }
+    // 8.3 aliases ("C:\PROGRA~1") must be compared by their real names.
+    if has_short_name(n) {
+        // Resolving a short name on a network drive means a round trip to the server: refuse instead.
+        if is_remote(n) { return true }
+        // Can't resolve it (it doesn't exist): refuse rather than guess.
+        let .Some(long) = long_name(path) else { return true }
+        let .Some(m) = NPath.parse(long) else { return true }
+        n = m
+    }
+    with_rules { mut r => protected_by(n, r) } || is_mount_point(path, n)
+}
+
+/// True when emptying this folder would be dangerous: drive roots and any folder that is (or contains) Windows,
+/// Program Files, the Users folder, a user profile or a user's own folders. Cleanup never works inside such roots.
+pub fn unsafe_to_empty(path: str) -> bool needs { os.Host } {
+    let .Some(n) = NPath.parse(path) else { return true }
+    if n.parts.is_empty() || has_short_name(n) || is_device(n) { return true }
+    let first = n.parts[0]
+    if n.parts.len() == 1 && (is_one_of(first, ROOT_ITEMS) || is_one_of(first, ROOT_SUBTREE) || first.starts_with("$$")) { return true }
+    if first == "users" && n.parts.len() <= 2 { return true }
+    with_rules { mut r => unsafe_by(n, r) }
+}
+
+priv fn unsafe_by(n: NPath, r: Rules) -> bool {
+    // A profile root or one of its own folders (Documents, Desktop, AppData…), except AppData\Local\Temp.
+    if below_profile(n, r) is .Some(at) {
+        let p = n.parts.view_of()
+        if p.len() == at { return true }
+        let is_temp = p.len() == at + 3 && p[at] == "appdata" && p[at + 1] == "local" && p[at + 2] == "temp"
+        if user_part_protected(p, at) && !is_temp { return true }
+    }
+    holds_protected(n, r)
+}

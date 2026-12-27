@@ -1,0 +1,402 @@
+/// Deleting old files, and nothing else. Port of the deleting part of `src/storage/cleanup.rs`; what makes it
+/// safe is explained in `cleanup.blood`.
+namespace storage.cleanup
+
+/// Pseudo error: the folder turned out to be a link.
+priv const IS_LINK: u32 = 0xFFFF_FFFF
+/// Pseudo error: what was opened isn't the entry of the pinned folder that was asked for (a link redirected it).
+priv const REDIRECTED: u32 = 0xFFFF_FFFE
+/// What an open inside a pinned folder fails with once that folder has been turned into a link: Windows won't
+/// follow a reparse point on the folder a relative open starts from.
+priv const ERROR_CANT_RESOLVE_FILENAME: u32 = 1921
+priv const ERROR_INVALID_HANDLE: u32 = 6
+priv const ERROR_INVALID_NAME: u32 = 123
+
+priv const DELETE: u32 = 0x1_0000
+priv const SYNCHRONIZE: u32 = 0x10_0000
+priv const FILE_LIST_DIRECTORY: u32 = 1
+priv const FILE_READ_ATTRIBUTES: u32 = 0x80
+priv const FILE_WRITE_ATTRIBUTES: u32 = 0x100
+priv const FILE_ATTRIBUTE_READONLY: u32 = 1
+priv const FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+priv const VOLUME_NAME_NT: u32 = 2
+
+// Kinds of information about an open file.
+priv const FILE_BASIC_INFO: u32 = 0
+priv const FILE_DISPOSITION_INFO: u32 = 4
+priv const FILE_FULL_DIRECTORY_INFO: u32 = 14
+priv const FILE_DISPOSITION_INFO_EX: u32 = 21
+/// Delete it, name and all as soon as the handle closes, also when it is read-only.
+priv const DISPOSE: u32 = 0x1 | 0x2 | 0x10
+
+// NtCreateFile
+priv const OBJ_CASE_INSENSITIVE: u32 = 0x40
+priv const NT_FILE_OPEN: u32 = 1
+priv const NT_DIRECTORY_FILE: u32 = 0x1
+priv const NT_SYNCHRONOUS_IO_NONALERT: u32 = 0x20
+priv const NT_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000
+priv const NT_OPEN_REPARSE_POINT: u32 = 0x20_0000
+
+@derive(Eq, Show)
+priv struct Tally {
+    freed: u64 = 0, deleted: u64 = 0, dirs_removed: u64 = 0, in_use: u64 = 0, denied: u64 = 0, recent: u64 = 0
+    links: u64 = 0, protected: u64 = 0, failed: u64 = 0, refused_roots: u64 = 0
+    /// Entries whose open landed somewhere other than the pinned folder (a link was put in the way).
+    redirected: u64 = 0
+}
+
+priv fn close(h: u64) needs { os.Host } { let _ = os.Kernel.close(h) }
+
+priv fn file_info(h: u64) -> Result<os.FileInfo, u32> needs { os.Host } {
+    let info = os.FileInfo {}
+    if os.Kernel.file_info(h, mut info) == 0 { .Err(os.Kernel.last_error()) } else { .Ok(info) }
+}
+
+/// `h` if it is a folder and no link; else it is closed.
+priv fn plain_folder(h: u64) -> Result<u64, u32> needs { os.Host } {
+    let error = match file_info(h) {
+        .Ok(info) if info.attributes & (os.FILE_ATTRIBUTE_DIRECTORY | os.FILE_ATTRIBUTE_REPARSE_POINT) == os.FILE_ATTRIBUTE_DIRECTORY => { return .Ok(h) }
+        .Ok(_) => IS_LINK
+        .Err(e) => e
+    }
+    close(h)
+    .Err(error)
+}
+
+/// Opens a folder for listing, pinned: nobody can rename or delete it (or anything above it) while we hold it.
+/// Err(IS_LINK) if it is a link (or not a folder).
+priv fn pin_dir(path: Vec<u16>) -> Result<u64, u32> needs { os.Host } {
+    let h = os.Kernel.create_file(
+        nul(path.clone()), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, os.FILE_SHARE_READ | os.FILE_SHARE_WRITE, .None
+        os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS | os.FILE_FLAG_OPEN_REPARSE_POINT, 0
+    )
+    if h == 0 || h == os.INVALID_HANDLE { .Err(os.Kernel.last_error()) } else { plain_folder(h) }
+}
+
+/// A pinned folder and its real path, as the file system names the open folder
+/// ("\Device\HarddiskVolume3\Windows\Temp\x": 8.3 names expanded, no drive-letter lookup).
+priv struct Pinned { h: u64, real: Vec<u16> }
+
+/// The real path of an open file or folder (see `Pinned`), without a trailing separator.
+priv fn real_path(h: u64) -> Option<Vec<u16>> needs { os.Host } {
+    let room: u64 = 512
+    for _i in 0..4u64 {
+        let out: Vec<u16> = Vec.filled(room, 0u16)
+        let n = os.Kernel.final_path(h, mut out, room.to_u32(), VOLUME_NAME_NT).to_u64()
+        if n == 0 { return .None }
+        if n < room {
+            while n > 0 && out[n - 1] == BACKSLASH { n -= 1 }
+            out.truncate(n)
+            return if n == 0 { .None } else { .Some(out) }
+        }
+        room = n + 1
+    }
+    .None
+}
+
+priv fn fold(c: u16) -> u16 { if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c } }
+
+/// Equal names, ignoring ASCII case (anything else must match exactly).
+priv fn same_name(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if fold(a[i]) != fold(b[i]) { return false } }
+    true
+}
+
+/// `real` is exactly the entry `name` of the folder whose real path is `parent`.
+priv fn is_child_path(real: [u16], parent: [u16], name: [u16]) -> bool {
+    let n = parent.len()
+    n > 0 && real.len() == n + 1 + name.len() && same_name(real[0..n], parent) && real[n] == BACKSLASH && same_name(real[n + 1..real.len()], name)
+}
+
+priv fn is_dot(name: [u16]) -> bool { (name.len() == 1 || name.len() == 2) && name[0] == DOT && name[name.len() - 1] == DOT }
+
+/// One plain component only: a separator or stream name would reach past the entry itself.
+priv fn is_plain_name(name: [u16]) -> bool {
+    if name.len() == 0 || name.len() > 32_767 || is_dot(name) { return false }
+    for c in name { if c == 0 || c == BACKSLASH || c == 0x2F || c == 0x3A { return false } }
+    true
+}
+
+/// Opens the entry `name` of the pinned folder `dir` (a reparse point is opened itself, not followed). The name
+/// is looked up in the open folder, not along a path, so a link put on the folder's path (or on the folder, once
+/// emptied) after it was pinned can't send the open anywhere else. Synchronous I/O, like CreateFileW.
+priv fn open_in(dir: u64, name: [u16], access: u32, share: u32, options: u32) -> Result<u64, u32> needs { os.Host } {
+    if !is_plain_name(name) { return .Err(ERROR_INVALID_NAME) }
+    // One block: OBJECT_ATTRIBUTES, UNICODE_STRING, IO_STATUS_BLOCK, then the name's characters.
+    let bytes = name.len() * 2
+    let at = os.alloc(80 + bytes)
+    defer os.free(at)
+    let head: [u8; 64] = [0; 64]
+    std.bytes.store_u32_le_slice(mut head, 0, 48)
+    std.bytes.store_u64_le_slice(mut head, 8, dir)
+    std.bytes.store_u64_le_slice(mut head, 16, at + 48)
+    std.bytes.store_u32_le_slice(mut head, 24, OBJ_CASE_INSENSITIVE)
+    std.bytes.store_u32_le_slice(mut head, 48, bytes.to_u32() | (bytes.to_u32() << 16))
+    std.bytes.store_u64_le_slice(mut head, 56, at + 80)
+    os.put_bytes(at, head)
+    let _ = os.Kernel.copy_in_wide(os.ptr(at + 80), name, std.ffi.CSize.from_u64(bytes))
+    let h: u64 = 0
+    let status = os.Clean.nt_create_file(
+        mut h, access | SYNCHRONIZE, os.ptr(at), os.ptr(at + 64), .None, 0, share, NT_FILE_OPEN
+        options | NT_OPEN_REPARSE_POINT | NT_SYNCHRONOUS_IO_NONALERT, .None, 0
+    )
+    if status < 0 { return .Err(os.Clean.win32_error(status)) }
+    if h == 0 || h == os.INVALID_HANDLE { .Err(ERROR_INVALID_HANDLE) } else { .Ok(h) }
+}
+
+/// Pins the subfolder `name` of a pinned folder: like `pin_dir`, but opened inside `dir` and checked to really be
+/// that subfolder. Err(IS_LINK) for links, Err(REDIRECTED) if the open landed anywhere else.
+priv fn pin_child(dir: Pinned, name: [u16]) -> Result<Pinned, u32> needs { os.Host } {
+    let opened = open_in(
+        dir.h, name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, os.FILE_SHARE_READ | os.FILE_SHARE_WRITE
+        NT_DIRECTORY_FILE | NT_OPEN_FOR_BACKUP_INTENT
+    )
+    let .Ok(raw) = opened else { return .Err(opened.err() ?? 0) }
+    let checked = plain_folder(raw)
+    let .Ok(h) = checked else { return .Err(checked.err() ?? 0) }
+    if real_path(h) is .Some(real) && is_child_path(real, dir.real, name) { return .Ok(Pinned { h, real: real.clone() }) }
+    close(h)
+    .Err(REDIRECTED)
+}
+
+/// `h` (opened by `open_in`) really is the entry `name` of the pinned folder `dir`.
+priv fn is_entry_of(h: u64, dir: Pinned, name: [u16]) -> bool needs { os.Host } {
+    if real_path(h) is .Some(real) { is_child_path(real, dir.real, name) } else { false }
+}
+
+// ------------------------------------------------------------------ listing a pinned folder
+
+/// An entry whose name is the `n` units from `at` on in the listing's `names`.
+@derive(Copy)
+priv struct Listed { entry: Entry, at: u64, n: u64 }
+
+priv struct Listing { entries: Vec<Listed> = [], names: Vec<u16> = [] }
+
+priv fn name_in(l: Listing, x: Listed) -> [u16] { l.names.view_of()[x.at..x.at + x.n] }
+
+/// Where the name starts in a FILE_FULL_DIR_INFO record.
+priv const NAME_AT: u64 = 68
+
+/// The FILE_FULL_DIR_INFO records of one GetFileInformationByHandleEx buffer (no "." / ".."), bounds-checked.
+priv fn parse_full_dir(b: [u8], mut out: Listing) {
+    let at: u64 = 0
+    while at + NAME_AT <= b.len() {
+        let next = std.bytes.load_u32_le(b, at).to_u64()
+        let attrs = std.bytes.load_u32_le(b, at + 56)
+        let units = std.bytes.load_u32_le(b, at + 60).to_u64()
+        if at + NAME_AT + units > b.len() { return }
+        units /= 2
+        let entry = Entry {
+            attrs
+            // For a reparse point the EA size field holds its reparse tag (as in WIN32_FIND_DATAW).
+            tag: tag_of(attrs, std.bytes.load_u32_le(b, at + 64))
+            size: std.bytes.load_u64_le(b, at + 40)
+            created: std.bytes.load_u64_le(b, at + 8)
+            written: std.bytes.load_u64_le(b, at + 24)
+            accessed: std.bytes.load_u64_le(b, at + 16)
+        }
+        let start = out.names.len()
+        for i in 0..units { out.names.push(std.bytes.load_u16_le(b, at + NAME_AT + i * 2)) }
+        if units == 0 || is_dot(out.names.view_of()[start..start + units]) { out.names.truncate(start) } else { out.entries.push(Listed { entry, at: start, n: units }) }
+        if next == 0 { return }
+        at += next
+    }
+}
+
+/// Room for one read of a folder's listing.
+priv const LISTING_BYTES: u64 = 65536
+
+/// The entries of a pinned folder, listed through its handle (a path could lead elsewhere by now).
+priv fn read_pinned(h: u64, mut buffer: Vec<u8>) -> Result<Listing, u32> needs { os.Host } {
+    let out = Listing {}
+    let room = buffer.len().to_u32()
+    while os.Clean.query_info(h, FILE_FULL_DIRECTORY_INFO, mut buffer, room) != 0 { parse_full_dir(buffer, mut out) }
+    match os.Kernel.last_error() {
+        // ERROR_FILE_NOT_FOUND (empty), ERROR_NO_MORE_FILES
+        2 | 18 => .Ok(out)
+        e => .Err(e)
+    }
+}
+
+// ------------------------------------------------------------------ deleting
+
+/// 0, or Windows' error. `at` holds the `bytes` of information to set.
+priv fn set_info(h: u64, class: u32, at: u64, bytes: u32) -> u32 needs { os.Host } {
+    if os.Clean.set_info(h, class, os.ptr(at), bytes) != 0 { 0 } else { os.Kernel.last_error() }
+}
+
+/// Marks an exclusively opened file or folder for deletion (it goes when the handle closes). 0, or Windows' error.
+priv fn mark_delete(h: u64, attrs: u32) -> u32 needs { os.Host } {
+    let at = os.alloc(8)
+    defer os.free(at)
+    os.store_u32(at, DISPOSE)
+    let error = set_info(h, FILE_DISPOSITION_INFO_EX, at, 4)
+    // Older file systems (FAT, some network shares) only know the classic form, which refuses read-only files.
+    if error == 1 || error == 50 || error == 87 { mark_delete_classic(h, attrs) } else { error }
+}
+
+priv fn mark_delete_classic(h: u64, attrs: u32) -> u32 needs { os.Host } {
+    let at = os.alloc(8)
+    defer os.free(at)
+    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0
+    if read_only { set_attributes(h, attrs & ~FILE_ATTRIBUTE_READONLY) }
+    os.store_u32(at, 1)
+    let error = set_info(h, FILE_DISPOSITION_INFO, at, 1)
+    if error != 0 && read_only { set_attributes(h, attrs) }
+    error
+}
+
+/// Leaves the times as they are.
+priv fn set_attributes(h: u64, attrs: u32) needs { os.Host } {
+    // FILE_BASIC_INFO: four times, then the attributes.
+    let at = os.alloc(40)
+    defer os.free(at)
+    os.store_u32(at + 32, if attrs == 0 { FILE_ATTRIBUTE_NORMAL } else { attrs })
+    let _ = set_info(h, FILE_BASIC_INFO, at, 40)
+}
+
+/// A pinned folder on the way down.
+priv struct Frame {
+    /// "\\?\" path: for the protection checks and the entries' paths (never opened as a path below the root).
+    path: Vec<u16>
+    /// Its name in the parent folder (empty for the root).
+    name: Vec<u16> = []
+    dir: Pinned
+    list: Listing
+    is_root: bool = false
+    /// Creation and last-write times as listed before we touched anything inside.
+    created: u64 = 0
+    written: u64 = 0
+}
+
+/// Deletes the file `x` of the pinned folder `f` if it is old.
+priv fn delete_file(f: Frame, x: Listed, cutoff: u64, mut t: Tally) needs { os.Host } {
+    // Symlinks, cloud placeholders (deleting those would delete the cloud copy too), dedup files…
+    if x.entry.is_reparse() { t.links += 1; return }
+    if x.entry.newest() >= cutoff { t.recent += 1; return }
+    let name = name_in(f.list, x)
+    if storage.actions.is_protected(lossy(join_wide(f.path, name))) { t.protected += 1; return }
+    // No sharing at all: fails if any app has the file open, which is exactly what we want.
+    match open_in(f.dir.h, name, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0, 0) {
+        .Ok(h) => {
+            delete_open_file(h, f.dir, name, cutoff, mut t)
+            close(h)
+        }
+        .Err(32 | 33) => { t.in_use += 1 }
+        .Err(5) => { t.denied += 1 }
+        .Err(2 | 3) => {}
+        .Err(e) => { if e == ERROR_CANT_RESOLVE_FILENAME { t.redirected += 1 } else { t.failed += 1 } }
+    }
+}
+
+/// Checks again through the handle: the file may have been replaced since it was listed.
+priv fn delete_open_file(h: u64, dir: Pinned, name: [u16], cutoff: u64, mut t: Tally) needs { os.Host } {
+    let .Ok(info) = file_info(h) else { t.failed += 1; return }
+    if info.attributes & (os.FILE_ATTRIBUTE_DIRECTORY | os.FILE_ATTRIBUTE_REPARSE_POINT) != 0 { t.links += 1; return }
+    // And make sure the file we hold really is this entry of the pinned folder, wherever links point now.
+    if !is_entry_of(h, dir, name) { t.redirected += 1; return }
+    let newest = std.num.max(ticks(info.created), std.num.max(ticks(info.written), ticks(info.accessed)))
+    if newest >= cutoff { t.recent += 1; return }
+    match mark_delete(h, info.attributes) {
+        0 => {
+            t.deleted += 1
+            // A hard-linked file keeps its data under its other names.
+            if info.links <= 1 { t.freed += (info.size_high.to_u64() << 32) | info.size_low.to_u64() }
+        }
+        32 | 33 => { t.in_use += 1 }
+        5 => { t.denied += 1 }
+        _ => { t.failed += 1 }
+    }
+}
+
+/// Removes the empty subfolder `name` of the pinned folder `dir` if it hasn't changed for a day. Silently keeps
+/// anything else.
+priv fn remove_dir(dir: Pinned, name: [u16], path: [u16], cutoff: u64, mut t: Tally) needs { os.Host } {
+    if storage.actions.is_protected(lossy(path)) { return }
+    let .Ok(h) = open_in(dir.h, name, DELETE | FILE_READ_ATTRIBUTES, 0, NT_DIRECTORY_FILE | NT_OPEN_FOR_BACKUP_INTENT) else { return }
+    defer close(h)
+    let .Ok(info) = file_info(h) else { return }
+    if info.attributes & (os.FILE_ATTRIBUTE_DIRECTORY | os.FILE_ATTRIBUTE_REPARSE_POINT) != os.FILE_ATTRIBUTE_DIRECTORY { return }
+    if ticks(info.created) >= cutoff { return }
+    if !is_entry_of(h, dir, name) { t.redirected += 1; return }
+    // Fails with "directory not empty" unless it is.
+    if mark_delete(h, info.attributes) == 0 { t.dirs_removed += 1 }
+}
+
+/// A walk through a root's folders: each one on the way down is pinned.
+priv struct Walk { stack: Vec<Frame> = [], scope: Scope, cutoff: u64, buffer: Vec<u8> = [] }
+
+/// Permanently deletes old, unused files beneath `root` (never `root` itself).
+priv fn delete_old(root: str, scope: Scope, cutoff: u64, mut t: Tally) needs { os.Host } {
+    let w = start_walk(root, scope, cutoff, mut t)
+    while step(mut w, mut t) {}
+}
+
+/// Pins and lists the root. A root that is refused, or can't be read, leaves nothing to do.
+priv fn start_walk(root: str, scope: Scope, cutoff: u64, mut t: Tally) -> Walk needs { os.Host } {
+    let w = Walk { scope, cutoff }
+    if storage.actions.unsafe_to_empty(root) { t.refused_roots += 1; return w }
+    let path = storage.actions.long_path(root)
+    match pin_dir(path) {
+        .Ok(h) => {
+            // Without its real path nothing inside could be verified.
+            let .Some(real) = real_path(h) else { t.failed += 1; close(h); return w }
+            w.buffer = Vec.filled(LISTING_BYTES, 0u8)
+            match read_pinned(h, mut w.buffer) {
+                .Ok(list) => { w.stack.push(Frame { path, dir: Pinned { h, real }, list, is_root: true }) }
+                .Err(e) => { if e == os.ERROR_ACCESS_DENIED { t.denied += 1 }; close(h) }
+            }
+        }
+        // A root that is a link may point anywhere: refuse it.
+        .Err(e) => { if e == IS_LINK { t.refused_roots += 1 } else if e == os.ERROR_ACCESS_DENIED { t.denied += 1 } }
+    }
+    w
+}
+
+/// Deals with the next entry. False when there is nothing left (and nothing pinned any more).
+priv fn step(mut w: Walk, mut t: Tally) -> bool needs { os.Host } {
+    let depth = w.stack.len()
+    if depth == 0 { return false }
+    let i = depth - 1
+    let .Some(x) = w.stack[i].list.entries.try_pop() else { leave(mut w, mut t); return true }
+    if x.entry.is_dir() {
+        if x.entry.is_reparse() { t.links += 1 } else if w.scope.recursive && depth <= MAX_DEPTH { enter(mut w, x, mut t) }
+    } else if wants(w.scope, name_in(w.stack[i].list, x)) {
+        delete_file(w.stack[i], x, w.cutoff, mut t)
+    }
+    true
+}
+
+/// Pins and lists the subfolder `x` of the folder the walk is in, which becomes the one it is in.
+priv fn enter(mut w: Walk, x: Listed, mut t: Tally) needs { os.Host } {
+    let i = w.stack.len() - 1
+    let name = name_in(w.stack[i].list, x).to_vec()
+    let error: u32 = 0
+    match pin_child(w.stack[i].dir, name) {
+        .Ok(dir) => {
+            match read_pinned(dir.h, mut w.buffer) {
+                .Ok(list) => {
+                    let path = join_wide(w.stack[i].path, name)
+                    w.stack.push(Frame { path, name, dir, list, created: x.entry.created, written: x.entry.written })
+                    return
+                }
+                .Err(e) => { close(dir.h); error = e }
+            }
+        }
+        .Err(e) => { error = e }
+    }
+    if error == IS_LINK { t.links += 1 }
+    else if error == REDIRECTED || error == ERROR_CANT_RESOLVE_FILENAME { t.redirected += 1 }
+    else if error == os.ERROR_ACCESS_DENIED { t.denied += 1 }
+    else if error == 32 { t.in_use += 1 }
+    else { t.failed += 1 }
+}
+
+/// Goes back up from a folder that is done, and removes it if it is empty and was untouched for a day.
+priv fn leave(mut w: Walk, mut t: Tally) needs { os.Host } {
+    let .Some(done) = w.stack.try_pop() else { return }
+    // Unpin it, so it can be opened exclusively and removed through its parent's pin.
+    close(done.dir.h)
+    if !done.is_root && done.created < w.cutoff && done.written < w.cutoff { remove_dir(w.stack[w.stack.len() - 1].dir, done.name, done.path, w.cutoff, mut t) }
+}

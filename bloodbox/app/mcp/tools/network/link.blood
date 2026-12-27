@@ -1,0 +1,168 @@
+/// This PC's connection: get_network. Port of the first part of src/mcp/tools/network.rs.
+namespace mcp.tools.network
+
+priv fn link(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let hub = cx.back.net
+    let asked = os.now()
+    let v = hub.view()
+    let before = v.overview.updated
+    hub.want(.Overview, 6.0)
+    if a.flag("nearby_wifi") { hub.wifi_scan() }
+    if a.flag("public_ip") && !(v.overview.public_ip is .Known(_)) { hub.fetch_public_ip() }
+    // After a break the first speed reading is an average over it: the second one is about now.
+    let needed: u64 = if within(before, 3.0) { 1 } else { 2 }
+    let polls: u64 = 0
+    let last = before
+    let end = os.now().plus(4.5)
+    loop {
+        hub.sync(mut v)
+        if v.overview.updated != last {
+            last = v.overview.updated
+            polls += 1
+        }
+        if (since(v.overview.pinged, asked) || (polls > 0 && v.overview.primary_adapter() is .None)) && polls >= needed { break }
+        if !pause(cx, end) { break }
+    }
+    hub.sync(mut v)
+    if v.overview.updated is .None { return .Err("${brand.NAME} couldn't read the network adapters in time. Try again in a moment.") }
+    let ov = v.overview
+    let j: mcp.json.Json = if ov.primary_adapter() is .Some(p) { connected(ov, p) } else {
+        .Obj([("connected", .Bool(false)), ("note", .Str("No adapter has a network connection right now."))])
+    }
+    if a.flag("all_adapters") { add_wifi(mut j, ov); j.set("adapters", .Arr([adapter(x) for x in ov.adapters if x.kind != .Loopback])) } else {
+        let others = [other(ov.adapters[i]) for i in netui.overview.other_adapters(ov)]
+        if !others.is_empty() { j.set("other_active_adapters", .Arr(move others)) }
+        add_wifi(mut j, ov)
+    }
+    if a.flag("nearby_wifi") {
+        let near = nearby(cx, asked)
+        j.set("nearby_wifi", move near)
+    }
+    if a.flag("public_ip") { j.set("public_ip", .Str(public_ip(cx))) }
+    mcp.tool.ok(move j)
+}
+
+/// A reading that is at most `secs` old.
+priv fn within(at: Option<os.Instant>, secs: f64) -> bool needs { os.Host } { if at is .Some(t) { t.elapsed() <= secs } else { false } }
+
+/// A reading made after the question.
+priv fn since(at: Option<os.Instant>, asked: os.Instant) -> bool { if at is .Some(t) { t >= asked } else { false } }
+
+/// A turn of a wait that counts readings (`Ctx.wait` for loops that keep something between turns): false when the time
+/// is up or nobody waits for the answer any more.
+priv fn pause(cx: mcp.Ctx, end: os.Instant) -> bool needs { os.Host } {
+    if os.now() >= end || cx.gone() { return false }
+    os.sleep_ms(40)
+    true
+}
+
+priv fn other(o: net.Adapter) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([("name", .Str(o.name.clone())), ("kind", .Str(dash(o.kind.label())))])
+    if o.first_ipv4() is .Some(x) { j.set("ip", .Str(x.0.text())) }
+    j
+}
+
+/// The Wi‑Fi adapter, if there is one.
+priv fn add_wifi(mut j: mcp.json.Json, ov: net.Overview) {
+    let .Some(w) = ov.wifi else { return }
+    let r: mcp.json.Json = .Obj([("connected", .Bool(w.connected))])
+    if w.connected {
+        let (word, _) = netui.overview.quality_label(w.signal)
+        r = r.with_some("network", w.ssid).with("signal_percent", w.signal.json()).with("signal", .Str(word)).with_some("signal_dbm", w.rssi)
+        r = r.with_some("channel", w.channel).with_some("band_ghz", w.band_ghz).with("standard", .Str(dash(w.phy))).with("security", .Str(dash(w.security)))
+        r = r.with_some("receive_mbps", w.rx_mbps).with_some("send_mbps", w.tx_mbps)
+    }
+    if w.note is .Some(n) { r.set("note", .Str(dash(n))) }
+    j.set("wifi", move r)
+}
+
+priv fn connected(ov: net.Overview, p: net.Adapter) -> mcp.json.Json needs { os.Host } {
+    let times = mcp.json.obj()
+    set_ms(mut times, "router_ms", ov.gateway_ms)
+    set_ms(mut times, "dns_server_ms", ov.dns_ms)
+    set_ms(mut times, "internet_ms", ov.internet_ms)
+    let past: [f32] = ov.internet_hist
+    if netui.overview.loss_jitter(past[past.len().saturating_sub(ov.ping_run)..]) is .Some((lost, jitter)) {
+        times.set("internet_lost_percent", mcp.json.round(lost.to_f64(), 0))
+        times.set("internet_jitter_ms", mcp.json.round(jitter.to_f64(), 1))
+    }
+    if ov.pinged is .Some(_) && ov.internet_ms is .None {
+        times.set("note", .Str("The internet didn't answer the last ping. Some networks block pings; repeated failures mean it is down."))
+    }
+    let router = mcp.json.obj()
+    if p.gateway_v4() is .Some(g) { router.set("ip", .Str(g.text())) }
+    router = router.with_some("maker", ov.gateway_vendor).with_some("mac", mac_text(ov.gateway_mac))
+    .Obj([
+        ("connected", .Bool(true)), ("network", .Str(netui.overview.network_name(ov, p))), ("computer_name", .Str(ov.hostname.clone()))
+        ("connection", adapter(p)), ("router", move router), ("response_times", move times)
+    ])
+}
+
+priv fn adapter(a: net.Adapter) -> mcp.json.Json needs { os.Host } {
+    let j: mcp.json.Json = .Obj([
+        ("name", .Str(a.name.clone())), ("kind", .Str(dash(a.kind.label()))), ("up", .Bool(a.up)), ("hardware", .Str(netui.overview.clean_description(a.description)))
+    ])
+    if !a.up { return j.with_some("mac", mac_text(a.mac)) }
+    j.set("down_mb_per_s", mcp.tools.mb_per_s(a.rx_ps))
+    j.set("up_mb_per_s", mcp.tools.mb_per_s(a.tx_ps))
+    let speed = netui.overview.link_speed(a)
+    if !speed.is_empty() { j.set("link_speed", .Str(speed.replace("↓", "down").replace("↑", "up").replace("  ", " "))) }
+    j.set("ipv4", .Arr([.Str("${x.0}/${x.1}") for x in a.ipv4]))
+    if netui.overview.global_v6(a) is .Some(ip) { j.set("ipv6", .Str(ip.text())) }
+    if !a.gateways.is_empty() { j.set("gateway", texts(a.gateways)) }
+    if !a.dns.is_empty() { j.set("dns", texts(a.dns)) }
+    j.set("address_from", .Str(if a.dhcp { "DHCP" } else { "set by hand" }))
+    if a.lease_expires is .Some(t) { j.set("lease_ends", .Str(when(t))) }
+    j = j.with_some("mac", mac_text(a.mac)).with("received_gb", mcp.tools.gb(a.rx_bytes)).with("sent_gb", mcp.tools.gb(a.tx_bytes))
+    if a.mtu > 0 { j.set("mtu", a.mtu.json()) }
+    j
+}
+
+priv fn texts(list: Vec<std.sys.IpAddr>) -> mcp.json.Json { .Arr([.Str(ip.text()) for ip in list]) }
+
+/// "Dec 20, 6:12 AM · in 20 h", as the Overview page writes it.
+priv fn when(unix: u64) -> str needs { os.Host } {
+    let now = os.unix_now()
+    // Windows writes "for ever" as a time so far away that it may have no date.
+    if unix > now && unix - now > 400 * 86_400 { return "Never" }
+    netui.overview.when_at(unix, now, win.format_start(unix))
+}
+
+priv fn nearby(cx: mcp.Ctx, asked: os.Instant) -> mcp.json.Json needs { os.Host } {
+    cx.progress(1.0, .None, "Scanning for Wi-Fi networks")
+    let v = net.NetView {}
+    let done = cx.wait(10.0) {
+        cx.back.net.sync(mut v)
+        if !v.wifi.scanning && since(v.wifi.at, asked) { Option.Some(true) } else { .None }
+    }
+    if done is .None { return .Str("The Wi-Fi scan didn't finish in time.") }
+    if v.wifi.error is .Some(e) { return .Str("${dash(e)} open_in_windows can show the Location settings if that is the reason.") }
+    // The strongest first; of equals, as Windows lists them.
+    let order: Vec<u64> = [i for i in 0..v.wifi.networks.len()]
+    order.sort_by { (x: u64, y: u64) -> Ordering => v.wifi.networks[y].rssi.cmp(v.wifi.networks[x].rssi).then(x.cmp(y)) }
+    order.truncate(60)
+    .Arr([wifi_row(v.wifi.networks[i]) for i in order])
+}
+
+priv fn wifi_row(n: net.WifiNetwork) -> mcp.json.Json {
+    let j: mcp.json.Json = .Obj([
+        ("network", .Str(if n.ssid.is_empty() { "(hidden)" } else { n.ssid.clone() })), ("signal_percent", n.signal.json()), ("signal_dbm", n.rssi.json()), ("channel", n.channel.json())
+    ])
+    if n.band_ghz > 0.0 { j.set("band_ghz", n.band_ghz.json()) }
+    j.set("security", .Str(dash(n.security)))
+    if n.connected { j.set("connected", .Bool(true)) }
+    j
+}
+
+priv fn public_ip(cx: mcp.Ctx) -> str needs { os.Host } {
+    let v = net.NetView {}
+    let got: Option<str> = cx.wait(10.0) {
+        cx.back.net.sync(mut v)
+        match v.overview.public_ip {
+            .Known(ip) => Option.Some(ip.text())
+            .Failed(e) => .Some("Couldn't look it up: $e")
+            _ => .None
+        }
+    }
+    got ?? "The service didn't answer in time."
+}

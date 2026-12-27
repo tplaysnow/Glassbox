@@ -1,0 +1,212 @@
+/// The work itself, on a thread of its own: looking how the apps are set up, setting them up, and undoing it. Port
+/// of `src/mcp/connect/work.rs`. (`work/run.blood` starts Claude Code's own command.)
+namespace mcp.connect.work
+
+/// A program that wasn't found is looked for again after this many seconds: PATH can be long.
+priv const SEARCH_AGAIN: f64 = 20.0
+/// A file that makes no sense and is older than this isn't being written right now: it is broken.
+priv const SETTLED: f64 = 10.0
+
+/// How long a file is and when it was written; None if it isn't there.
+@derive(Copy, Eq)
+priv struct Stamp { len: u64, written: i64 }
+
+/// What a settings file says about us, and its stamp when it was read.
+priv struct Known { file: str, stamp: Option<Stamp>, seen: mcp.connect.apps.Seen }
+
+/// Where a program is, and when it was looked for.
+priv struct Program { name: str, path: Option<str>, at: os.Instant }
+
+/// What connecting an app has come to.
+@derive(Copy, Eq, Show)
+pub enum Done {
+    Ready
+    /// The app asks the user first.
+    Asks
+}
+
+pub struct Worker {
+    pub places: mcp.connect.apps.Places
+    priv files: Vec<Known> = []
+    priv programs: Vec<Program> = []
+    /// Files read so far (tests).
+    pub reads: u64 = 0
+}
+
+pub fn Worker.new(move places: mcp.connect.apps.Places) -> Worker { Worker { places: move places } }
+
+/// The apps on this PC (their places in `APPS`) and what their settings say. Only reads what has changed since
+/// the last time.
+pub fn Worker.look(mut w: Worker) -> Vec<(u64, mcp.connect.Link)> needs { os.Host } {
+    let out: Vec<(u64, mcp.connect.Link)> = []
+    for i in 0..mcp.connect.apps.APPS.len() {
+        let .Some(spots) = w.spots(mcp.connect.apps.APPS[i]) else { continue }
+        let link: mcp.connect.Link = .Off
+        for s in spots {
+            let seen = w.seen(s)
+            link = w.link(seen)
+            // The first entry that is ours says it.
+            if !(link is .Off) { break }
+        }
+        out.push((i, link))
+    }
+    out
+}
+
+/// Off: the entry has nothing to do with us, or there is none.
+priv fn Worker.link(w: Worker, seen: mcp.connect.apps.Seen) -> mcp.connect.Link needs { os.Host } {
+    let works = match seen {
+        .Program(p) => is_there(w.places, p)
+        .Port(p) => p == mcp.PORT || (mcp.Prefs.load() is .Some(x) && x.port == p)
+        .Nothing | .Other => return .Off
+    }
+    if works { .On } else { .Moved }
+}
+
+priv fn Worker.seen(mut w: Worker, spot: mcp.connect.apps.Spot) -> mcp.connect.apps.Seen needs { os.Host } {
+    let stamp: Option<Stamp> = .None
+    if mcp.connect.file.meta(spot.file, true) is .Ok(m) { stamp = .Some(Stamp { len: m.len, written: m.written }) }
+    let at = w.files.len()
+    for i in 0..w.files.len() { if w.files[i].file == spot.file { at = i } }
+    let known = at < w.files.len()
+    if known && w.files[at].stamp == stamp { return w.files[at].seen.clone() }
+    if !known { mcp.connect.file.sweep(spot.file) }
+    w.reads += 1
+    let seen: mcp.connect.apps.Seen = .Nothing
+    match what_it_says(spot) {
+        .Ok(now) => seen = now
+        // Its app may be writing it just now: until it makes sense again, it says what it said before.
+        .Err(e) => {
+            let old = stamp is .Some(s) && mcp.connect.file.age(s.written) > SETTLED
+            if !old || !(e is .Broken || e is .Shape || e is .Unreadable) { return if known { w.files[at].seen.clone() } else { .Nothing } }
+        }
+    }
+    let new = Known { file: spot.file.clone(), stamp, seen: seen.clone() }
+    if known { w.files[at] = new } else { w.files.push(new) }
+    seen
+}
+
+priv fn what_it_says(spot: mcp.connect.apps.Spot) -> Result<mcp.connect.apps.Seen, mcp.connect.Fail> needs { os.Host } {
+    match mcp.connect.file.read(spot.file) {
+        .Ok(t) => try spot.seen(t ?? "")
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn Worker.spots(mut w: Worker, app: mcp.connect.apps.App) -> Option<Vec<mcp.connect.apps.Spot>> needs { os.Host } {
+    let programs = std.mem.take(mut w.programs)
+    let out = mcp.connect.apps.spots(app, w.places) { name => find(w.places, mut programs, name) }
+    w.programs = programs
+    out
+}
+
+/// Makes `app` use this program.
+pub fn Worker.connect(mut w: Worker, app: mcp.connect.apps.App) -> Result<Done, mcp.connect.Fail> needs { os.Host } { try w.connecting(app) }
+
+priv fn Worker.connecting(mut w: Worker, app: mcp.connect.apps.App) -> Done needs { os.Host } fails { mcp.connect.Fail } {
+    let .Some(spots) = w.spots(app) else { fail .Gone }
+    let .Some(exe) = w.places.exe.clone() else { fail .Path }
+    if !mcp.connect.file.is_file(exe) { fail .Moved }
+    if spots.is_empty() { fail .Gone }
+    if app.by is .Command { return w.claude_code(app, spots[0], .Some(exe))? }
+    // Where there is an entry already, that one is put right.
+    let found = false
+    for s in spots {
+        match s.seen(text_of(s)?)? {
+            .Other => fail .Taken
+            .Nothing => {}
+            _ => {
+                into(mcp.connect.file.change(s.file) { text => try s.with(text, app, exe) })?
+                found = true
+            }
+        }
+    }
+    if found { return .Ready }
+    if app.by is .Link {
+        let url = mcp.connect.apps.install_link(exe)
+        // Windows cuts longer ones off.
+        if url.len() > 2000 { fail .Path }
+        if !w.places.open(url) { fail .NoLink }
+        return .Asks
+    }
+    into(mcp.connect.file.change(spots[0].file) { text => try spots[0].with(text, app, exe) })?
+    .Ready
+}
+
+/// Makes `app` forget us.
+pub fn Worker.disconnect(mut w: Worker, app: mcp.connect.apps.App) -> Result<Done, mcp.connect.Fail> needs { os.Host } { try w.disconnecting(app) }
+
+priv fn Worker.disconnecting(mut w: Worker, app: mcp.connect.apps.App) -> Done needs { os.Host } fails { mcp.connect.Fail } {
+    let .Some(spots) = w.spots(app) else { fail .Gone }
+    for s in spots {
+        if app.by is .Command {
+            let _ = w.claude_code(app, s, .None)?
+        } else {
+            into(mcp.connect.file.change(s.file) { text => try s.without(text) })?
+        }
+    }
+    .Ready
+}
+
+/// The text of a settings file, "" if there is none.
+priv fn text_of(spot: mcp.connect.apps.Spot) -> str needs { os.Host } fails { mcp.connect.Fail } {
+    into(mcp.connect.file.patiently() { mcp.connect.file.read(spot.file) })? ?? ""
+}
+
+/// A result as a failure to pass on with `?`.
+priv fn into<T>(move r: Result<T, mcp.connect.Fail>) -> T fails { mcp.connect.Fail } { match move r { .Ok(v) => v, .Err(e) => fail e } }
+
+/// Claude Code changes its file itself. It keeps much more in there than settings, and writes to it all the
+/// time. Whether that worked is read from the file.
+priv fn Worker.claude_code(mut w: Worker, app: mcp.connect.apps.App, spot: mcp.connect.apps.Spot, exe: Option<str>) -> Done needs { os.Host } fails { mcp.connect.Fail } {
+    let .Some(claude) = find(w.places, mut w.programs, "claude") else { fail .Gone }
+    let text = text_of(spot)?
+    // Given a file it can't read, Claude Code starts with a new one. So better not to start it.
+    if !mcp.connect.text.blank(text) { mcp.connect.jsonc.check(text)? }
+    let there = spot.has(text)?
+    let taken = there && spot.seen(text)? is .Other
+    let remove = mcp.connect.apps.claude_remove()
+    let .Some(exe) = exe else {
+        if there && !taken {
+            run(claude, remove, w.places)?
+            if spot.has(text_of(spot)?)? { fail .Refused }
+        }
+        return .Ready
+    }
+    if taken { fail .Taken }
+    if spot.with(text, app, exe)? is .None { return .Ready }
+    // It doesn't replace an entry.
+    if there {
+        run(claude, remove, w.places)?
+        if spot.has(text_of(spot)?)? { fail .Refused }
+    }
+    run(claude, mcp.connect.apps.claude_add(exe), w.places)?
+    let seen = spot.seen(text_of(spot)?)?
+    if seen is .Program(p) && is_there(w.places, p) { return .Ready }
+    if seen is .Nothing { fail .Refused }
+    // Whatever it has made of the path, it leads nowhere.
+    run(claude, remove, w.places)?
+    fail .Path
+}
+
+/// Is the program an entry names still where it says? Any Bloodbox.exe will do: it only passes messages on.
+priv fn is_there(places: mcp.connect.apps.Places, program: str) -> bool needs { os.Host } {
+    if mcp.connect.apps.is_full(program) { return mcp.connect.file.is_file(program) }
+    // The app has to look for it too. What it makes of a variable in the path, nobody knows but the app.
+    program.contains("%") || program.contains("$") || program.contains("~") || places.program(program) is .Some(_)
+}
+
+priv fn find(places: mcp.connect.apps.Places, mut programs: Vec<Program>, name: str) -> Option<str> needs { os.Host } {
+    let at = programs.len()
+    for i in 0..programs.len() {
+        if programs[i].name == name {
+            at = i
+            let fresh = if programs[i].path is .Some(p) { mcp.connect.file.is_file(p) } else { programs[i].at.elapsed() < SEARCH_AGAIN }
+            if fresh { return programs[i].path.clone() }
+        }
+    }
+    let path = places.program(name)
+    let new = Program { name: name.clone(), path: path.clone(), at: os.now() }
+    if at < programs.len() { programs[at] = new } else { programs.push(new) }
+    path
+}

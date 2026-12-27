@@ -1,0 +1,146 @@
+/// What the window itself draws: backdrop, title bar, messages at the bottom, and the edges to resize it by.
+namespace shell
+
+/// Top-level tabs in the title bar.
+@derive(Copy, Eq, Show)
+pub enum Tab { Processes, Network, Storage, Gpu, Ai }
+
+priv const TABS: [Tab; 5] = [.Processes, .Network, .Storage, .Gpu, .Ai]
+priv const TAB_LABELS: [str; 5] = ["Processes", "Network", "Storage", "GPU", "AI"]
+/// Their widths in proportion: a long word gets more room than a short one (and "AI" some for its badge).
+priv const TAB_SHARES: [f32; 5] = [1.22, 1.06, 1.02, 0.82, 0.88]
+
+/// Height of the title bar.
+priv const TITLE_H: f32 = 48.0
+
+/// Refresh speeds in ms; 0 = paused.
+priv const SPEEDS: [u32; 4] = [500, 1000, 2000, 0]
+
+/// The title bar's tab control: 60 to 95 px a tab, centered in the bar but kept between the title (`free_l`) and the
+/// controls on the right (`free_r`).
+priv fn tabs_rect(bar: gui.Rect, free_l: f32, free_r: f32) -> gui.Rect {
+    let w = std.f32.max(std.f32.min(474.0, free_r - free_l), 300.0)
+    let least = free_l + w / 2.0
+    let cx = std.f32.clamp(bar.center().x, least, std.f32.max(free_r - w / 2.0, least))
+    gui.rect_around(gui.pos2(cx, bar.center().y), w, 30.0)
+}
+
+/// A tint that the transparency slider `t` turns from nearly opaque into almost pure glass.
+priv fn tint_alpha(clear: f32, t: f32) -> u8 { std.f32.clamp(std.f32.round(250.0 + (clear - 250.0) * t), 0.0, 255.0).to_u8() }
+
+priv fn paint_backdrop(mut ui: gui.Ui, s: Settings, r: gui.Rect, maximized: bool) {
+    let (top, bottom) = (tint_alpha(6.0, s.transparency), tint_alpha(20.0, s.transparency))
+    ui.begin_mesh()
+    ui.vertex(r.left_top(), gui.rgba(20, 26, 48, top))
+    ui.vertex(r.right_top(), gui.rgba(26, 20, 46, top))
+    ui.vertex(r.left_bottom(), gui.rgba(14, 18, 32, bottom))
+    ui.vertex(r.right_bottom(), gui.rgba(28, 16, 40, bottom))
+    ui.triangle(0, 1, 2)
+    ui.triangle(1, 3, 2)
+    ui.end_mesh()
+    let (w, h) = (r.width(), r.height())
+    let amb = s.ambient
+    if amb > 0.01 {
+        glass.blob(mut ui, gui.pos2(r.left() + w * 0.16, r.top() + h * 0.18), w * 0.42, glass.boost(glass.rgba(glass.BLUE, 40), amb))
+        glass.blob(mut ui, gui.pos2(r.right() - w * 0.10, r.bottom() - h * 0.12), w * 0.45, glass.boost(glass.rgba(glass.PURPLE, 34), amb))
+        glass.blob(mut ui, gui.pos2(r.left() + w * 0.62, r.top() + h * 0.02), w * 0.26, glass.boost(glass.rgba(glass.TEAL, 24), amb))
+        glass.blob(mut ui, gui.pos2(r.left() + w * 0.05, r.bottom() - h * 0.05), w * 0.22, glass.boost(glass.rgba(glass.PINK, 16), amb))
+    }
+    if !maximized { glass.rim(mut ui, r, 8.0, 0.55) }
+}
+
+fn App.title_bar(mut a: App, rect: gui.Rect, maximized: bool) needs { os.Host, desk.All } {
+    let drag = a.ui.interact(rect, gui.id("titlebar"), .ClickDrag)
+    if drag.drag_started && a.ui.pointer.button_down(.Primary) { a.ui.command(.StartDrag) }
+    if drag.double_clicked { a.ui.command(.Maximize(!maximized)) }
+    if glass.traffic_lights(mut a.ui, gui.pos2(rect.left() + 20.0, rect.center().y)) is .Some(action) {
+        a.ui.command(match action { .Close => .Close, .Minimize => .Minimize, .Zoom => .Maximize(!maximized) })
+    }
+    let tr = a.ui.text(gui.pos2(rect.left() + 92.0, rect.center().y - 1.0), .LeftCenter, a.title, gui.font_sb(13.5), glass.TEXT)
+    let title_right = tr.right()
+    if a.procs.snap is .Some(s) && rect.width() >= 900.0 {
+        title_right = a.ui.text(gui.pos2(tr.right() + 10.0, tr.center().y + 0.5), .LeftCenter, "up ${fmt.duration(s.uptime)}", gui.font(11.5), glass.text3()).right()
+    }
+    // Top-level tabs, centered like a macOS toolbar, but never over the title or the controls on the right (settings
+    // button + speed control end 260 px from the right edge).
+    let (free_l, free_r) = (title_right + 16.0, rect.right() - 16.0 - 260.0 - 12.0)
+    let tabs = tabs_rect(rect, free_l, free_r)
+    let t = TABS.find_index({ x => x == a.tab }) ?? 0
+    if glass.segmented_by(mut a.ui, gui.id("main-tab"), tabs, TAB_LABELS, TAB_SHARES, mut t) { a.tab = TABS[t] }
+    a.ai_dot(tabs)
+    let seg = gui.rect_at(gui.pos2(rect.right() - 16.0 - 200.0, rect.center().y - 14.0), 200.0, 28.0)
+    // Appearance settings button.
+    let gr = gui.rect_around(gui.pos2(seg.left() - 12.0 - 16.0, rect.center().y), 32.0, 28.0)
+    let resp = a.ui.interact(gr, gui.id("settings-btn"), .Click)
+    let hot: f32 = if a.settings_open { 0.9 } else if resp.hovered { 0.5 } else { 0.0 }
+    if a.settings_open { glass.glow(mut a.ui, gr, 14.0, glass.rgba(glass.BLUE, 70), 14.0) }
+    glass.capsule(mut a.ui, gr, hot, if a.settings_open { .Some((glass.BLUE, 0.28)) } else { .None })
+    glass.sliders_glyph(mut a.ui, gr.center(), if a.settings_open || resp.hovered { glass.TEXT } else { glass.text2() })
+    if resp.hovered { a.ui.set_cursor(.PointingHand) }
+    if resp.clicked { a.settings_open = !a.settings_open }
+    a.settings_btn = gr
+    let s = a.speed
+    if glass.segmented(mut a.ui, gui.id("speed"), seg, ["0.5s", "1s", "2s", "||"], mut s) { a.set_speed(s) }
+}
+
+/// Refresh speed number `i` of `SPEEDS`.
+fn App.set_speed(mut a: App, i: u64) needs { os.Host, desk.All } {
+    a.speed = i
+    a.procs.set_speed(SPEEDS[i])
+    a.notify(match i { 0 => "Updating every 0.5 seconds", 1 => "Updating every second", 2 => "Updating every 2 seconds", _ => "Paused. Values are frozen." }, false)
+}
+
+/// A message at the bottom of the window.
+priv struct Toast { text: str, error: bool, at: os.Instant }
+
+fn App.notify(mut a: App, text: str, error: bool) needs { os.Host } { a.toast = .Some(Toast { text: text.clone(), error, at: os.now() }) }
+
+/// `v` times `k`, as a byte.
+priv fn part(v: f32, k: f32) -> u8 { (v * k).to_u8() }
+
+/// Draws the message. False when its time is over.
+priv fn paint_toast(mut ui: gui.Ui, t: Toast, full: gui.Rect, now: os.Instant) -> bool {
+    let age = secs_between(t.at, now)
+    let life: f32 = if t.error { 4.5 } else { 2.6 }
+    if age > life { return false }
+    let fade = std.f32.min(age / 0.18, 1.0) * std.f32.min((life - age) / 0.35, 1.0)
+    let left = 1.0 - std.f32.min(age / 0.25, 1.0)
+    let rise = left * left * 14.0
+    let g = ui.line_of(t.text, gui.font_sb(13.0), glass.TEXT)
+    let r = gui.rect_around(gui.pos2(full.center().x, full.bottom() - 46.0 + rise), g.size().x + 44.0, 38.0)
+    let tint = if t.error { glass.RED } else { glass.BLUE }
+    glass.glow(mut ui, r, 19.0, glass.rgba(tint, part(60.0, fade)), 22.0)
+    glass.shadow(mut ui, r, 19.0, 24, 6, part(90.0, fade))
+    glass.gradient_rrect(mut ui, r, 19.0, gui.rgba(44, 44, 60, part(215.0, fade)), gui.rgba(26, 26, 38, part(225.0, fade)))
+    glass.gradient_rrect(mut ui, r, 19.0, glass.rgba(tint, part(60.0, fade)), glass.rgba(tint, part(20.0, fade)))
+    glass.lens_band(mut ui, r, 19.0, 7.0, 1.2 * fade, .Some((tint, 0.3)))
+    glass.rim_tinted(mut ui, r, 19.0, 1.2 * fade, .Some((tint, 0.25)))
+    let dot = gui.pos2(r.left() + 20.0, r.center().y)
+    glass.glow(mut ui, gui.rect_around(dot, 8.0, 8.0), 4.0, glass.rgba(tint, part(170.0, fade)), 10.0)
+    ui.disc(dot, 3.5, glass.rgba(tint, part(255.0, fade)))
+    ui.galley(gui.pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0), g)
+    ui.request_repaint_after(0.030)
+    true
+}
+
+/// The window has no frame of Windows' own: its edges and corners are ours.
+priv fn resize_handles(mut ui: gui.Ui, r: gui.Rect) {
+    let m: f32 = 6.0
+    let c: f32 = 14.0
+    let zones: [(gui.Rect, gui.Edge, gui.Cursor); 8] = [
+        (gui.ltrb(r.left() + c, r.top(), r.right() - c, r.top() + m), .North, .ResizeVertical)
+        (gui.ltrb(r.left() + c, r.bottom() - m, r.right() - c, r.bottom()), .South, .ResizeVertical)
+        (gui.ltrb(r.left(), r.top() + c, r.left() + m, r.bottom() - c), .West, .ResizeHorizontal)
+        (gui.ltrb(r.right() - m, r.top() + c, r.right(), r.bottom() - c), .East, .ResizeHorizontal)
+        (gui.rect(r.left_top(), r.left_top().add(c, c)), .NorthWest, .ResizeNwSe)
+        (gui.rect(r.right_top().add(-c, 0.0), r.right_top().add(0.0, c)), .NorthEast, .ResizeNeSw)
+        (gui.rect(r.left_bottom().add(0.0, -c), r.left_bottom().add(c, 0.0)), .SouthWest, .ResizeNeSw)
+        (gui.rect(r.right_bottom().add(-c, -c), r.right_bottom()), .SouthEast, .ResizeNwSe)
+    ]
+    for i in 0..8u64 {
+        let (zone, edge, cursor) = zones[i]
+        let resp = ui.interact(zone, gui.id("resize").with_n(i), .Drag)
+        if resp.hovered || resp.dragged { ui.set_cursor(cursor) }
+        if resp.drag_started { ui.command(.StartResize(edge)) }
+    }
+}

@@ -1,0 +1,22 @@
+namespace gpu
+
+test "names and memory a person cares about" {
+    let g = Gpu { key: 1, name: "NVIDIA GeForce RTX 3090", vendor: .Nvidia, kind: .Discrete, dedicated_used: .Some(3), dedicated_total: .Some(24), shared_used: .Some(1), shared_total: .Some(16) }
+    assert g.short_name() == "RTX 3090" && g.main_memory() == (.Some(3), .Some(24))
+    let i = Gpu { key: 2, name: "Intel(R) UHD Graphics 770", vendor: .Intel, kind: .Integrated, dedicated_total: .Some(128), shared_used: .Some(1), shared_total: .Some(16) }
+    assert i.short_name() == "UHD Graphics 770" && i.main_memory() == (.Some(1), .Some(16))
+    assert Vendor.from_pci_id(0x1002).label() == "AMD" && Vendor.from_pci_id(7) is .Other
+}
+
+test "the demo data is complete" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let v = demo_view(1.5, "", os.now())
+        assert v.gpus.len() == 2 && v.procs.len() == 5
+        for g in v.gpus {
+            assert g.util_hist.len() == HIST && g.mem_hist.len() == HIST && g.temp_hist.len() == HIST && g.power_hist.len() == HIST
+            for e in g.engines { assert e.hist.len() == HIST && e.util >= 0.0 && e.util <= 100.0 }
+        }
+        let .Some(p) = v.primary() else { assert false; return }
+        assert p.key == 0xD1C6 && v.gpu(0xE2A0) is .Some(_) && v.gpu(1) is .None
+    } }
+}

@@ -1,0 +1,74 @@
+/// Memory whose address Windows keeps or fills, which Blood's own buffers can't promise.
+///
+/// Reads and writes go through the C runtime's copy, so they need `os.Host` and nothing more, also on
+/// worker threads (which can't hold `std.Unsafe`). Nothing checks an address: it must be one that
+/// `os.alloc` or Windows gave, inside its bounds.
+namespace os
+
+/// `bytes` of zeroed memory at a fixed address. Give it back with `os.free`.
+pub fn alloc(bytes: u64) -> u64 needs { Kernel } { Kernel.heap_alloc(Kernel.process_heap(), 8, std.ffi.CSize.from_u64(bytes)) }
+
+pub fn free(at: u64) needs { Kernel } { if at != 0 { let _ = Kernel.heap_free(Kernel.process_heap(), 0, at) } }
+
+priv fn eight(at: u64, n: u64) -> [u8; 8] needs { Kernel } {
+    assert at != 0
+    let b: [u8; 8] = [0; 8]
+    let _ = Kernel.copy_out(mut b, ptr(at), std.ffi.CSize.from_u64(n))
+    b
+}
+
+pub fn load_u8(at: u64) -> u8 needs { Kernel } { eight(at, 1)[0] }
+pub fn load_u16(at: u64) -> u16 needs { Kernel } { std.bytes.load_u16_le(eight(at, 2), 0) }
+pub fn load_u32(at: u64) -> u32 needs { Kernel } { std.bytes.load_u32_le(eight(at, 4), 0) }
+pub fn load_u64(at: u64) -> u64 needs { Kernel } { std.bytes.load_u64_le(eight(at, 8), 0) }
+pub fn load_i32(at: u64) -> i32 needs { Kernel } { load_u32(at).to_i32() }
+pub fn load_i64(at: u64) -> i64 needs { Kernel } { load_u64(at).to_i64() }
+pub fn load_f32(at: u64) -> f32 needs { Kernel } { std.f32.from_bits(load_u32(at)) }
+pub fn load_f64(at: u64) -> f64 needs { Kernel } { std.f64.from_bits(load_u64(at)) }
+
+pub fn store_u16(at: u64, v: u16) needs { Kernel } { put_word(at, v.to_u64(), 2) }
+pub fn store_u32(at: u64, v: u32) needs { Kernel } { put_word(at, v.to_u64(), 4) }
+pub fn store_u64(at: u64, v: u64) needs { Kernel } { put_word(at, v, 8) }
+
+priv fn put_word(at: u64, v: u64, n: u64) needs { Kernel } {
+    let b: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, v)
+    put_bytes(at, b[0..n])
+}
+
+/// A copy of the `n` bytes at address `at`, to parse with `std.bytes.load_u32_le` and friends.
+pub fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Kernel } {
+    if at == 0 || n == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Kernel.copy_out(mut out, ptr(at), std.ffi.CSize.from_u64(n))
+    out
+}
+
+/// Writes `bytes` at address `at`.
+pub fn put_bytes(at: u64, bytes: [u8]) needs { Kernel } {
+    assert at != 0
+    if bytes.len() > 0 { let _ = Kernel.copy_in(ptr(at), bytes, std.ffi.CSize.from_u64(bytes.len())) }
+}
+
+/// The NUL-terminated UTF-16 text at address `at`, or "" for `NULL`.
+pub fn wide_at(at: u64) -> str needs { Kernel } {
+    if at == 0 { return "" }
+    wide_n_at(at, Kernel.wide_len(ptr(at)).to_u64())
+}
+
+/// The `units` UTF-16 units at address `at` as text, up to the first NUL.
+pub fn wide_n_at(at: u64, units: u64) -> str needs { Kernel } {
+    if at == 0 || units == 0 { return "" }
+    let out: Vec<u16> = Vec.filled(units, 0u16)
+    let _ = Kernel.copy_out_wide(mut out, ptr(at), std.ffi.CSize.from_u64(units * 2))
+    from_wide(out)
+}
+
+/// A NUL-terminated UTF-16 copy of `s` at a fixed address, for structs that hold a pointer to text.
+/// Give it back with `os.free`.
+pub fn pin_wide(s: str) -> u64 needs { Kernel } {
+    let units = wide(s)
+    let at = alloc(units.len() * 2)
+    let _ = Kernel.copy_in_wide(ptr(at), units, std.ffi.CSize.from_u64(units.len() * 2))
+    at
+}

@@ -1,0 +1,333 @@
+/// Drive and file actions: open, properties, optimize, format dialog, rename, eject, Recycle Bin. Port of
+/// `src/storage/actions.rs`.
+///
+/// Everything here is defensive: paths are normalized before any protection check, every handle is closed, "insert a
+/// disk" boxes are suppressed while probing drives, and nothing ever deletes permanently except `empty_recycle_bin`
+/// (which the window confirms first).
+///
+/// This file: small shared helpers, and opening Windows' own windows. `protect.blood`: which paths are never touched.
+/// `drives.blood`: format, rename, eject. `bin.blood`: the Recycle Bin.
+namespace storage.actions
+
+priv const ERROR_CANCELLED: u32 = 1223
+
+// ------------------------------------------------------------------ paths
+
+/// `s` without white space around it, by Unicode's definition (std's `trim` knows ASCII's only).
+pub fn trimmed(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while space_at(s, from) > 0 { from += space_at(s, from) }
+    loop {
+        // A white space character is 1, 2 or 3 bytes long.
+        let n: u64 = 0
+        for k in 1..4u64 { if to >= from + k && space_at(s, to - k) == k { n = k } }
+        if n == 0 { break }
+        to -= n
+    }
+    s[from..to].clone()
+}
+
+/// How many bytes the white space character at byte `i` takes; 0 if there is none.
+priv fn space_at(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let a = s.byte(i)
+    if a == ' ' || (a >= 9 && a <= 13) { return 1 }
+    if a < 0xC2 || i + 1 >= s.len() { return 0 }
+    let b = s.byte(i + 1)
+    // U+0085, U+00A0
+    if a == 0xC2 { return if b == 0x85 || b == 0xA0 { 2 } else { 0 } }
+    if i + 2 >= s.len() { return 0 }
+    let c = s.byte(i + 2)
+    let space = match (a, b) {
+        // U+1680
+        (0xE1, 0x9A) => c == 0x80
+        // U+2000 to U+200A, U+2028, U+2029, U+202F
+        (0xE2, 0x80) => (c >= 0x80 && c <= 0x8A) || c == 0xA8 || c == 0xA9 || c == 0xAF
+        // U+205F
+        (0xE2, 0x81) => c == 0x9F
+        // U+3000
+        (0xE3, 0x80) => c == 0x80
+        _ => false
+    }
+    if space { 3 } else { 0 }
+}
+
+/// `s` after `prefix`, which may be written in any case.
+priv fn after_any_case(s: str, prefix: str) -> Option<str> {
+    if s.len() < prefix.len() { return .None }
+    for i in 0..prefix.len() { if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) { return .None } }
+    .Some(s[prefix.len()..].clone())
+}
+
+/// Starts with a drive: "C:".
+priv fn has_drive(s: str) -> bool { s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' }
+
+/// The path without "\\?\" so the shell and Explorer accept it; forward slashes become backslashes. Nothing is cut off at
+/// its ends: a name may end in white space, and without it be that of another file.
+pub fn plain_path(path: str) -> str {
+    let p = path.replace("/", "\\")
+    if after_any_case(p, "\\\\?\\UNC\\") is .Some(rest) { return "\\\\$rest" }
+    if after_any_case(p, "\\\\?\\") is .Some(rest) { if has_drive(rest) { return rest } }
+    p
+}
+
+/// What Windows makes of `path`: absolute, with "." and ".." resolved. None if it can't make anything of it.
+pub fn full_path(path: str) -> Option<str> needs { os.Host } {
+    let units = os.wide(path)
+    let cap: u64 = 512
+    for _ in 0..4 {
+        let out: Vec<u16> = Vec.filled(cap, 0u16)
+        let n = os.Kernel.full_path(units, cap.to_u32(), mut out, .None).to_u64()
+        if n == 0 { return .None }
+        if n < cap { return .Some(os.from_wide(out)) }
+        cap = n + 1
+    }
+    .None
+}
+
+/// The path of an open file or folder, with every link followed. `flags` 0 gives it with a drive letter, 1 with the
+/// volume's GUID.
+pub fn path_of_handle(h: u64, flags: u32) -> Option<str> needs { os.Host } {
+    let cap: u64 = 512
+    for _ in 0..4 {
+        let out: Vec<u16> = Vec.filled(cap, 0u16)
+        let n = os.Kernel.final_path(h, mut out, cap.to_u32(), flags).to_u64()
+        if n == 0 { return .None }
+        if n < cap { return .Some(os.from_wide(out)) }
+        cap = n + 1
+    }
+    .None
+}
+
+/// Absolute path in the "\\?\" form (no MAX_PATH limit), without a NUL or a backslash at the end (except for a drive
+/// root, "\\?\C:\").
+pub fn long_path(path: str) -> Vec<u16> needs { os.Host } {
+    let units = os.wide(long_text(path))
+    units.truncate(units.len() - 1)
+    units
+}
+
+priv fn long_text(path: str) -> str needs { os.Host } {
+    let t = path.trim()
+    let s = if t.starts_with("\\\\?\\") || t.starts_with("\\\\.\\") { t } else {
+        let full = full_path(t) ?? t.replace("/", "\\")
+        if util.after(full, "\\\\") is .Some(unc) { "\\\\?\\UNC\\$unc" } else { "\\\\?\\$full" }
+    }
+    let n = s.len()
+    while n > 4 && s.byte(n - 1) == '\\' && !(n == 7 && s.byte(5) == ':') { n -= 1 }
+    s[0..n].clone()
+}
+
+/// The file or folder exists (links are not followed; a link counts as existing).
+pub fn exists(path: str) -> bool needs { os.Host } { os.Kernel.file_attributes(os.wide(long_text(path))) != os.INVALID_FILE_ATTRIBUTES }
+
+/// `path` leads to a folder. Links are followed.
+priv fn is_folder(path: str) -> bool needs { os.Host } {
+    let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+    let h = os.Kernel.create_file(os.wide(long_text(path)), 0, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS, 0)
+    if h == os.INVALID_HANDLE || h == 0 { return false }
+    defer { let _ = os.Kernel.close(h) }
+    let info = os.FileInfo {}
+    os.Kernel.file_info(h, mut info) != 0 && (info.attributes & os.FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+// ------------------------------------------------------------------ where Windows is
+
+/// A Windows known folder ("Downloads"…), even if the user moved it.
+pub fn known_folder(id: os.Guid) -> Option<str> needs { os.Host } {
+    let at: u64 = 0
+    // KF_FLAG_DONT_VERIFY: don't wake a drive to see whether it is there.
+    let ok = os.Actions.known_folder(id, 0x4000, .None, mut at) >= 0
+    defer if at != 0 { os.Shell.co_free(at) }
+    let path = if ok { os.wide_at(at) } else { "" }
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+pub fn windows_dir() -> str needs { os.Host } {
+    let out: [u16; 512] = [0; 512]
+    let n = os.Kernel.windows_directory(mut out, 512)
+    if n > 0 && n < 512 { os.from_wide(out) } else { os.env("SystemRoot") ?? "C:\\Windows" }
+}
+
+/// The drive letter Windows runs from ('C').
+pub fn system_drive() -> Option<u8> needs { os.Host } {
+    let w = windows_dir()
+    if has_drive(w) { .Some(std.text.ascii_upper(w.byte(0))) } else { .None }
+}
+
+// ------------------------------------------------------------------ registry
+
+priv const RRF_RT_REG_SZ: u32 = 2
+priv const RRF_RT_REG_MULTI_SZ: u32 = 0x20
+
+/// The UTF-16 units of a text value.
+priv fn reg_value(root: u64, key: str, name: str, kinds: u32) -> Option<Vec<u16>> needs { os.Host } {
+    let (k, v) = (os.wide(key), os.wide(name))
+    let cap: u32 = 512
+    for _ in 0..4 {
+        let data: Vec<u8> = Vec.filled(cap.to_u64(), 0u8)
+        let kind: u32 = 0
+        let bytes = cap
+        match os.Registry.get_value(root, k, v, kinds, mut kind, mut data, mut bytes).to_u32() {
+            0 => { return .Some([std.bytes.load_u16_le(data, i.to_u64() * 2) for i in 0..std.num.min(bytes, cap) / 2]) }
+            os.ERROR_MORE_DATA => { cap = std.num.max(bytes, cap) + 4 }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+priv fn reg_string(root: u64, key: str, name: str) -> Option<str> needs { os.Host } {
+    if reg_value(root, key, name, RRF_RT_REG_SZ) is .Some(units) { .Some(os.from_wide(units)) } else { .None }
+}
+
+priv fn reg_strings(root: u64, key: str, name: str) -> Vec<str> needs { os.Host } {
+    let units = reg_value(root, key, name, RRF_RT_REG_MULTI_SZ) ?? []
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..units.len() + 1 {
+        if i < units.len() && units[i] != 0 { continue }
+        if i > from { out.push(std.utf16.utf16_to_utf8_lossy(units[from..i])) }
+        from = i + 1
+    }
+    out
+}
+
+/// Names of a registry key's subkeys.
+pub fn reg_subkeys(root: u64, key: str) -> Vec<str> needs { os.Host } {
+    let h: u64 = 0
+    // KEY_ENUMERATE_SUB_KEYS
+    if os.Registry.open(root, os.wide(key), 0, 8 | os.KEY_QUERY_VALUE, mut h) != 0 { return [] }
+    let out: Vec<str> = []
+    for i in 0..4096u32 {
+        let name: [u16; 256] = [0; 256]
+        let n: u32 = 256
+        if os.Registry.enum_key(h, i, mut name, mut n, .None, .None, .None, .None) != 0 { break }
+        out.push(os.from_wide(name))
+    }
+    let _ = os.Registry.close(h)
+    out
+}
+
+// ------------------------------------------------------------------ opening things
+
+/// COM for shell calls on this thread. True if it has to be undone (`os.Shell.co_uninit`).
+priv fn com() -> bool needs { os.Host } { os.Shell.co_init(.None, os.COINIT_APARTMENTTHREADED | os.COINIT_DISABLE_OLE1DDE) >= 0 }
+
+/// ShellExecuteEx without error UI (COM initialized on this thread). Blocks until the launch completes.
+pub fn shell_execute(verb: str, file: str, params: Option<str>) -> Result<(), str> needs { os.Host } {
+    let undo = com()
+    defer if undo { os.Shell.co_uninit() }
+    let (v, f) = (os.pin_wide(verb), os.pin_wide(file))
+    let p = if params is .Some(t) { os.pin_wide(t) } else { 0 }
+    defer { os.free(v); os.free(f); os.free(p) }
+    // SEE_MASK_NOASYNC, SEE_MASK_FLAG_NO_UI
+    let what = os.Launch { mask: 0x100 | 0x400, verb: v, file: f, args: p, show: os.SW_SHOWNORMAL }
+    if os.Actions.launch(mut what) != 0 { return .Ok(()) }
+    .Err(match os.Kernel.last_error() {
+        ERROR_CANCELLED => "Cancelled."
+        2 | 3 => "Windows couldn't find “$file”."
+        os.ERROR_ACCESS_DENIED => "Access to “$file” was denied."
+        1155 => "No app is set up to open “$file”."
+        e => "Windows couldn't open “$file” (error $e)."
+    })
+}
+
+/// `shell_execute` on a thread of its own, so the window never waits for it.
+priv fn launch(file: str, params: Option<str>) needs { os.Host } {
+    let _ = os.launched(std.sys.Thread.spawn((file.clone(), params.clone()), os.named("${brand.ID}-shell")) { move j => { let _ = shell_execute("open", j.0, j.1) } })
+}
+
+/// Extensions that would run something if "opened"; for those, `open` shows the file in Explorer instead.
+priv const RUNNABLE: str = " exe com bat cmd msi msp ps1 vbs vbe js jse wsf wsh scr pif lnk "
+
+priv fn is_runnable(path: str) -> bool {
+    let name = last_part(path.replace("/", "\\"))
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    if dot + 1 >= name.len() { return false }
+    let ext = std.text.ascii_lower_str(name[dot + 1..].clone())
+    !ext.contains(" ") && RUNNABLE.contains(" $ext ")
+}
+
+/// Open a folder (or drive root) in Explorer.
+pub fn open(path: str) needs { os.Host } {
+    let p = plain_path(path)
+    if p.is_empty() { return }
+    if is_runnable(p) { reveal(p) } else { launch(p, .None) }
+}
+
+/// Opens a page of the web, or of Windows' settings.
+pub fn open_address(uri: str) needs { os.Host } {
+    if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("ms-settings:") { launch(uri, .None) }
+}
+
+/// Opens a folder in Explorer, and nothing but a folder: without the backslash at the end, Windows would rather start
+/// a program or shortcut of the same name beside it.
+pub fn open_folder(path: str) -> Result<(), str> needs { os.Host } {
+    let p = plain_path(path)
+    if !is_folder(p) { return .Err("“$p” isn't a folder (any more).") }
+    shell_execute("open", "${util.trim_end_matches(p, "\\")}\\", .None)
+}
+
+/// Open Explorer with the item selected.
+pub fn reveal(path: str) needs { os.Host } {
+    let p = plain_path(path)
+    if !p.is_empty() { win.open_location(p) }
+}
+
+/// Open "Optimize Drives" (defrag / TRIM).
+pub fn optimize() needs { os.Host } { launch("dfrgui.exe", .None) }
+
+/// Open Disk Management.
+pub fn disk_management() needs { os.Host } { launch("mmc.exe", .Some("diskmgmt.msc")) }
+
+/// Open Settings › System › Storage.
+pub fn storage_settings() needs { os.Host } { launch("ms-settings:storagesense", .None) }
+
+/// Show the Windows Properties dialog for a drive, folder or file. `hwnd` 0: no owner window.
+pub fn properties(hwnd: u64, path: str) needs { os.Host } {
+    let p = plain_path(path)
+    if p.is_empty() { return }
+    let _ = os.launched(std.sys.Thread.spawn((hwnd, p), os.named("${brand.ID}-properties")) { move j => show_properties(j.0, j.1) })
+}
+
+priv fn show_properties(hwnd: u64, path: str) needs { os.Host } {
+    let undo = com()
+    defer if undo { os.Shell.co_uninit() }
+    // SHOP_FILEPATH
+    if os.Actions.object_properties(hwnd, 2, os.wide(path), .None) == 0 { return }
+    // If the sheet lives on this thread, keep pumping messages until it closes (an exiting thread would take the
+    // dialog with it). When the shell runs it on a thread of its own, this ends after about a second.
+    let started = os.now()
+    let idle: u32 = 0
+    loop {
+        // QS_ALLINPUT
+        let none: [u64; 1] = [0]
+        let _ = os.User.wait_messages(0, none, 250, 0x4FF, 0)
+        let m = os.Message {}
+        while os.User.peek_message(mut m, 0, 0, 0, 1) != 0 {
+            let _ = os.User.translate_message(m)
+            let _ = os.User.dispatch_message(m)
+        }
+        idle = if thread_has_visible_window() { 0 } else { idle + 1 }
+        if idle >= 4 && started.elapsed() > 1.0 { break }
+    }
+}
+
+priv fn thread_has_visible_window() -> bool needs { os.Host } {
+    let found = os.alloc(8)
+    defer os.free(found)
+    let _ = os.Actions.thread_windows(os.Kernel.current_thread_id(), os.Actions.visible_window(), found.to_i64())
+    os.load_u32(found) != 0
+}
+
+/// For `EnumThreadWindows`: notes a visible window at address `found`, and stops there.
+@c_fn("bloodbox_visible_window")
+pub fn visible_window(hwnd: u64, found: i64) -> i32 {
+    provide { os.User, os.Kernel } {
+        if os.User.is_visible(hwnd) == 0 { return 1 }
+        os.store_u32(found.to_u64(), 1)
+        0
+    }
+}

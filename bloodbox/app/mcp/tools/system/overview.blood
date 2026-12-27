@@ -1,0 +1,134 @@
+/// The PC at a glance, and what needs attention. Port of that part of src/mcp/tools/system.rs.
+namespace mcp.tools.system
+
+priv fn since(t: Option<os.Instant>, asked: os.Instant) -> bool { if t is .Some(at) { at >= asked } else { false } }
+
+/// The average and the peak.
+priv fn past_of(v: Vec<f64>) -> (f64, f64) {
+    let (sum, peak): (f64, f64) = (0.0, 0.0)
+    for x in v { sum += x; peak = std.f64.max(peak, x) }
+    (sum / std.num.max(v.len(), 1).to_f64(), peak)
+}
+
+/// Adds what the last minute or so looked like, once enough of it is known: a single moment says little.
+priv fn recent(move j: mcp.json.Json, v: Vec<f64>, secs: u64) -> mcp.json.Json {
+    if v.len() <= KNOWN { return j }
+    let (avg, peak) = past_of(v)
+    j.with("recent", .Obj([("seconds", secs.json()), ("average_mb_per_s", mcp.tools.mb_per_s(avg)), ("peak_mb_per_s", mcp.tools.mb_per_s(peak))]))
+}
+
+/// What the hubs measure for the overview.
+priv struct Readings { gpu: gpu.GpuView = gpu.GpuView {}, stor: storage.StorView = storage.StorView {}, net: net.NetView = net.NetView {} }
+
+/// Brings it up to date. True once everything was measured after `asked`, or can't be.
+priv fn Readings.read(mut r: Readings, b: mcp.Backend, asked: os.Instant) -> bool needs { os.Host } {
+    b.gpu.sync(mut r.gpu)
+    b.stor.sync(mut r.stor)
+    b.net.sync(mut r.net)
+    let measured = since(r.gpu.measured, asked) || r.gpu.error is .Some(_) || (r.gpu.updated is .Some(_) && r.gpu.gpus.is_empty())
+    measured && since(r.stor.drives.updated, asked) && r.stor.drives.disks_updated is .Some(_) && since(r.net.overview.updated, asked)
+}
+
+/// The drives, GPU and network are only measured while someone wants to know: asks, and gives them a moment.
+priv fn measure(cx: mcp.Ctx) -> Readings needs { os.Host } {
+    let (b, asked) = (cx.back, os.now())
+    b.gpu.want(.Overview, 4.0)
+    b.stor.want(.Overview, 4.0)
+    b.net.want(.Interfaces, 4.0)
+    let r = Readings {}
+    let _ = cx.wait(2.5) { if r.read(b, asked) { Option.Some(true) } else { Option<bool>.None } }
+    r
+}
+
+/// With more samples than this, the recent past says something.
+const KNOWN: u64 = 5
+
+priv fn overview(cx: mcp.Ctx) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (snap, age) = mcp.tools.sample(cx)?
+    let r = measure(cx)
+    let past = cx.back.ctl.cpu_past()
+    let (loads, span) = cx.back.ctl.loads()
+    let secs = span.to_u64()
+    let mem_pct = snap.mem_used.to_f32() / std.num.max(snap.mem_total, 1).to_f32() * 100.0
+    let attention: Vec<str> = []
+
+    let cpu = mcp.json.obj().with_str("model", snap.cpu_brand).with("percent", mcp.tools.pct(snap.cpu_total)).with("threads", snap.logical.json()).with_some("cores", snap.physical)
+    if loads.len() > KNOWN {
+        let (avg, peak) = past_of([l.cpu.to_f64() for l in loads])
+        cpu.set("recent", .Obj([("seconds", secs.json()), ("average_percent", mcp.json.round(avg, 1)), ("peak_percent", mcp.json.round(peak, 1))]))
+        if avg >= 85.0 { attention.push("The CPU has been at ${fmt.fixed(avg, 0)}% on average for the last $secs seconds.") }
+    }
+    if mem_pct >= 90.0 { attention.push("Memory is ${fmt.f0(mem_pct)}% full.") }
+
+    let gpus: Vec<mcp.json.Json> = [mcp.tools.gpu.brief(g) for g in r.gpu.gpus]
+    for g in r.gpu.gpus {
+        if g.sensors.temp_c is .Some(t) && gpuui.temp_word(t) == "Hot" { attention.push("${g.short_name()} runs hot: ${fmt.f0(t)} °C.") }
+    }
+
+    let drives: Vec<mcp.json.Json> = []
+    for v in r.stor.drives.volumes {
+        if v.total == 0 { continue }
+        drives.push(.Obj([
+            ("drive", .Str(v.short_name())), ("name", .Str(v.display_name())), ("free_gb", mcp.tools.gb(v.free)), ("total_gb", mcp.tools.gb(v.total))
+            ("percent_full", mcp.tools.pct(v.fill() * 100.0))
+        ]))
+        if v.fill() >= 0.9 && !v.read_only { attention.push("${v.display_name()} is almost full: ${fmt.bytes(v.free)} free of ${fmt.bytes(v.total)}.") }
+    }
+    let unread: Vec<str> = []
+    for d in r.stor.drives.disks {
+        let on = std.text.join([v.short_name() for v in r.stor.drives.volumes if v.disks.contains(d.number)], ", ")
+        let what = if on.is_empty() { "Disk ${d.number} (${d.model})" } else { "Disk ${d.number} (${d.model}, drive $on)" }
+        match d.health.status {
+            .Failing => attention.push("$what is failing. Back up what is on it now.")
+            .Warning => attention.push("$what reports problems. Back up what is on it.")
+            .Unknown => if d.health.unread { unread.push(move what) }
+            .Healthy => {}
+        }
+    }
+
+    let disk = recent(.Obj([("read_mb_per_s", mcp.tools.mb_per_s(snap.io_read_ps)), ("write_mb_per_s", mcp.tools.mb_per_s(snap.io_write_ps))]), [l.disk for l in loads], secs)
+    let network = recent(.Obj([("down_mb_per_s", mcp.tools.mb_per_s(snap.net_rx_ps)), ("up_mb_per_s", mcp.tools.mb_per_s(snap.net_tx_ps))]), [l.net for l in loads], secs)
+    if r.net.overview.primary_adapter() is .Some(a) {
+        // Plain hyphens for the AI: the label has ones that don't break.
+        network = network.with("connected_by", .Str(a.kind.label().replace("‑", "-"))).with_str("adapter", a.name)
+        if a.first_ipv4() is .Some(ip) { network.set("local_ip", .Str(ip.0.text())) }
+    } else if r.net.overview.updated is .Some(_) {
+        network.set("connected", .Bool(false))
+        attention.push("The PC isn't connected to a network.")
+    }
+
+    let j: mcp.json.Json = .Obj([
+        ("attention", attention.json()), ("cpu", move cpu)
+        ("memory", .Obj([("percent", mcp.tools.pct(mem_pct)), ("used_gb", mcp.tools.gb(snap.mem_used)), ("total_gb", mcp.tools.gb(snap.mem_total))]))
+        ("disk_activity", move disk), ("gpus", .Arr(move gpus)), ("drives", .Arr(move drives)), ("network", move network)
+        ("processes", snap.procs.len().json())
+        ("busiest", top(snap, past, [p.cpu.to_f64() for p in snap.procs]))
+        ("most_memory", top(snap, past, [p.mem.to_f64() for p in snap.procs]))
+        ("up_for", .Str(fmt.duration(snap.uptime))), (brand.ID, itself(cx))
+    ])
+    if !unread.is_empty() { j.set("disk_health_not_read_yet", unread.json()) }
+    mcp.tool.ok(mcp.tools.note_age(move j, age))
+}
+
+/// This program: what its window shows and what the user lets AI apps do.
+priv fn itself(cx: mcp.Ctx) -> mcp.json.Json needs { os.Host } {
+    let (access, anyway) = cx.hub.with() { mut s => (s.view.access, s.view.asks_anyway()) }
+    let changes = match access {
+        .Look => "The user lets you look, not change anything."
+        .Full if !anyway => "The user lets you change things without asking."
+        _ => "${brand.NAME} asks the user before you change anything."
+    }
+    let w = cx.window()
+    let j: mcp.json.Json = .Obj([
+        ("showing", .Str(mcp.tools.app.shown(w))), ("minimized", .Bool(w.minimized)), ("refresh", .Str(mcp.tools.app.speed_word(cx.back.ctl.interval_ms())))
+        ("runs_as_administrator", .Bool(cx.back.admin)), ("changes", .Str(move changes))
+    ])
+    j.with_some("selected", w.selected).with_some("search", w.search)
+}
+
+/// The five processes with the highest `v`, which has one number for each process.
+priv fn top(snap: collector.Snapshot, past: Map<u32, collector.CpuPast>, v: Vec<f64>) -> mcp.json.Json {
+    let at = [i for i in 0..v.len()]
+    at.sort_by({ x, y => down(v[x], v[y]) })
+    .Arr([row(snap.procs[at[i]], past.lookup(snap.procs[at[i]].pid)) for i in 0..std.num.min(at.len(), 5)])
+}

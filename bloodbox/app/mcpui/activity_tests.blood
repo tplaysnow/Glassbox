@@ -1,0 +1,120 @@
+/// What the activity list says, and which lines wait for the user. Port of the tests in src/mcpui/activity.rs.
+namespace mcpui.activity
+
+priv fn say(risk: mcp.tool.Risk, o: mcp.Outcome, waiting: bool, age: u64) -> (gui.Color, Option<str>) {
+    let s = ""
+    let (c, ink) = state(mut s, risk, o, waiting, age)
+    (c, if ink is .Some(_) { .Some(s) } else { .None })
+}
+
+test "lines say what did not simply work" {
+    assert say(.Look, .Done, false, 9) == (glass.BLUE, Option<str>.None)
+    assert say(.App, .Done, false, 9) == (glass.TEAL, Option<str>.None)
+    assert say(.Change, .Done, false, 9) == (glass.ORANGE, Option<str>.None)
+    assert say(.Change, .Running, true, 0) == (glass.ORANGE, Option<str>.Some("Waiting for you"))
+    assert say(.Change, .Declined, false, 9) == (mcpui.widgets.NEUTRAL, Option<str>.Some("You declined it"))
+    assert say(.App, .Blocked, false, 9) == (mcpui.widgets.NEUTRAL, Option<str>.Some("Blocked: look only"))
+    assert say(.Look, .Failed("No such drive."), false, 9) == (glass.RED, Option<str>.Some("No such drive."))
+    // A quick look is over before it could be called work.
+    assert say(.Look, .Running, false, 0) == (glass.BLUE, Option<str>.None)
+    assert say(.Look, .Running, false, 5) == (glass.BLUE, Option<str>.Some("Working…"))
+}
+
+/// A request from `secs` seconds ago.
+priv fn ask(client: str, secs: u64) -> mcp.Request needs { os.Host } {
+    mcp.Request { id: secs, client: client.clone(), program: .None, title: "", detail: "", at: os.Instant { ns: os.now().ns - secs * 1_000_000_000 } }
+}
+
+/// Ten lines; the unfinished changes are those of `lines`: (line, app, unix seconds).
+priv fn log(any: mcp.Entry, lines: [(u64, str, u64)]) -> Vec<mcp.Entry> {
+    let out: Vec<mcp.Entry> = []
+    for i in 0..10u64 {
+        let e = any.clone()
+        e.client = "Codex"
+        e.at = 0
+        e.outcome = .Done
+        e.risk = .Change
+        for l in lines {
+            if l.0 != i { continue }
+            e.client = l.1.clone()
+            e.at = l.2
+            e.outcome = .Running
+        }
+        out.push(move e)
+    }
+    out
+}
+
+test "requests find their lines" { provide { std.Unsafe } { provide { os.Host } {
+    let now: u64 = 1_000
+    let any = mcpui.widgets.demo_hub().view().log[0].clone()
+    // Codex asked twice: the first call took until after the second one to look things up.
+    let lines = log(any, [(0, "Codex", 992), (3, "Codex", 990), (4, "Claude Code", 960), (9, "Codex", 900)])
+    // Something else that isn't finished is no change.
+    lines[1].outcome = .Running
+    lines[1].risk = .Look
+    let found: Vec<u64> = []
+    waiting(mut found, lines, [ask("Codex", 8), ask("Codex", 2)], now)
+    assert found == [0u64, 3]
+    waiting(mut found, lines, [ask("Claude Code", 40)], now)
+    assert found == [4u64]
+    // Allowed and still running: a change from later than the request isn't what it is about.
+    waiting(mut found, lines, [ask("Codex", 100)], now)
+    assert found == [9u64]
+    waiting(mut found, lines, [ask("LM Studio", 1)], now)
+    assert found.is_empty()
+    waiting(mut found, [], [ask("Codex", 1)], now)
+    assert found.is_empty()
+    // More requests than lines (never expected): no line is used twice.
+    waiting(mut found, log(any, [(4, "Claude Code", 960)]), [ask("Claude Code", 40), ask("Claude Code", 39)], now)
+    assert found == [4u64]
+} } }
+
+priv fn runs(widths: [f32], most: f32) -> Vec<Run> { let v: Vec<Run> = []; flow(mut v, widths, most, 8.0); v }
+
+test "chips flow into rows" {
+    assert runs([100.0, 100.0, 100.0], 210.0) == [Run { from: 0, to: 2 }, Run { from: 2, to: 3 }]
+    assert runs([100.0, 100.0, 100.0], 400.0).len() == 1
+    // One that is too wide gets a row to itself.
+    assert runs([300.0, 100.0], 210.0) == [Run { from: 0, to: 1 }, Run { from: 1, to: 2 }]
+    assert runs([], 210.0).is_empty()
+}
+
+/// The list in a panel of its own.
+priv fn frame(mut w: mcpui.widgets.Window, mut st: State, v: mcp.McpView, hub: mcp.McpHub, events: [gui.Event]) needs { os.Host } {
+    w.next(1.0 / 60.0, events) { mut ui =>
+        let cx = mcpui.Cx { hub }
+        show(mut ui, gui.ltrb(0.0, 0.0, 500.0, 300.0), true, mut st, v, mut cx)
+    }
+}
+
+test "new lines slide in, but whoever reads further down keeps the place" { provide { std.Unsafe } { provide { os.Host } {
+    let hub = mcpui.widgets.demo_hub()
+    let v = hub.view()
+    for i in 0..v.log.len() { v.log[i].times = 1 }
+    while v.log.len() < 20 { v.log.push(v.log[v.log.len() % 3].clone()) }
+    let w = mcpui.widgets.Window.new()
+    let st = State {}
+    for _ in 0..120 { frame(mut w, mut st, v, hub, []) }
+    assert w.rest > 1.0e9
+    let e = v.log[0].clone()
+    e.at += 1
+    e.text = "Something new"
+    let _ = try v.log.insert(0, e.clone())
+    frame(mut w, mut st, v, hub, [])
+    assert (w.ui.kept_pair(gui.id("ai-log-in")) ?? (0.0, 0.0)).0 > 0.5
+    for _ in 0..120 { frame(mut w, mut st, v, hub, []) }
+    assert w.rest > 1.0e9 && (w.ui.kept_pair(gui.id("ai-log-in")) ?? (0.0, 0.0)).0 == 0.0
+
+    frame(mut w, mut st, v, hub, [.PointerMoved(gui.pos2(200.0, 200.0)), .Wheel { unit: .Point, delta: gui.vec2(0.0, -200.0), mods: gui.Mods {} }])
+    for _ in 0..60 { frame(mut w, mut st, v, hub, []) }
+    let id = st.scroll ?? gui.id("")
+    let before = w.ui.scroll_offset(id) ?? 0.0
+    assert before > ROW / 2.0
+    for i in 0..2u64 {
+        e.at += 1 + i
+        let _ = try v.log.insert(0, e.clone())
+    }
+    frame(mut w, mut st, v, hub, [])
+    assert w.ui.scroll_offset(id) == .Some(before + 2.0 * ROW)
+} } }

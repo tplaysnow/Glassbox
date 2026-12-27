@@ -1,0 +1,28 @@
+/// Starting a program that isn't a script: a claude.exe, say. (Not in the Rust tests, whose library sees to this. Those of
+/// scripts are in `claude_tests.blood`.)
+namespace mcp.connect.work
+
+@timeout(secs: 180)
+test "a program gets its arguments as they are" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let home = mcp.connect.scratch("work-exe")
+        // PowerShell writes down what it was given.
+        let shell = "${os.env("SystemRoot") ?? ""}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        let script = "$home\\with space.ps1"
+        mcp.connect.write(script, "$$a = [Environment]::GetCommandLineArgs()\n$$from = [Array]::IndexOf($$a, '-File') + 2\n[IO.File]::WriteAllText('$home\\args.txt', (($$a[$$from..($$a.Length - 1)]) -join \"`n\") + \"`n$$env:CLAUDE_CONFIG_DIR`n$$($$PWD.ProviderPath)\")\n")
+        let odd: Vec<str> = [r"C:\Glass & Box (x86)\Bloodbox.exe", "say \"hi\"", r"ends in slash\", r"C:\two words\", r#"a\\"b"#, "tab\there", "%PATH%", "Zoë 日本語 😀", "", "plain"]
+        let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script]
+        for a in odd { args.push(a.clone()) }
+        let p = mcp.connect.apps.Places.inside(home)
+        p.claude = .Some("$home\\é cc")
+        p.patience = 120.0
+        assert (try run(shell, args, p)) is .Ok(_)
+        assert mcp.connect.text_of("$home\\args.txt") == "${std.text.join(odd, "\n")}\n$home\\é cc\n$home"
+        // What can't be passed on, and what isn't there.
+        assert (try run(shell, ["a\u{0}b"], p)) == .Err(.Path)
+        assert (try run("$home\\claude.exe", ["mcp"], p)) == .Err(.Refused)
+        mcp.connect.write("$home\\claude.cmd", "")
+        assert (try run("$home\\claude.cmd", ["two\nlines"], p)) == .Err(.Path)
+        mcp.connect.clean(home)
+    } }
+}

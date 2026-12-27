@@ -1,0 +1,9 @@
+namespace app
+
+test "two numbers with a comma" {
+    assert pair("780,520") == .Some(gui.pos2(780.0, 520.0))
+    assert pair(" -6000 , 60 ") == .Some(gui.pos2(-6000.0, 60.0))
+    assert pair("1") == .None && pair("") == .None && pair("1,2,3") == .None && pair("a,2") == .None && pair("nan,2") == .None
+    // What isn't a number doesn't count.
+    assert pair("a,2,3") == .Some(gui.pos2(2.0, 3.0))
+}

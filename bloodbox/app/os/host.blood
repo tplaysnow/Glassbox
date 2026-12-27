@@ -1,0 +1,13 @@
+/// Windows as the rest of the program sees it. Every C function is declared exactly once in this
+/// folder: two declarations of one symbol with different shapes do not link.
+namespace os
+
+/// Everything outside the program, for `needs { os.Host }`. `main` and tests provide it as
+/// `provide { std.Unsafe } { provide { os.Host } { .. } }`: `Call` and `GlCall` run whatever address
+/// they are given, so only a root may wire them. Nothing else in the program needs `std.Unsafe`.
+pub bundle Host = {
+    Kernel, Disk, Shell, Registry, Setup, Call, User, Gdi, Gl, GlCall, Dwm,
+    Net, Sockets, Lan, Graphics, Storage, Files, Actions, Clean, Connect, Processes, Secrets, Crt, Browse,
+    std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Threads.Live,
+    std.sys.Net.Live, std.sys.Random.Live, std.sys.SystemProcess
+}

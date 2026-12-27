@@ -1,0 +1,296 @@
+/// The overview, lists of processes, and the guards before one is ended. All data is fictional; the only processes that
+/// end are the test's own.
+namespace mcp.tools.system
+
+priv fn hub_with(move snap: collector.Snapshot) -> mcp.McpHub needs { os.Host } {
+    let h = mcp.test_hub()
+    h.back.ctl.publish(move snap)
+    h
+}
+
+/// Two programs with several processes, one that Windows needs, and a family.
+priv fn people() -> collector.Snapshot {
+    let s = tasks.sample([(4, 0, "System", 1), (10, 0, "Beta.exe", 5), (11, 10, "beta.exe", 6), (12, 11, "helper.exe", 7), (20, 0, "alpha.exe", 9), (30, 0, "shell.exe", 2), (31, 30, "winlogon.exe", 3)])
+    s.procs[1].cpu = 3.0
+    s.procs[2].cpu = 4.0
+    s.procs[3].cpu = 5.5
+    s.procs[4].cpu = 6.0
+    s.procs[4].write_ps = 3.0 * 1048576.0
+    s
+}
+
+/// The value of `key`, written out; "-" without one.
+priv fn text_at(j: mcp.json.Json, key: str) -> str { if j.get(key) is .Some(v) { v.text() } else { "-" } }
+
+/// What the overview says about this program.
+priv fn itself_in(j: mcp.json.Json) -> mcp.json.Json {
+    let out = mcp.json.obj()
+    if j.get(brand.ID) is .Some(v) { out = v.to_owned() }
+    out
+}
+
+/// The values of `key` in the answer's list, in order.
+priv fn each(j: mcp.json.Json, list: str, key: str) -> str {
+    let out: Vec<str> = []
+    if j.get(list) is .Some(v) && v is .Arr(rows) { for r in rows { out.push(text_at(r, key)) } }
+    std.text.join(out, " ")
+}
+
+test "what the activity list says" {
+    assert mcp.tools.line("get_overview", "{}") == "Looked at the overview"
+    assert mcp.tools.line("list_processes", "{}") == "Looked at processes, by CPU"
+    assert mcp.tools.line("list_processes", "{\"sort\":\"cpu\"}") == "Looked at processes, by CPU"
+    assert mcp.tools.line("list_processes", "{\"sort\":\"memory\"}") == "Looked at processes, by memory"
+    assert mcp.tools.line("list_processes", "{\"sort\":\"memory\",\"search\":\"x\"}") == "Looked for processes matching “x”"
+    assert mcp.tools.line("get_process", "{\"pid\":7}") == "Looked at process 7"
+    assert mcp.tools.line("get_process", "{\"pid\":7,\"name\":\"a.exe\"}") == "Looked at a.exe"
+    assert mcp.tools.line("get_process", "{}") == "Looked at a process"
+    assert mcp.tools.line("end_process", "{\"pid\":7,\"name\":\"a.exe\",\"reason\":\"r\"}") == "Asked to end a.exe"
+}
+
+test "processes are listed as asked" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(people())
+        let j = mcp.tools.answer(h, "list_processes", "{}")
+        assert each(j, "list", "pid") == "20 12 4 11 10 31 30" // as busy as another: the order of the sample decides
+        assert text_at(j, "running") == "7" && j.str_at("sorted_by") == .Some("cpu") && j.get("matching") is .None && j.get("more") is .None
+        assert each(j, "list", "disk_mb_per_s") == "3 - - - - - -"
+        assert each(j, "list", "user") == "\"alex\" \"alex\" \"alex\" \"alex\" \"alex\" \"alex\" \"alex\""
+        assert each(mcp.tools.answer(h, "list_processes", "{\"sort\":\"memory\",\"limit\":2}"), "list", "pid") == "31 30"
+        assert mcp.tools.answer(h, "list_processes", "{\"sort\":\"memory\",\"limit\":2}").str_at("more") == .Some("5 more. Raise limit, or narrow it down.")
+        assert each(mcp.tools.answer(h, "list_processes", "{\"sort\":\"name\"}"), "list", "pid") == "20 10 11 12 30 4 31"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"sort\":\"started\"}"), "list", "pid") == "20 12 11 10 31 30 4"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"sort\":\"disk\",\"limit\":1}"), "list", "pid") == "20"
+        // By name, PID, path and user.
+        let found = mcp.tools.answer(h, "list_processes", "{\"search\":\"BETA\"}")
+        assert each(found, "list", "pid") == "11 10" && text_at(found, "matching") == "2"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"search\":\"31\"}"), "list", "pid") == "31"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"search\":\"apps\\\\alpha\"}"), "list", "pid") == "20"
+        assert text_at(mcp.tools.answer(h, "list_processes", "{\"search\":\"alex\"}"), "matching") == "7"
+        assert mcp.tools.call(h, "list_processes", "{\"search\":\"nothing\"}") == "{\"running\":7,\"sorted_by\":\"cpu\",\"matching\":0,\"list\":[]}"
+    } }
+}
+
+test "programs are added up" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(people())
+        let j = mcp.tools.answer(h, "list_processes", "{\"by_program\":true}")
+        assert each(j, "list", "name") == "\"Beta.exe\" \"alpha.exe\" \"helper.exe\" \"System\" \"winlogon.exe\" \"shell.exe\""
+        assert each(j, "list", "processes") == "2 1 1 1 1 1" && each(j, "list", "cpu_percent") == "7 6 5.5 4 3 2"
+        // Only a program with one process has a PID to go on with.
+        assert each(j, "list", "pid") == "- 20 12 4 31 30" && text_at(j, "programs") == "6"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"by_program\":true,\"sort\":\"memory\",\"limit\":2}"), "list", "memory_mb") == "31 30"
+        assert each(mcp.tools.answer(h, "list_processes", "{\"by_program\":true,\"sort\":\"started\",\"limit\":2}"), "list", "name") == "\"alpha.exe\" \"helper.exe\""
+        assert each(mcp.tools.answer(h, "list_processes", "{\"by_program\":true,\"sort\":\"name\"}"), "list", "name") == "\"alpha.exe\" \"Beta.exe\" \"helper.exe\" \"shell.exe\" \"System\" \"winlogon.exe\""
+    } }
+}
+
+test "one process, or which ones there are" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(people())
+        assert mcp.tools.call(h, "get_process", "{}") == "! get_process needs a pid or a name."
+        assert mcp.tools.call(h, "get_process", "{\"pid\":99}") == "! No process has PID 99 (any more). list_processes shows what runs now."
+        assert mcp.tools.call(h, "get_process", "{\"name\":\"zz\"}") == "! Nothing called \"zz\" is running."
+        // The whole name comes before a part of one, with or without ".exe".
+        let two = mcp.tools.answer(h, "get_process", "{\"name\":\"BETA\"}")
+        assert text_at(two, "found") == "2" && each(two, "list", "pid") == "11 10" && each(two, "list", "command_line") == "\"beta.exe\" \"Beta.exe\""
+    } }
+}
+
+test "everything about one process" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = os.Waker.none()
+        let v = gpu.GpuView {
+            gpus: [gpu.Gpu { key: 5, name: "Test Graphics 9", vendor: .Other, kind: .Discrete, dedicated_used: .Some(100 << 20) }], procs_ready: true
+            procs: [
+                gpu.GpuProc { pid: 11, gpu: 5, util: 12.5, engine: "3D", dedicated: 50 << 20, shared: 1 << 20 }
+                gpu.GpuProc { pid: 11, gpu: 6, util: 0.0, engine: "", dedicated: 0, shared: 2 << 20 }
+                gpu.GpuProc { pid: 11, gpu: 5, util: 0.01, engine: "Copy", dedicated: 0, shared: 0 }
+                // More than the whole card has in use can't be.
+                gpu.GpuProc { pid: 11, gpu: 5, util: 1.0, engine: "3D", dedicated: 900 << 20, shared: 0 }
+            ]
+            error: .Some("so that nobody waits")
+        }
+        let back = mcp.Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor: storage.StorHub.new(w), gpu: gpu.made_up(move v) }
+        let h = mcp.McpHub.quietly(w, back, true)
+        h.back.ctl.publish(people())
+        let j = mcp.tools.answer(h, "get_process", "{\"name\":\"beta.exe\",\"pid\":11}")
+        assert j.str_at("name") == .Some("beta.exe") && j.str_at("program") == .Some("C:\\Apps\\beta.exe")
+        assert text_at(j, "started_by") == "{\"pid\":10,\"name\":\"Beta.exe\"}" && each(j, "started_processes", "pid") == "12" && text_at(j, "started_count") == "1"
+        assert each(j, "gpu", "gpu") == "\"Test Graphics 9\" \"\" \"Test Graphics 9\""
+        assert each(j, "gpu", "memory_mb") == "50 0 -" && each(j, "gpu", "engine") == "\"3D\" - \"3D\""
+        assert j.get("critical") is .None && j.get("note") is .None && text_at(j, "cpu_recent_peak") == "4"
+        // One whose starter is gone, and one that Windows can't do without and says little about.
+        let s = tasks.sample([(4, 0, "System", 1), (12, 11, "helper.exe", 7)])
+        s.procs[0].exe = .None
+        s.procs[0].cmd = "  "
+        s.procs[0].start_time = 0
+        h.back.ctl.publish(move s)
+        assert mcp.tools.answer(h, "get_process", "{\"pid\":12}").str_at("started_by") == .Some("PID 11, which has exited")
+        let system = mcp.tools.answer(h, "get_process", "{\"pid\":4}")
+        assert system.str_at("critical") == .Some("Windows can't run without it; ${brand.NAME} won't end it.")
+        assert system.str_at("note") == .Some("Windows hides this process's path and command line from apps without administrator rights.")
+        assert system.get("started") is .None && system.get("command_line") is .None && system.get("program") is .None
+    } }
+}
+
+test "ending the wrong process is refused before anyone is asked" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(people())
+        assert mcp.tools.call(h, "end_process", "{\"pid\":99,\"name\":\"a.exe\",\"reason\":\"r\"}") == "! No process has PID 99 (any more). list_processes shows what runs now."
+        assert mcp.tools.call(h, "end_process", "{\"pid\":20,\"name\":\"beta.exe\",\"reason\":\"r\"}") == "! PID 20 is alpha.exe now, not beta.exe. Look again before you end anything."
+        assert mcp.tools.call(h, "end_process", "{\"pid\":20,\"name\":\"\",\"reason\":\"r\"}").starts_with("? ")
+        assert mcp.tools.call(h, "end_process", "{\"pid\":4,\"name\":\"system\",\"reason\":\"r\"}") == "! System is critical to Windows. ${brand.NAME} won't end it."
+        assert mcp.tools.call(h, "end_process", "{\"pid\":31,\"name\":\"winlogon\",\"reason\":\"r\"}") == "! winlogon.exe is critical to Windows. ${brand.NAME} won't end it."
+        assert mcp.tools.call(h, "end_process", "{\"pid\":30,\"name\":\"shell.exe\",\"tree\":true,\"reason\":\"r\"}") == "! shell.exe started winlogon.exe, which is critical to Windows. ${brand.NAME} won't end that tree."
+        assert h.view().requests.is_empty()
+    } }
+}
+
+test "the user sees what would end" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = hub_with(people())
+        assert mcp.tools.answer(h, "end_process", "{\"pid\":20,\"name\":\"ALPHA\",\"reason\":\"It hangs.\"}").get("request") is .Some(_)
+        let one = mcp.tools.asked_and_denied(h)
+        assert one.title == "End alpha.exe" && one.detail == "PID 20 · 20.0 MB · alex" && one.items.is_empty() && one.always
+        assert one.cost == .Care("Unsaved work in it is lost.") && one.reason == .Some("It hangs.")
+        let _ = mcp.tools.call(h, "end_process", "{\"pid\":11,\"name\":\"beta.exe\",\"tree\":true,\"reason\":\"r\"}")
+        let two = mcp.tools.asked_and_denied(h)
+        assert two.title == "End beta.exe and the process it started" && two.detail == "PID 11 · 23.0 MB · alex" && two.items == ["helper.exe (PID 12)"]
+        // This program is in the tree: said, and allowed. The list of names ends somewhere.
+        let me = os.Kernel.current_process_id()
+        let s = tasks.sample([(6, 0, "top.exe", 1)])
+        for i in 0u32..13 {
+            let more = tasks.sample([(if i == 0 { me } else { 2_000_000_000 + i }, 6, "kid.exe", 2)])
+            for p in more.procs { s.procs.push(p.clone()) }
+        }
+        for p in mut s.procs { p.mem = 1 << 20; p.user = .None }
+        h.back.ctl.publish(move s)
+        let _ = mcp.tools.call(h, "end_process", "{\"pid\":6,\"name\":\"top.exe\",\"tree\":true,\"reason\":\"r\"}")
+        let many = mcp.tools.asked_and_denied(h)
+        assert many.title == "End top.exe and the 13 processes it started" && many.detail == "PID 6 · 14.0 MB · This closes ${brand.NAME}" && many.items.len() == 12
+    } }
+}
+
+/// A process of our own that starts another: `cmd` running `ping`, which only waits.
+priv fn spawn_tree() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("cmd")
+    cmd.args = ["/d", "/k", "ping -n 60 127.0.0.1"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+test "what was allowed is checked once more, and then done" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let child = spawn_tree()?
+        let pid = child.pid()
+        let s = collector.Snapshot {}
+        for _ in 0..50 {
+            s = collector.look()
+            if tasks.descendants(s, pid).any({ k => s.procs[k].name == "PING.EXE" }) { break }
+            os.sleep_ms(50)
+        }
+        let i = mcp.must(s.find(pid))
+        assert s.procs[i].name == "cmd.exe" && s.procs[i].ppid == .Some(os.Kernel.current_process_id())
+        let h = mcp.test_hub()
+        // Its PID belongs to another process by now: nothing happens.
+        match perform(.End { snap: s.clone(), pid, create: s.procs[i].create + 1, tree: true }, h) { .Ok(_) => { assert false }, .Err(e) => { assert e == "That process has already exited." } }
+        h.back.ctl.publish(s.clone())
+        let _ = mcp.tools.call(h, "end_process", "{\"pid\":$pid,\"name\":\"cmd.exe\",\"tree\":true,\"reason\":\"r\"}")
+        let v = h.view()
+        assert v.requests.len() == 1 && v.requests[0].detail.starts_with("PID $pid ")
+        h.answer(v.requests[0].id, .Allow)
+        let n = tasks.descendants(s, pid).len()
+        let said = mcp.tools.answer(h, "check_request", "{\"request\":${v.requests[0].id}}")
+        assert said.str_at("done") == .Some("Ended cmd.exe and ${if n == 1 { "1 child process" } else { "$n child processes" }}")
+        let done = try child.wait_within(5_000_000_000)
+        std.sys.IoChild.abort(move child)
+        assert done is .Ok(.Some(_))
+    } }
+}
+
+test "the recent past" {
+    let (avg, peak) = past_of([1.0, 2.0, 6.0])
+    assert avg == 3.0 && peak == 6.0
+    assert past_of([]) == (0.0, 0.0)
+    assert recent(mcp.json.obj(), [1.0, 1.0, 1.0, 1.0, 1.0], 4).text() == "{}"
+    let m: f64 = 1048576.0
+    assert recent(mcp.json.obj(), [m, m, m, m, m, 7.0 * m], 5).text() == "{\"recent\":{\"seconds\":5,\"average_mb_per_s\":2,\"peak_mb_per_s\":7}}"
+}
+
+test "numbers that aren't any don't upset the order" {
+    let v: Vec<f64> = [1.0, std.f64.NAN, 3.0, 2.0]
+    v.sort_by({ a, b => down(a, b) })
+    assert std.f64.is_nan(v[0]) && v[1] == 3.0 && v[2] == 2.0 && v[3] == 1.0
+}
+
+test "what needs attention" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let w = os.Waker.none()
+        // Newer than the question, so that nobody waits.
+        let soon = os.now().plus(3600.0)
+        let g = gpu.GpuView { gpus: [gpu.Gpu { key: 5, name: "Test Graphics 9", vendor: .Other, kind: .Discrete, sensors: gpu.Sensors { temp_c: .Some(91.4) } }], updated: .Some(soon), measured: .Some(soon) }
+        let gb: u64 = 1 << 30
+        let sv = storage.StorView {
+            drives: storage.Drives {
+                volumes: [
+                    storage.Volume { letter: .Some('C'), root: "C:\\", label: "System", total: 100 * gb, free: 5 * gb, disks: [0] }
+                    storage.Volume { letter: .Some('E'), root: "E:\\", label: "Films", total: 100 * gb, free: 0, read_only: true, disks: [1] }
+                    storage.Volume { letter: .Some('F'), root: "F:\\" }
+                ]
+                disks: [
+                    storage.Disk { number: 0, model: "Oak 1", health: storage.Health { status: .Failing } }, storage.Disk { number: 1, model: "Elm 2", health: storage.Health { status: .Warning } }
+                    storage.Disk { number: 2, model: "Ash 3", health: storage.Health { unread: true } }, storage.Disk { number: 3, model: "Fir 4" }
+                ]
+                updated: .Some(soon), disks_updated: .Some(soon)
+            }
+        }
+        let n = net.NetView { overview: net.Overview { updated: .Some(soon) } }
+        let back = mcp.Backend { ctl: collector.Sampler.idle(w), net: net.made_up(move n, false), stor: storage.made_up(move sv, .None), gpu: gpu.made_up(move g) }
+        let h = mcp.McpHub.quietly(w, back, true)
+        for _ in 0..6 {
+            let s = people()
+            s.cpu_total = 90.0
+            s.mem_used = 15 << 30
+            h.back.ctl.publish(move s)
+        }
+        h.frame(false, mcp.WindowState { tab: "network", page: "devices", selected: .Some("Lamp"), minimized: true })
+        let j = mcp.tools.answer(h, "get_overview", "{}")
+        let said: Vec<str> = []
+        if j.get("attention") is .Some(v) && v is .Arr(list) { for x in list { if x is .Str(s) { said.push(s.clone()) } } }
+        assert said == [
+            "The CPU has been at 90% on average for the last 0 seconds.", "Memory is 94% full.", "Test Graphics 9 runs hot: 91 °C."
+            "System (C:) is almost full: 5.0 GB free of 100 GB.", "Disk 0 (Oak 1, drive C:) is failing. Back up what is on it now."
+            "Disk 1 (Elm 2, drive E:) reports problems. Back up what is on it.", "The PC isn't connected to a network."
+        ]
+        assert each(j, "drives", "drive") == "\"C:\" \"E:\"" && text_at(j, "disk_health_not_read_yet") == "[\"Disk 2 (Ash 3)\"]"
+        assert each(j, "busiest", "pid") == "20 12 4 11 10" && each(j, "most_memory", "pid") == "31 30 20 12 11"
+        let own = itself_in(j)
+        assert own.str_at("showing") == .Some("network > devices") && own.str_at("selected") == .Some("Lamp") && text_at(own, "minimized") == "true" && own.str_at("refresh") == .Some("1s")
+        assert own.str_at("changes") == .Some("${brand.NAME} asks the user before you change anything.")
+        h.set_access(.Look)
+        assert itself_in(mcp.tools.answer(h, "get_overview", "{}")).str_at("changes") == .Some("The user lets you look, not change anything.")
+        h.set_access(.Full)
+        assert itself_in(mcp.tools.answer(h, "get_overview", "{}")).str_at("changes") == .Some("The user lets you change things without asking.")
+    } }
+}
+
+test "old readings say so" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // No sample yet: the first one is waited for, then the AI is told to come back.
+        assert mcp.tools.call(mcp.test_hub(), "list_processes", "{}") == "! ${brand.NAME} has just opened and is still reading the processes. Try again in a moment."
+        assert mcp.tools.note_age(mcp.json.obj(), 7.9).text() == "{\"paused\":\"The user has paused ${brand.NAME}'s refresh; these readings are old. change_${brand.ID} can resume it.\",\"age_seconds\":7}"
+    } }
+}
+
+test "where a program is" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let s = people()
+        s.procs[4].exe = .None
+        s.procs[5].exe = .Some("\\\\server\\share\\shell.exe")
+        let h = hub_with(move s)
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"file_location\",\"pid\":99,\"reason\":\"r\"}") == "! No process has PID 99 (any more)."
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"file_location\",\"pid\":20,\"reason\":\"r\"}") == "! Windows hides where alpha.exe is from apps without administrator rights."
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"file_location\",\"pid\":30,\"reason\":\"r\"}").contains("isn't a full path on a drive")
+        assert mcp.tools.call(h, "open_in_windows", "{\"what\":\"file_location\",\"pid\":10,\"reason\":\"r\"}") == "! There is nothing at C:\\Apps\\Beta.exe."
+    } }
+}

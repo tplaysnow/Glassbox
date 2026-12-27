@@ -1,0 +1,165 @@
+/// GPU backend: a hub that owns a background worker sampling every real GPU (utilization per engine,
+/// memory, sensors) and, while the GPU tab's Processes page is visible, the processes using them.
+/// Port of `src/gpu/mod.rs`.
+///
+/// Where the numbers come from: the adapter list, engine busy time and memory from Windows' kernel graphics
+/// interface (`kmt`, what Task Manager uses); NVIDIA sensors from the driver's NVML (`nvml`); other GPUs'
+/// sensors from Windows' own performance data when the driver reports it; per-process use from Windows' GPU
+/// performance counters (`procs`). Between samples, and whenever nothing GPU-related is on screen, the
+/// worker waits on its signal and costs nothing.
+namespace gpu
+
+priv struct State {
+    /// The Processes tab's GPU card is on screen.
+    card: bool = false
+    /// The GPU tab's page on screen.
+    page: Option<Page> = .None
+    /// Pages whose data an AI app asked for (both can be, unlike on screen).
+    wanted: demand.Demand
+    /// Refresh interval in ms; 0 = paused (values freeze).
+    interval_ms: u32 = 1000
+    /// When the UI's latest frame started (at first: when the hub did), and the latest frame that followed a
+    /// quiet spell: when nothing else is going on, that is the app's own refresh tick.
+    frame: os.Instant
+    tick: Option<os.Instant> = .None
+    view: GpuView = GpuView {}
+}
+
+@derive(Copy)
+pub struct GpuHub { priv state: os.Global, priv wake: os.Signal, pub waker: os.Waker }
+
+priv fn with<R>(h: GpuHub, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }
+
+/// Starts the worker thread (it sleeps until something is visible).
+pub fn GpuHub.new(waker: os.Waker) -> GpuHub needs { os.Host } {
+    let state = State { wanted: demand.Demand.new(PAGES.len()), frame: os.now() }
+    let h = GpuHub { state: os.Global.new(move state), wake: os.Signal.new(), waker }
+    let _ = os.launched(std.sys.Thread.spawn(h, os.named("gpu")) { move h => work(h) })
+    h
+}
+
+/// Brings `v` up to date; call every frame.
+pub fn GpuHub.sync(h: GpuHub, mut v: GpuView) needs { os.Host } { with(h) { mut s => if v.gen != s.view.gen { copy_view(s.view, mut v) } } }
+
+/// The latest data, as a whole copy.
+pub fn GpuHub.view(h: GpuHub) -> GpuView needs { os.Host } { with(h) { mut s => s.view.clone() } }
+
+/// What is on screen this frame: `card` = the Processes tab's GPU card; `page` = the GPU tab's page.
+/// Call every frame. With nothing visible (or the window minimized: pass false/None) the worker idles.
+/// The frames also tell the worker when the app's refresh ticks, so its samples land in step with them.
+pub fn GpuHub.set_visible(h: GpuHub, card: bool, page: Option<Page>) needs { os.Host } {
+    let now = os.now()
+    let news = with(h) { mut s =>
+        let changed = s.card != card || s.page != page
+        s.card = card
+        s.page = page
+        // A frame after a quiet spell of 0.4 intervals: when idle, the app's refresh tick (it draws two frames
+        // per tick, nothing in between).
+        let quiet = now.ns.saturating_sub(s.frame.ns) >= s.interval_ms.to_u64() * 400_000
+        s.frame = now
+        let ticked = quiet && s.interval_ms > 0 && (card || page is .Some(_))
+        if ticked { s.tick = .Some(now) }
+        changed || ticked
+    }
+    if news { h.wake.set() }
+}
+
+/// An AI app asked for this page's data: keep it fresh for `secs`, whatever is on screen. (Not through
+/// `set_visible`: the UI calls that every frame, and its calls time the samples.)
+pub fn GpuHub.want(h: GpuHub, page: Page, secs: f64) needs { os.Host } {
+    let now = os.now()
+    let had = with(h) { mut s =>
+        let had = s.wanted.wants(page.index(), now)
+        s.wanted.want(page.index(), secs, now)
+        had
+    }
+    if !had { h.wake.set() }
+}
+
+/// The app's refresh speed (500 / 1000 / 2000 ms; 0 = paused). Sampling follows it so the GPU card
+/// ticks with the other cards.
+pub fn GpuHub.set_interval_ms(h: GpuHub, ms: u32) needs { os.Host } {
+    let news = with(h) { mut s =>
+        let changed = s.interval_ms != ms
+        s.interval_ms = ms
+        changed
+    }
+    if news { h.wake.set() }
+}
+
+/// What the worker has to know before each turn.
+@derive(Copy)
+priv struct Orders {
+    /// Something is on screen; the AI wants something.
+    shown: bool
+    asked: bool
+    procs: bool
+    full: bool
+    /// Seconds between samples, 0 = paused.
+    interval: f64
+    tick: Option<os.Instant>
+    /// When the AI stops wanting something.
+    asked_until: Option<os.Instant>
+}
+
+priv fn orders(s: State, now: os.Instant) -> Orders {
+    Orders {
+        shown: s.card || s.page is .Some(_)
+        asked: s.wanted.any(now)
+        procs: s.page == .Some(.Processes) || s.wanted.wants(Page.Processes.index(), now)
+        full: s.page == .Some(.Overview) || s.wanted.wants(Page.Overview.index(), now)
+        interval: s.interval_ms.to_f64() / 1000.0
+        tick: s.tick
+        asked_until: s.wanted.next_end(now)
+    }
+}
+
+priv fn work(h: GpuHub) needs { os.Host } {
+    let s = Sampler {}
+    while true {
+        let now = os.now()
+        let o = with(h) { mut st => orders(st, now) }
+        if !o.shown && !o.asked {
+            // Nothing to show: close the counter queries and wait for a change, without a timeout.
+            if s.hide(o.interval == 0.0) { let _ = with(h) { mut st => s.publish(mut st.view) } }
+            h.wake.wait_forever()
+            continue
+        }
+        if turn(mut s, o) is .Some(urgent) {
+            let notable = with(h) { mut st => s.publish(mut st.view) }
+            if (notable || urgent) && o.shown {
+                // Routine samples need no frame of their own: the app's refresh draws one at the same rhythm,
+                // right after them (see `gpu_due`). Only what it wouldn't show in time is drawn now.
+                s.kicked = .Some(os.now())
+                h.waker.wake()
+            }
+        }
+        rest(h, s, o)
+    }
+}
+
+/// Does what is due. None if nothing changed; else whether to draw it right away.
+priv fn turn(mut s: Sampler, o: Orders) -> Option<bool> needs { os.Host } {
+    // Paused, what is on screen keeps its values (see `freeze`).
+    let urgent = if o.interval == 0.0 { s.freeze(o.procs, o.full) } else {
+        let thawed = s.thaw(o.procs)
+        s.show(o.procs, o.full) || thawed
+    }
+    s.ensure_engine_query()
+    if o.tick is .Some(at) { s.saw_tick(at) }
+    let now = os.now()
+    if s.gpu_due(o.interval, now) is .Some(t) && now >= t { return .Some(s.tick() || urgent) }
+    let listed = if s.procs_due(o.interval, now) is .Some(t) && now >= t { s.sample_procs() } else { false }
+    if urgent || listed { .Some(urgent) } else { .None }
+}
+
+/// Waits until something visible changes, or until the next moment something is due.
+priv fn rest(h: GpuHub, s: Sampler, o: Orders) needs { os.Host } {
+    let now = os.now()
+    let next = sooner(sooner(s.gpu_due(o.interval, now), s.procs_due(o.interval, now)), o.asked_until)
+    if next is .Some(t) { let _ = h.wake.wait(t.since(now)) } else { h.wake.wait_forever() }
+}
+
+priv fn sooner(a: Option<os.Instant>, b: Option<os.Instant>) -> Option<os.Instant> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(earlier(x, y)), (.None, _) => b, _ => a }
+}

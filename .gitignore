@@ -1,0 +1,43 @@
+# --- Build output -----------------------------------------------------------
+/target/
+/target-*/
+**/*.rs.bk
+*.pdb
+
+# --- Local toolchain state (env.ps1 keeps cargo and temp files on this drive) --
+/.cargo-home/
+/.tmp/
+
+# --- Working copies and scratch data -------------------------------------------
+.agents/
+
+# --- What the app saves, should it ever land here: a key, names and addresses of real devices --
+mcp.ini
+settings.ini
+devices.tsv
+.env
+
+# --- Python --------------------------------------------------------------------
+__pycache__/
+*.pyc
+
+# --- Diagnostics written by GLASSBOX_FRAMELOG / GLASSBOX_PROFILE / snapshots --
+*.log
+*.rgba
+snapshots/
+
+# --- Local AI-assistant notes (personal paths; never in the public repo) ------
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+
+# --- Editors and OS clutter ----------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.orig
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Cargo.lock is intentionally committed: Glassbox is an application, so builds stay reproducible.

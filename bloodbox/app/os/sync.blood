@@ -1,0 +1,98 @@
+/// Threads that run until the program ends, and ways to wake them and the window.
+namespace os
+
+/// Wakes one worker. Copies may be held by any thread; a `set` before the `wait` isn't lost.
+@derive(Copy)
+pub struct Signal { priv h: u64 }
+
+pub fn Signal.new() -> Signal needs { Kernel } { Signal { h: Kernel.create_event(.None, 0, 0, .None) } }
+pub fn Signal.set(s: Signal) needs { Kernel } { let _ = Kernel.set_event(s.h) }
+
+/// Waits for `set`, at most `secs`. True when it was set.
+pub fn Signal.wait(s: Signal, secs: f64) -> bool needs { Kernel } {
+    let ms = std.f64.clamp(secs * 1000.0, 0.0, 4_000_000_000.0)
+    Kernel.wait(s.h, std.f64.ceil(ms).to_u32()) == WAIT_OBJECT_0
+}
+
+/// Waits for `set`, however long it takes.
+pub fn Signal.wait_forever(s: Signal) needs { Kernel } { let _ = Kernel.wait(s.h, WAIT_FOREVER) }
+
+/// A yes/no that one thread sets and another reads while it works: "stop, the user cancelled".
+@derive(Copy)
+pub struct Flag { priv at: u64 }
+
+pub fn Flag.new() -> Flag needs { Kernel } { Flag { at: alloc(8) } }
+pub fn Flag.set(f: Flag, on: bool) needs { Kernel } { store_u32(f.at, if on { 1 } else { 0 }) }
+pub fn Flag.is_set(f: Flag) -> bool needs { Kernel } { load_u32(f.at) != 0 }
+/// Asks the window to draw a frame, from any thread. egui's `ctx.request_repaint()` for workers.
+@derive(Copy)
+pub struct Waker {
+    /// The address where the window's `HWND` is, or will be once Windows has made it.
+    pub at: u64 = 0
+}
+
+/// For tests and tools without a window: `wake` does nothing.
+pub fn Waker.none() -> Waker { Waker {} }
+pub fn Waker.is_none(w: Waker) -> bool { w.at == 0 }
+/// (A window that isn't there yet will draw anyway.)
+pub fn Waker.wake(w: Waker) needs { Kernel, User } {
+    if w.at == 0 { return }
+    let hwnd = load_u64(w.at)
+    if hwnd != 0 { let _ = User.post_message(hwnd, WM_WAKE, 0, 0) }
+}
+
+/// State that several threads share and that lives until the program ends, such as a hub's.
+///
+/// The handle is a plain copy: hand it to every thread that needs it. One `with` runs at a time, so
+/// keep them short: copy data in or out, and do slow work (files, devices, the network) outside.
+///
+/// Wrap it so the type is written once:
+/// `priv fn NetHub.with<R>(h: NetHub, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }`
+@derive(Copy)
+pub struct Global { priv value: u64, priv lock: u64 }
+
+pub fn Global.new<T: std.Portable + std.Storable>(move value: T) -> Global needs { Kernel } {
+    Global { value: std.hot.box_new_shared<T>(move value), lock: alloc(16) }
+}
+
+/// Runs `body` on the state while no other thread can touch it, and returns its answer.
+/// Traps if `T` isn't the type it was made with, or if `body` itself uses the same `Global` (that
+/// could only wait for itself).
+pub fn Global.with<T: std.Portable + std.Storable, R>(g: Global, body: (mut T) -> R from { body }) -> R needs { Kernel } {
+    let me = Kernel.current_thread_id()
+    assert load_u32(g.lock + 8) != me
+    Kernel.lock(ptr(g.lock))
+    store_u32(g.lock + 8, me)
+    let value = std.hot.box_take<T>(g.value)
+    let out = body(mut value)
+    std.hot.box_put<T>(g.value, move value)
+    store_u32(g.lock + 8, 0)
+    Kernel.unlock(ptr(g.lock))
+    out
+}
+
+/// Names a thread, for `std.sys.Thread.spawn` (see `launched`).
+pub fn named(name: str) -> std.sys.Thread.Options { std.sys.Thread.Options { name: .Some(name.clone()) } }
+/// The same with a stack that suits a thread that mostly waits for Windows.
+pub fn small(name: str) -> std.sys.Thread.Options { std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(256 * 1024) } }
+
+/// Finishes starting a thread that is never joined. The closure can't capture anything: everything it
+/// needs travels in the argument.
+///
+/// `let _ = os.launched(std.sys.Thread.spawn(Job { hub, id }, os.named("net")) { move j => j.run() })`
+///
+/// False if Windows couldn't start it (the argument is dropped). Each start leaves something behind until the program ends: fine for
+/// a worker or something the user clicks. What happens by itself, again and again, is a job for a `Crew`.
+pub fn launched<A: std.Portable>(move made: Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<A>>) -> bool {
+    match move made {
+        .Ok(t) => { detach(move t); true }
+        .Err(_) => false
+    }
+}
+/// Lets a thread run until the program ends: nobody joins it.
+pub fn detach(move t: std.sys.Thread<()>) {
+    match std.hot.try_box_new<std.sys.Thread<()>>(move t) {
+        .Ok(_) => {}
+        .Err(back) => std.sys.Thread.join(move back)
+    }
+}

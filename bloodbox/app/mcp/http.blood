@@ -1,0 +1,402 @@
+/// Just enough HTTP/1.1 for one local endpoint: requests in, JSON or an event stream out. The same code reads the
+/// replies in the stdio bridge. Port of src/mcp/http.rs.
+///
+/// Strict where it matters for safety (sizes, duplicate or odd framing headers, time limits) and nothing more.
+namespace mcp.http
+
+const MAX_HEAD: u64 = 32 * 1024
+pub const MAX_BODY: u64 = 4 * 1024 * 1024
+/// Seconds in which a request that has started must arrive.
+const REQUEST_TIME: f64 = 20.0
+/// A reader that takes nothing for this many seconds is gone.
+const WRITE_TIME: f64 = 20.0
+
+/// Headers that decide who is asking or how the message is framed. Two of one would let different readers see
+/// different requests, so that is refused.
+const ONCE: str = " host origin authorization content-length transfer-encoding mcp-protocol-version mcp-method mcp-name mcp-session-id "
+
+@derive(Eq, Show)
+pub enum Fail {
+    /// The other side closed the connection, or nothing arrived in time.
+    Gone
+    /// The message is malformed or too big: the status to answer with, and why.
+    Bad(u16, str)
+}
+
+@derive(Show)
+pub struct Headers { priv list: Vec<(str, str)> = [] }
+
+/// By lower-case name.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    for i in 0..h.list.len() { if h.list[i].0 == name { return .Some(h.list[i].1.clone()) } }
+    .None
+}
+
+/// The value of `name`, "" without one.
+pub fn Headers.or_empty(h: Headers, name: str) -> str { h.get(name) ?? "" }
+
+/// For tests: headers as they would have been read.
+pub fn Headers.of(list: Vec<(str, str)>) -> Headers { Headers { list: [(std.text.ascii_lower_str(x.0), x.1.clone()) for x in list] } }
+
+/// What else a header's name may be made of.
+const MARKS: str = "!#$%&'*+-.^_`|~"
+
+priv fn is_mark(b: u8) -> bool {
+    for i in 0..MARKS.len() { if MARKS.byte(i) == b { return true } }
+    false
+}
+
+priv fn name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || is_mark(b)
+}
+
+/// The header lines `list[from..]`. What is wrong with them is said with `status`.
+priv fn parse_headers(list: Vec<str>, from: u64, status: u16) -> Headers fails { Fail } {
+    let out: Vec<(str, str)> = []
+    for i in from..list.len() {
+        // A line that starts with white space would continue the previous one; nobody sends those any more.
+        let .Some((k, v)) = mcp.cut(list[i], ':') else { fail Fail.Bad(status, "malformed header") }
+        if k.len() == 0 { fail Fail.Bad(status, "malformed header name") }
+        for b in mcp.bytes(k) { if !name_byte(b) { fail Fail.Bad(status, "malformed header name") } }
+        let start: u64 = 0
+        let end = v.len()
+        while start < end && (v.byte(start) == ' ' || v.byte(start) == '\t') { start += 1 }
+        while end > start && (v.byte(end - 1) == ' ' || v.byte(end - 1) == '\t') { end -= 1 }
+        for at in start..end { if (v.byte(at) < 0x20 && v.byte(at) != '\t') || v.byte(at) == 0x7F { fail Fail.Bad(status, "malformed header value") } }
+        let name = std.text.ascii_lower_str(k)
+        if ONCE.contains(" $name ") { for o in out { if o.0 == name { fail Fail.Bad(status, "repeated header") } } }
+        out.push((move name, v[start..end].clone()))
+    }
+    Headers { list: move out }
+}
+
+@derive(Show)
+pub struct Request {
+    pub method: str = ""
+    /// Without the query.
+    pub path: str = ""
+    pub headers: Headers = Headers {}
+    pub body: Vec<u8> = []
+    /// The client can send another request on this connection.
+    pub keep_alive: bool = true
+}
+
+/// How the end of a body is found.
+@derive(Copy, Eq, Show)
+enum Framing {
+    Len(u64)
+    /// Bytes left in the current chunk, with the line break after it.
+    Chunked(u64)
+    /// Until the connection closes (replies only).
+    Eof
+    Done
+}
+
+/// One end of a connection. `close` it.
+pub struct Conn {
+    pub tcp: os.Tcp
+    priv buf: Vec<u8> = []
+    /// How much of `buf` has been used.
+    priv used: u64 = 0
+    /// Where `recv` writes.
+    priv part: Vec<u8> = []
+}
+
+pub fn Conn.new(tcp: os.Tcp) -> Conn needs { os.Host } {
+    // Replies are written in one go; waiting to batch them would only add delay.
+    tcp.tune(WRITE_TIME)
+    Conn { tcp }
+}
+
+pub fn Conn.close(c: Conn) needs { os.Host } { c.tcp.close() }
+
+/// How many bytes have arrived and aren't used yet.
+pub fn Conn.waiting(c: Conn) -> u64 { c.buf.len() - c.used }
+
+priv fn Conn.take(mut c: Conn, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    v.push_bytes(c.buf[c.used..c.used + n])
+    c.skip(n)
+    v
+}
+
+priv fn Conn.skip(mut c: Conn, n: u64) {
+    c.used += n
+    if c.used == c.buf.len() {
+        c.buf.clear()
+        c.used = 0
+    }
+}
+
+/// Where `what` starts in the unused bytes.
+priv fn Conn.find(c: Conn, what: str) -> Option<u64> {
+    let at = std.bytes.find(c.buf, c.used, c.buf.len(), mcp.bytes(what))
+    if at < c.buf.len() { .Some(at - c.used) } else { .None }
+}
+
+/// Reads what has arrived into the buffer, waiting until `deadline` for it. False at the end of the stream.
+priv fn Conn.fill(mut c: Conn, deadline: os.Instant) -> bool needs { os.Host } fails { Fail } {
+    if c.used > 0 {
+        c.buf.consume(c.used)
+        c.used = 0
+    }
+    let left = deadline.since(os.now())
+    if left <= 0.0 || !c.tcp.ready(left) { fail Fail.Gone }
+    if c.part.len() == 0 { c.part = Vec.filled(16 * 1024, 0u8) }
+    let .Some(n) = c.tcp.recv(mut c.part) else { fail Fail.Gone } // reset
+    if n == 0 { return false }
+    c.buf.push_bytes(c.part[0..n])
+    true
+}
+
+/// The text up to the blank line. Waits `idle` seconds for the first byte, then REQUEST_TIME for the rest.
+priv fn Conn.head(mut c: Conn, idle: f64) -> str needs { os.Host } fails { Fail } {
+    let deadline = os.now().plus(if c.waiting() == 0 { idle } else { REQUEST_TIME })
+    loop {
+        // Tolerate a stray line break between requests.
+        while c.waiting() >= 2 && c.buf[c.used] == '\r' && c.buf[c.used + 1] == '\n' { c.skip(2) }
+        if c.find("\r\n\r\n") is .Some(end) {
+            if end > MAX_HEAD { fail Fail.Bad(431, "headers too large") }
+            let head = c.take(end + 4)
+            return std.text.from_utf8_lossy(head[0..end])
+        }
+        if c.waiting() > MAX_HEAD { fail Fail.Bad(431, "headers too large") }
+        let first = c.waiting() == 0
+        if !c.fill(deadline)? { fail Fail.Gone }
+        if first { deadline = os.now().plus(REQUEST_TIME) }
+    }
+}
+
+/// The next piece of a body, None at its end.
+priv fn Conn.piece(mut c: Conn, mut f: Framing, deadline: os.Instant) -> Option<Vec<u8>> needs { os.Host } fails { Fail } {
+    loop {
+        let here = c.waiting()
+        match f {
+            .Done => return .None
+            .Eof => if here > 0 { return .Some(c.take(here)) }
+            .Len(left) => {
+                if left == 0 { return .None }
+                if here > 0 {
+                    let n = std.num.min(here, left)
+                    f = .Len(left - n)
+                    return .Some(c.take(n))
+                }
+            }
+            .Chunked(left) => {
+                if left == 0 {
+                    if c.find("\r\n") is .Some(end) {
+                        let line = c.take(end + 2)
+                        let .Some(size) = chunk_size(line[0..end]) else { fail Fail.Bad(400, "malformed chunk") }
+                        if size == 0 {
+                            c.trailers(deadline)?
+                            f = .Done
+                            return .None
+                        }
+                        // The chunk and the line break after it.
+                        f = .Chunked(size + 2)
+                        continue
+                    }
+                    if here > 1024 { fail Fail.Bad(400, "malformed chunk") }
+                } else if left > 2 && here > 0 {
+                    let n = std.num.min(here, left - 2)
+                    f = .Chunked(left - n)
+                    return .Some(c.take(n))
+                } else if left == 2 && here >= 2 {
+                    // The line break is checked once both bytes are here, never passed on.
+                    let end = c.take(2)
+                    if end[0] != '\r' || end[1] != '\n' { fail Fail.Bad(400, "malformed chunk") }
+                    f = .Chunked(0)
+                    continue
+                }
+            }
+        }
+        if !c.fill(deadline)? {
+            if f == .Eof { return .None }
+            fail Fail.Gone
+        }
+    }
+}
+
+/// After the last chunk: skips everything up to the blank line.
+priv fn Conn.trailers(mut c: Conn, deadline: os.Instant) needs { os.Host } fails { Fail } {
+    loop {
+        if c.find("\r\n") is .Some(end) {
+            c.skip(end + 2)
+            if end == 0 { return }
+        } else if c.waiting() > MAX_HEAD { fail Fail.Bad(400, "malformed chunk") } else if !c.fill(deadline)? { fail Fail.Gone }
+    }
+}
+
+/// "1a;extension" in hex.
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let .Some(text) = (try std.text.from_utf8_slice(line)).ok() else { return .None }
+    let s = mcp.trim(mcp.before(text, ';'))
+    if s.len() == 0 || s.len() > 8 { return .None }
+    let v: u64 = 0
+    for b in mcp.bytes(s) {
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u64()
+    }
+    .Some(v)
+}
+
+/// The body's framing; `none` when the headers don't say.
+priv fn framing(h: Headers, none: Framing, status: u16) -> Framing fails { Fail } {
+    let coding = h.get("transfer-encoding")
+    let length = h.get("content-length")
+    if coding is .Some(t) {
+        if length is .Some(_) { fail Fail.Bad(status, "both Content-Length and Transfer-Encoding") }
+        if !mcp.same_fold(t, "chunked") { fail Fail.Bad(status, "unsupported Transfer-Encoding") }
+        return .Chunked(0)
+    }
+    let .Some(n) = length else { return none }
+    if n.len() == 0 || n.len() > 12 { fail Fail.Bad(status, "malformed Content-Length") }
+    let v: u64 = 0
+    for b in mcp.bytes(n) {
+        if b < '0' || b > '9' { fail Fail.Bad(status, "malformed Content-Length") }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Len(v)
+}
+
+// ------------------------------------------------------------------ server side
+
+/// The first line of a request: method, path without the query, HTTP/1.1.
+priv fn first_line(line: str) -> (str, str, bool) fails { Fail } {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) != ' ' { continue }
+        parts.push(line[from..i].clone())
+        from = i + 1
+    }
+    parts.push(line[from..].clone())
+    if parts.len() != 3 || parts[0].len() == 0 { fail Fail.Bad(400, "malformed request line") }
+    for b in mcp.bytes(parts[0]) { if b < 'A' || b > 'Z' { fail Fail.Bad(400, "malformed request line") } }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { fail Fail.Bad(505, "HTTP version not supported") }
+    // "/mcp?x" or, through a proxy, "http://127.0.0.1:4527/mcp?x".
+    let target: str = parts[1].clone()
+    if target.starts_with("http://") {
+        let slash: u64 = 7
+        while slash < target.len() && target.byte(slash) != '/' { slash += 1 }
+        target = if slash < target.len() { target[slash..].clone() } else { "/" }
+    }
+    let end: u64 = 0
+    while end < target.len() && target.byte(end) != '?' && target.byte(end) != '#' { end += 1 }
+    (parts[0].clone(), target[0..end].clone(), parts[2] == "HTTP/1.1")
+}
+
+/// The next request. Waits up to `idle` seconds for one to start.
+pub fn Conn.read_request(mut c: Conn, idle: f64) -> Request needs { os.Host } fails { Fail } {
+    let head = c.head(idle)?
+    let deadline = os.now().plus(REQUEST_TIME)
+    let lines = mcp.lines(head)
+    let (method, path, http11) = first_line(if lines.len() > 0 { lines[0] } else { "" })?
+    let headers = parse_headers(lines, 1, 400)?
+    let conn = std.text.ascii_lower_str(headers.or_empty("connection"))
+    let keep_alive = if http11 { !conn.contains("close") } else { conn.contains("keep-alive") }
+
+    let f = framing(headers, .Len(0), 400)?
+    if f is .Len(n) && n > MAX_BODY { fail Fail.Bad(413, "request too large") }
+    if mcp.same_fold(headers.or_empty("expect"), "100-continue") && f != .Len(0) { write_all(c.tcp, "HTTP/1.1 100 Continue\r\n\r\n")? }
+    let body: Vec<u8> = []
+    loop {
+        let .Some(p) = c.piece(mut f, deadline)? else { break }
+        body.push_bytes(p)
+        if body.len() > MAX_BODY { fail Fail.Bad(413, "request too large") }
+    }
+    Request { method: move method, path: move path, headers: move headers, body: move body, keep_alive }
+}
+
+priv fn write_all(tcp: os.Tcp, text: str) needs { os.Host } fails { Fail } { if !tcp.send(mcp.bytes(text)) { fail Fail.Gone } }
+
+/// A whole reply. `extra` is header lines, each ending in a line break.
+pub fn reply(tcp: os.Tcp, status: u16, kind: str, extra: str, body: str, keep_alive: bool) needs { os.Host } fails { Fail } {
+    let kind_line: str = if body.len() == 0 { "" } else { "Content-Type: $kind\r\n" }
+    let conn: str = if keep_alive { "keep-alive" } else { "close" }
+    write_all(tcp, "HTTP/1.1 $status ${reason(status)}\r\n${kind_line}Content-Length: ${body.len()}\r\n$COMMON${extra}Connection: $conn\r\n\r\n$body")?
+}
+
+/// Starts an event stream; `event` and `end_events` go on with it.
+pub fn start_events(tcp: os.Tcp) needs { os.Host } fails { Fail } {
+    write_all(tcp, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n${COMMON}Connection: keep-alive\r\n\r\n")?
+}
+
+priv fn chunk(tcp: os.Tcp, text: str) needs { os.Host } fails { Fail } { write_all(tcp, "${std.text.fmt_hex_u64(text.len(), 0)}\r\n$text\r\n")? }
+
+/// One message (a single line of JSON) on the event stream.
+pub fn event(tcp: os.Tcp, message: str) needs { os.Host } fails { Fail } { chunk(tcp, "event: message\ndata: $message\n\n")? }
+
+/// Keeps a quiet event stream from looking dead.
+pub fn still_here(tcp: os.Tcp) needs { os.Host } fails { Fail } { chunk(tcp, ": still here\n\n")? }
+
+pub fn end_events(tcp: os.Tcp) needs { os.Host } fails { Fail } { write_all(tcp, "0\r\n\r\n")? }
+
+// ------------------------------------------------------------------ client side (the bridge)
+
+/// Sends one message and hands every message of the reply to `got`. Returns the status and session header.
+pub fn Conn.post(mut c: Conn, host: str, extra: str, body: str, wait: f64, got: (str) -> ()) -> (u16, Option<str>) needs { os.Host } fails { Fail } {
+    write_all(c.tcp, "POST /mcp HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+    let head = c.head(wait)?
+    let lines = mcp.lines(head)
+    let .Some(status) = status_of(if lines.len() > 0 { lines[0] } else { "" }) else { fail Fail.Bad(502, "malformed reply") }
+    let headers = parse_headers(lines, 1, 502)?
+    let session = headers.get("mcp-session-id")
+    let f = framing(headers, .Eof, 502)?
+    let events = headers.or_empty("content-type").starts_with("text/event-stream")
+    let all: Vec<u8> = []
+    // An event stream sends something at least every few seconds (see `still_here`).
+    loop {
+        let .Some(p) = c.piece(mut f, os.now().plus(wait))? else { break }
+        // The end of an event is searched for from here on.
+        let from = all.len().saturating_sub(1)
+        all.push_bytes(p)
+        if !events { continue }
+        loop {
+            let end = std.bytes.find(all, from, all.len(), mcp.bytes("\n\n"))
+            if end == all.len() { break }
+            let text = std.text.from_utf8_lossy(all[0..end])
+            all.consume(end + 2)
+            from = 0
+            let data: str = ""
+            let any = false
+            for l in mcp.lines(text) {
+                if !l.starts_with("data:") { continue }
+                if any { data.push("\n") }
+                any = true
+                let from: u64 = if l.starts_with("data: ") { 6 } else { 5 }
+                data.push(l[from..])
+            }
+            if any { got(data) }
+        }
+    }
+    if !events && all.len() > 0 { got(std.text.from_utf8_lossy(all)) }
+    (status, move session)
+}
+
+/// "HTTP/1.1 200 OK" → 200
+priv fn status_of(line: str) -> Option<u16> {
+    let .Some((_, rest)) = mcp.cut(line, ' ') else { return .None }
+    if mcp.number(mcp.before(rest, ' '), 65535) is .Some(n) { .Some(n.to_u16()) } else { .None }
+}
+
+const COMMON: str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        202 => "Accepted"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => "Error"
+    }
+}

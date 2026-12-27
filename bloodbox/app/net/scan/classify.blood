@@ -1,0 +1,348 @@
+/// What kind of device is this, and what does it run? Evidence-weighted guesses. Port of `src/net/scan/classify.rs`.
+///
+/// Every signal adds points to one or more kinds; the best score wins (ties go to the earlier kind in
+/// `KINDS`), and fewer than 3 points means "Unknown". Rough weights:
+/// - 8–10: near-certain (an "iPhone" name, an Apple model identifier, a Sonos UPnP ZonePlayer, a printer queue)
+/// - 5–7: strong (UPnP device types, distinctive services and ports like 62078 iOS sync or 1400 Sonos)
+/// - 2–4: hints (vendor, generic services like SMB or SSH, a private MAC on a phone-ish device)
+///
+/// The OS hint prefers explicit evidence (model names, SSH/HTTP banners, Windows-only ports), then the kind
+/// plus vendor, then the reply TTL: Windows starts at 128, Linux, Android, macOS and iOS at 64, network gear at 255.
+namespace net.scan.classify
+
+// In the tables a letter stands for a kind and another for an OS, so all rules together are 8 KB of plain text.
+
+/// The letters of the kinds, in order of precedence.
+priv const KINDS: str = "RCPBTSIVGNH"
+
+pub fn kind_of(letter: u8) -> Option<net.DeviceKind> {
+    match letter {
+        'R' => .Some(.Router)
+        'C' => .Some(.Computer)
+        'P' => .Some(.Phone)
+        'B' => .Some(.Tablet)
+        'T' => .Some(.Tv)
+        'S' => .Some(.Speaker)
+        'I' => .Some(.Printer)
+        'V' => .Some(.Camera)
+        'G' => .Some(.Console)
+        'N' => .Some(.Nas)
+        'H' => .Some(.Iot)
+        _ => .None
+    }
+}
+
+priv fn os_name(letter: u8) -> str {
+    match letter {
+        'i' => "iOS"
+        'p' => "iPadOS"
+        'm' => "macOS"
+        't' => "tvOS"
+        'A' => "Apple"
+        'a' => "Android"
+        'v' => "Android TV"
+        'c' => "Google Cast"
+        'g' => "Google TV"
+        'f' => "Fire OS"
+        'w' => "Windows"
+        'l' => "Linux"
+        'h' => "ChromeOS"
+        'r' => "Roku OS"
+        'o' => "webOS"
+        'z' => "Tizen"
+        'x' => "Xbox OS"
+        's' => "PlayStation OS"
+        'n' => "Nintendo OS"
+        'd' => "Network device"
+        'u' => "Linux / Unix"
+        _ => "Embedded"
+    }
+}
+
+/// `<kind><weight><os or ->:<needle>|` per rule; the weights A and B are 10 and 11.
+///
+/// Names are matched against " word word " text; a leading/trailing space anchors a needle to a word boundary.
+/// In this order: Apple; Android and other phones and tablets; computers; TVs and streaming; speakers; consoles;
+/// printers; storage; cameras; network gear (mesh nodes, access points, switches); smart home.
+priv const NAME_RULES: str = """
+    P9i:iphone|B9p:ipad|C9m:macbook|C9m:imac|C9m: mac mini|C9m:macmini|C9m: mac pro|C9m: mac studio|C9m: mac14 |
+    C9m: mac15 |C9m: mac16 |TAt:apple tv|TAt:appletv|SAA:homepod|SAA:audioaccessory|
+    TBv:android tv|TBv:androidtv|BAa:galaxy tab|P7a:galaxy|P7a:pixel|P7a: android|P7a:oneplus|P7a:redmi|P6a: moto |
+    P5a:motorola|P5a: sm g|P5a: sm s9|P4a: sm a|P7a:xperia|B8f: kindle|B8f: fire hd|
+    C8w: desktop |C8w: laptop |C5-: workstation |C5-: pc |C5w: windows|C5w: surface|C7-:thinkpad|C8h:chromebook|
+    C6l:raspberrypi|C6l:raspberry|C5l: ubuntu|C4l: debian|C5l: fedora|C4l: linux|
+    T9c:chromecast|T9g:google tv|T9g:googletv|T9r: roku|T9f:fire tv|T9f:firetv|T9-:bravia|T8o:webos|T8z:tizen|
+    T8-: vizio|T7-:hisense|T8-:smarttv|T8-:smart tv|T6v: shield|T7-: tv |
+    S9-: sonos|S9-:zoneplayer|SAc:google home|SAc:googlehome|SAc:nest mini|SAc:nest audio|SAc:home mini|SAc:nest hub|
+    S7f: echo|S7f: alexa|S7-:speaker|S8-:soundbar|S7-: bose|S7-: denon|S7-:marantz|S7-: heos|S8-:bluesound|
+    S4-: receiver|
+    GAx: xbox|GAs:playstation|G9s: ps4|G9s: ps5|GAn:nintendo|G8l:steamdeck|G8l:steam deck|
+    I9-:printer|IA-:laserjet|IA-:officejet|IA-:deskjet|IA-:pagewide|I6-: envy |I8-: epson|IA-:ecotank|I9-:workforce|
+    I8-: brother|I8-: mfc |I6-: canon|IA-:pixma|IA-:imageclass|I9-:lexmark|I9-: xerox|I9-:kyocera|I9-: ricoh|
+    IA-:bizhub|
+    NAl:synology|NAl:diskstation|NAl:rackstation|NAl: qnap|N8-: nas |N5-: nas|NA-:truenas|NA-:freenas|NAl:unraid|
+    NAl:readynas|N9l:mycloud|N9l:my cloud|NAl:terramaster|NAl:asustor|
+    V9-:camera|V7-: cam |V9-:ipcam|V8-:webcam|V9-:doorbell|V9-:reolink|V9-:hikvision|V9-: dahua|V9-:amcrest|V7-: wyze|
+    V8-: arlo|V6-: eufy|V9-:foscam|V9-: ezviz|
+    R9d: router|R6d: gateway|R9d: eero|R9d: orbi|R8d: deco |R7d: unifi|R7d: ubnt|R9d:mikrotik|R9l:openwrt|R5d: mesh|
+    R8d:extender|R8d:repeater|R9d:access point|R4d: switch |
+    H9l:homeassistant|H9l:home assistant|H9l:hassio|H7-: esp |H9-: esp32|H9-: esp8266|H8-:espressif|H9-:tasmota|
+    H9-: shelly|H8-: tuya|H9-: wled|H7-: plug|H8-: bulb|H6-: lamp|H5-: light|H7-: hue |HA-:hue bridge|H9-: lifx|
+    H9-:nanoleaf|H8-: kasa|H9-: wemo|H9-:meross|H9-: myq|H9-:ecobee|H9-:thermostat|H5-: nest |H9-:smartthings|
+    H9-:hubitat|H9-:switchbot|H9-: aqara|H9-: roomba|H9-:irobot|H9-:roborock|H7-: vacuum|H8-:sprinkler|H9-:rachio|
+    H6-: sensor|H8-:tibber|H8-:doorlock|
+    """
+
+/// mDNS service types (without ".local"), then SSDP/UPnP device types (lowercase substrings).
+priv const SERVICE_RULES: str = """
+    P7i:_apple-mobdev2._tcp|P2A:_companion-link._tcp|P2A:_rdlink._tcp|T3-:_airplay._tcp|S3-:_raop._tcp|
+    T2-:_sleep-proxy._udp|T6c:_googlecast._tcp|T9v:_androidtvremote|T8f:_amzn-wplay._tcp|S7f:_amzn-alexa._tcp|
+    T9-:_viziocast._tcp|SA-:_sonos._tcp|S4-:_spotify-connect._tcp|S8-:_bose|I7-:_ipp._tcp|I7-:_ipps._tcp|
+    I8-:_printer._tcp|I9-:_pdl-datastream._tcp|I6-:_uscan._tcp|I6-:_scanner._tcp|H7-:_hap._tcp|H8-:_hap._udp|
+    H3-:_matter._tcp|H6-:_matterc._udp|HA-:_hue._tcp|HA-:_esphomelib._tcp|HA-:_shelly._tcp|HA-:_wled._tcp|
+    H8-:_arduino._tcp|HA-:_nanoleafapi._tcp|HA-:_lutron._tcp|H7-:_miio._udp|H7-:_elg._tcp|H9l:_home-assistant._tcp|
+    VA-:_axis-video._tcp|V7-:_psia._tcp|V4-:_rtsp._tcp|N5-:_adisk._tcp|N3-:_afpovertcp._tcp|N4-:_nfs._tcp|
+    C3-:_smb._tcp|C3l:_workstation._tcp|C3-:_ssh._tcp|C2-:_sftp-ssh._tcp|C4-:_rfb._tcp|C6w:_nvstream|
+    R9d::device:internetgatewaydevice|R8d::device:wandevice|R7d::device:wfadevice|SA-::device:zoneplayer|
+    T5-::device:mediarenderer|N3-::device:mediaserver|IA-::device:printer|I6-::device:scanner|
+    VA-::device:digitalsecuritycamera|T6-:dial-multiscreen-org:device:dial|TAr:roku-com:device|H9-:belkin:device|
+    H9-::device:binarylight|H9-::device:dimmablelight|H9-::device:hvac|T9z:samsung.com:device:remotecontrolreceiver|
+    T4-:schemas-sony-com|
+    """
+
+/// Whole words of vendor names (lowercase, punctuation as spaces).
+priv const VENDOR_RULES: str = """
+    S7-:sonos|S6-:bose|S4-:harman|S5-:sound united|S5-:denon|S5-:bang olufsen|T7-:roku|T6-:vizio|T5-:hisense|T4-:tcl|
+    T3-:lg electronics|G7-:nintendo|G7-:sony interactive|G5-:valve|P2-:samsung|T2-:google|S3-:amazon|P4-:motorola|
+    P5-:oneplus|P3-:xiaomi|P4-:oppo|P4-:vivo|P3-:huawei|P3-:honor|P4-:realme|P2-:zte|H6-:espressif|H7-:tuya|
+    H7-:shelly|H7-:allterco|H7-:signify|H7-:philips lighting|H7-:lifx|H7-:nanoleaf|H7-:ecobee|H5-:nest|H4-:belkin|
+    H7-:chamberlain|H7-:irobot|H7-:ecovacs|H7-:roborock|H7-:broadlink|H7-:itead|H7-:lutron|H6-:leviton|H7-:meross|
+    H7-:govee|H7-:tado|H6-:netatmo|V5-:ring|V5-:wyze|V6-:arlo|V7-:hikvision|V7-:dahua|V7-:reolink|V7-:amcrest|
+    V7-:axis communications|V6-:hanwha|V7-:ezviz|N7-:synology|N7-:qnap|N4-:western digital|N4-:buffalo|N7-:asustor|
+    N7-:terramaster|I5-:epson|I6-:brother|I4-:canon|I6-:lexmark|I6-:xerox|I6-:kyocera|I6-:ricoh|I6-:konica|
+    I2-:hewlett|I2-:hp inc|R6-:eero|R5-:ubiquiti|R4-:netgear|R2-:tp link|R5-:linksys|R5-:arris|R5-:technicolor|
+    R5-:sagemcom|R5-:zyxel|R6-:mikrotik|R4-:cisco|R5-:meraki|R5-:aruba|R5-:ruckus|R5-:juniper|R5-:fortinet|
+    R5-:draytek|R4-:avm|R5-:plume|R3-:d link|R3-:tenda|C5-:raspberry|C4-:intel|C2-:realtek|C4-:dell|C3-:lenovo|
+    C4-:micro star|C4-:asrock|C4-:gigabyte|C4-:giga byte|C3-:asustek|C4-:framework|C3-:liteon|C3-:lite on|
+    C2-:azurewave|C5-:vmware|C5-:parallels|C2-:microsoft|
+    """
+
+/// Open TCP ports (from the quick probe or a full scan): kind, weight and OS.
+priv const PORT_RULES: [(u16, u8, i32, u8); 40] = [
+    (62078, 'P', 7, 'i'), (8009, 'T', 4, 'c'), (8008, 'T', 2, '-'), (8060, 'T', 9, 'r'), (8001, 'T', 3, 'z')
+    (8002, 'T', 3, 'z'), (6466, 'T', 6, 'v'), (7000, 'T', 2, '-'), (1400, 'S', 8, '-'), (9100, 'I', 7, '-')
+    (631, 'I', 4, '-'), (515, 'I', 5, '-'), (554, 'V', 4, '-'), (8554, 'V', 3, '-'), (34567, 'V', 8, '-')
+    (37777, 'V', 8, '-'), (8899, 'V', 3, '-'), (5001, 'N', 4, '-'), (5000, 'N', 1, '-'), (548, 'N', 3, '-')
+    (6690, 'N', 6, '-'), (32400, 'N', 3, '-'), (3389, 'C', 6, 'w'), (135, 'C', 4, 'w'), (139, 'C', 2, '-')
+    (445, 'C', 3, '-'), (5985, 'C', 5, 'w'), (22, 'C', 2, '-'), (5900, 'C', 3, '-'), (3283, 'C', 5, 'm')
+    (53, 'R', 3, '-'), (7547, 'R', 4, 'd'), (8291, 'R', 9, 'd'), (8123, 'H', 7, 'l'), (1883, 'H', 2, '-')
+    (9999, 'H', 3, '-'), (6668, 'H', 7, '-'), (55443, 'H', 8, '-'), (9295, 'G', 6, '-'), (3074, 'G', 4, '-')
+]
+
+@derive(Copy)
+priv struct Score { pts: [i32; 11] = [0; 11], os: u8 = '-', os_weight: i32 = 0 }
+
+priv fn Score.add(mut s: Score, kind: u8, w: i32) {
+    for i in 0..KINDS.len() { if KINDS.byte(i) == kind { s.pts[i] += w } }
+}
+
+/// The strongest evidence wins, the first of equals.
+priv fn Score.os(mut s: Score, os: u8, w: i32) {
+    if os != '-' && (s.os == '-' || w > s.os_weight) { s.os = os; s.os_weight = w }
+}
+
+priv fn Score.best(s: Score) -> net.DeviceKind {
+    let (best, top): (Option<net.DeviceKind>, i32) = (.None, 2)
+    for i in 0..KINDS.len() { if s.pts[i] > top { best = kind_of(KINDS.byte(i)); top = s.pts[i] } }
+    best ?? .Unknown
+}
+
+/// Appends `s` in lowercase, words separated by single spaces: "Johns-iPhone.local" -> " johns iphone local ".
+priv fn push_words(mut out: str, s: str) {
+    out.push(" ")
+    let gap = true
+    for c in s.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            // The one letter whose lowercase form is two characters.
+            if c == 0x130 { out.push("i\u{307}") } else { out.push_scalar(std.text.lower_char(std.text.Char(c))) }
+            gap = false
+        } else if !gap {
+            out.push(" ")
+            gap = true
+        }
+    }
+    if !gap { out.push(" ") }
+}
+
+priv fn words(s: str) -> str {
+    let out: str = ""
+    push_words(mut out, s)
+    out
+}
+
+@derive(Copy)
+priv struct Rule { kind: u8, weight: i32, os: u8, from: u64, to: u64 }
+
+/// The rule at `at` in a table (its needle is `table[from..to]`), and moves `at` to the next one.
+priv fn next_rule(table: str, mut at: u64) -> Option<Rule> {
+    let t: [u8] = table
+    if at < t.len() && t[at] == '\n' { at += 1 }
+    if at >= t.len() { return .None }
+    let weight = if t[at + 1] >= 'A' { t[at + 1] - 'A' + 10 } else { t[at + 1] - '0' }
+    let to = t.find_byte(at, t.len(), '|')
+    let r = Rule { kind: t[at], weight: weight.to_i32(), os: t[at + 2], from: at + 4, to }
+    at = to + 1
+    .Some(r)
+}
+
+priv fn apply_rules(text: str, mut s: Score, table: str) {
+    let at: u64 = 0
+    while next_rule(table, mut at) is .Some(r) {
+        if text.contains(table[r.from..r.to]) { s.add(r.kind, r.weight); s.os(r.os, r.weight) }
+    }
+}
+
+/// Run-together names ("KitchenSonos", "MyDesktop"): anchored needles found inside a longer word count a
+/// little less. Short needles are skipped ("arlo" is in "carlos", "nest" in "honest").
+priv fn apply_run_together(text: str, mut s: Score) {
+    let at: u64 = 0
+    while next_rule(NAME_RULES, mut at) is .Some(r) {
+        let needle: view str = NAME_RULES[r.from..r.to]
+        let n: view str = needle.trim_view()
+        let long_enough = n.len() >= 5 || n == "xbox" || n == "roku" || n == "eero" || n == "orbi"
+        if n.len() < needle.len() && long_enough && !n.contains(" ") && !text.contains(needle) && text.contains(n) {
+            s.add(r.kind, r.weight - 2)
+            s.os(r.os, r.weight - 2)
+        }
+    }
+}
+
+/// Apple model identifiers ("iPhone14,2", "AppleTV11,1", "AudioAccessory5,1", "MacBookPro18,3", "Mac14,2").
+priv fn apple_model(model: str, mut s: Score) {
+    let m = std.text.ascii_lower_str(model)
+    let (kind, os): (u8, u8) = if m.starts_with("iphone") { ('P', 'i') }
+        else if m.starts_with("ipad") { ('B', 'p') }
+        else if m.starts_with("appletv") || m.starts_with("j305") || m.starts_with("j255") { ('T', 't') }
+        else if m.starts_with("audioaccessory") { ('S', 'A') }
+        else if m.starts_with("mac") || m.starts_with("imac") { ('C', 'm') }
+        else { return }
+    s.add(kind, 10)
+    s.os(os, 10)
+}
+
+priv fn has_port(d: net.Device, n: u16) -> bool {
+    for p in d.ports { if p.port == n { return true } }
+    false
+}
+
+priv fn contains_any(s: str, needles: [str]) -> bool {
+    for n in needles { if s.contains(n) { return true } }
+    false
+}
+
+/// Everything the device is called, as " word word " text, including the user's own label.
+priv fn names_of(d: net.Device) -> str {
+    let text: str = ""
+    if d.custom_name is .Some(n) { push_words(mut text, n) }
+    if d.remembered is .Some(n) { push_words(mut text, n) }
+    if d.hostname is .Some(n) { push_words(mut text, n) }
+    if d.mdns is .Some(n) { push_words(mut text, n) }
+    if d.netbios is .Some(n) { push_words(mut text, n) }
+    if d.upnp is .Some(u) {
+        if u.friendly_name is .Some(n) { push_words(mut text, n) }
+        if u.model is .Some(n) { push_words(mut text, n) }
+        if u.manufacturer is .Some(n) { push_words(mut text, n) }
+    }
+    if d.model_hint is .Some(n) { push_words(mut text, n) }
+    text
+}
+
+/// Advertised services and UPnP device types, lowercase.
+priv fn services_of(d: net.Device) -> str {
+    let svc: str = ""
+    for x in d.services { svc.push(std.text.ascii_lower_str(x)); svc.push(" ") }
+    if d.upnp is .Some(u) && u.device_type is .Some(t) { svc.push(std.text.ascii_lower_str(t)); svc.push(" ") }
+    svc
+}
+
+priv fn apply_vendor(d: net.Device, vendor: str, mut s: Score) {
+    // Whole words only: "ring" must not match "Engineering".
+    let matched = false
+    let at: u64 = 0
+    while next_rule(VENDOR_RULES, mut at) is .Some(r) {
+        if vendor.contains(" ${VENDOR_RULES[r.from..r.to]} ") { s.add(r.kind, r.weight); matched = true }
+    }
+    // The OUI table's own cautious hint, weaker than names, services and ports.
+    if !matched && d.mac is .Some(m) && net.oui.kind_letter(m) is .Some(k) { s.add(k, 3) }
+}
+
+/// SSH and HTTP servers often name the OS.
+priv fn apply_banner(banner: str, mut s: Score) {
+    let b = std.text.ascii_lower_str(banner)
+    if contains_any(b, ["windows", "microsoft-httpapi", "microsoft-iis"]) { s.os('w', 7) }
+    else if contains_any(b, ["ubuntu", "debian", "raspbian", "fedora"]) { s.os('l', 7) }
+    else if contains_any(b, ["dropbear", "openwrt", "lighttpd", "busybox"]) { s.os('l', 4) }
+}
+
+/// Recompute `kind` and `os_hint` from everything known about the device.
+pub fn apply(mut d: net.Device) {
+    if d.is_self {
+        d.kind = .ThisPc
+        d.os_hint = .Some("Windows")
+        return
+    }
+    let s = Score {}
+    let vendor = if d.vendor is .Some(v) { words(v) } else { "" }
+    let apple = vendor.contains(" apple ")
+
+    let text = names_of(d)
+    apply_rules(text, mut s, NAME_RULES)
+    apply_run_together(text, mut s)
+    if d.model_hint is .Some(m) { apple_model(m, mut s) }
+    // A device that calls itself Ubuntu or Linux is, whatever model its AirPlay emulator claims.
+    if contains_any(text, [" ubuntu", " debian", " fedora", " linux", "raspberry", " raspbian"]) { s.os('l', 11) }
+    if d.upnp is .Some(u) && u.model is .Some(m) { apple_model(m, mut s) }
+
+    let svc = services_of(d)
+    apply_rules(svc, mut s, SERVICE_RULES)
+    // A Cast device that calls itself a speaker / display is a speaker; an AirPlay target with only
+    // audio (RAOP but no video) too.
+    if svc.contains("_googlecast._tcp") && (text.contains(" home ") || text.contains(" nest ")) { s.add('S', 6) }
+
+    for p in d.ports {
+        for (port, kind, w, os) in PORT_RULES { if p.port == port { s.add(kind, w); s.os(os, w) } }
+    }
+    // 5000 + 7000 is macOS's AirPlay receiver, not a NAS.
+    if apple && has_port(d, 5000) && has_port(d, 7000) { s.add('C', 3); s.add('N', -1) }
+
+    if !vendor.is_empty() { apply_vendor(d, vendor, mut s) }
+    // Private (randomized) MACs are mostly phones, tablets and laptops on Wi-Fi.
+    if d.randomized_mac { s.add('P', 2) }
+    let ttl = d.ttl ?? 0
+    // Unnamed Windows boxes: TTL 128 plus SMB/RDP.
+    if ttl >= 65 && ttl <= 128 && (has_port(d, 445) || has_port(d, 3389) || has_port(d, 135)) { s.add('C', 3); s.os('w', 6) }
+
+    for p in d.ports { if p.banner is .Some(b) { apply_banner(b, mut s) } }
+    if d.server_hint is .Some(server) {
+        let sv = std.text.ascii_lower_str(server)
+        if sv.contains("windows") || sv.contains("microsoft") { s.os('w', 5) }
+        else if sv.contains("linux") { s.os('l', 3) }
+    }
+
+    d.kind = if d.is_gateway { .Router } else { s.best() }
+    let os = os_of(s, d.kind, apple, ttl)
+    d.os_hint = if os == '-' { .None } else { .Some(os_name(os)) }
+}
+
+/// Explicit evidence first, then what the kind and vendor imply, then the reply's TTL. `-` when nothing says.
+priv fn os_of(s: Score, kind: net.DeviceKind, apple: bool, ttl: u8) -> u8 {
+    if s.os != '-' && s.os_weight >= 4 { return s.os }
+    if apple { return match kind { .Phone => 'i', .Tablet => 'p', .Computer => 'm', .Tv => 't', _ => 'A' } }
+    if kind is .Phone | .Tablet && ttl <= 64 { return 'a' }
+    if kind is .Router { return 'd' }
+    if s.os != '-' || ttl == 0 { return s.os }
+    if ttl <= 64 { return 'u' }
+    if ttl <= 128 { return 'w' }
+    // Plugs, bulbs and cameras run tiny stacks that also start at 255.
+    if kind is .Unknown { 'd' } else { 'e' }
+}

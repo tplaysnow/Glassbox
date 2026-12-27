@@ -1,0 +1,188 @@
+/// Thin Win32 helpers: acrylic backdrop, exe icons, ending processes, elevation. Port of `src/win.rs`.
+namespace win
+
+priv const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20
+priv const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33
+priv const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38
+priv const DWMWCP_ROUND: i32 = 2
+priv const DWMSBT_NONE: i32 = 1
+priv const DWMSBT_TRANSIENTWINDOW: i32 = 3
+priv const TICKS_PER_SEC: i64 = 10_000_000
+
+priv fn set_attr(hwnd: u64, what: u32, value: i32) -> bool needs { os.Host } {
+    let v = value
+    os.Dwm.set_attribute(hwnd, what, mut v, 4) >= 0
+}
+
+/// Dark mode + rounded corners + the Windows 11 acrylic system backdrop.
+/// Returns true if the blurred backdrop was accepted by DWM.
+pub fn apply_glass(hwnd: u64) -> bool needs { os.Host } {
+    let _ = set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1)
+    let _ = set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)
+    // Extending the frame makes DWM paint ghost caption buttons over our custom title bar,
+    // so it is opt-in (GLASSBOX_EXTEND=1) for experiments only.
+    if os.env("GLASSBOX_EXTEND") is .Some(_) {
+        let _ = os.Dwm.extend_frame(hwnd, os.Margins { left: -1, right: -1, top: -1, bottom: -1 })
+    }
+    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
+}
+
+/// Switch between frosted acrylic and clear (unblurred) glass at runtime.
+pub fn set_backdrop(hwnd: u64, frosted: bool) -> bool needs { os.Host } {
+    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, if frosted { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE })
+}
+
+pub fn com_init() needs { os.Host } { let _ = os.Shell.co_init(.None, os.COINIT_APARTMENTTHREADED) }
+
+pub fn is_admin() -> bool needs { os.Host } { os.Shell.is_admin() != 0 }
+
+/// Opens `file` the way Explorer would, or with `verb` ("runas"). True if Windows started it.
+pub fn shell_open(verb: str, file: str) -> bool needs { os.Host } {
+    os.Shell.execute(0, os.wide(verb), os.wide(file), .None, .None, os.SW_SHOWNORMAL) > 32
+}
+
+pub fn relaunch_as_admin() -> bool needs { os.Host } { shell_open("runas", os.exe_path()) }
+
+/// Brings the window up where the user can see it, without taking the keyboard from what they are typing in.
+pub fn bring_up(hwnd: u64) needs { os.Host } {
+    if os.User.is_iconic(hwnd) != 0 { let _ = os.User.show_window(hwnd, os.SW_SHOWNOACTIVATE) }
+    // On top of everything for an instant, then an ordinary window again: that leaves it in front.
+    for after in [os.HWND_TOPMOST, os.HWND_NOTOPMOST] {
+        let _ = os.User.set_window_pos(hwnd, after, 0, 0, 0, 0, os.SWP_NOACTIVATE | os.SWP_NOMOVE | os.SWP_NOSIZE)
+    }
+}
+
+/// Shows `path` selected in Explorer.
+pub fn open_location(path: str) needs { os.Host } { let _ = start(storage.actions.windows_dir(), "explorer.exe", "/select,\"$path\"") }
+
+/// Starts `program` of the folder `dir` with `args` exactly as they are, and doesn't wait for it. Not with ShellExecute: that
+/// takes a tenth to a third of a second, in which the window stands still, and may show a message of its own.
+priv fn start(dir: str, program: str, args: str) -> bool needs { os.Host } {
+    let line = os.pin_wide("\"$program\" $args")
+    defer os.free(line)
+    let new = os.Started {}
+    // CREATE_NO_WINDOW: no console window; it means nothing to Explorer.
+    if os.Connect.start(os.wide("$dir\\$program"), os.ptr(line), .None, .None, 0, 0x0800_0000, .None, os.wide(dir), os.StartupInfo {}, mut new) == 0 { return false }
+    let _ = os.Kernel.close(new.thread)
+    let _ = os.Kernel.close(new.process)
+    true
+}
+
+/// Ends `pid`, but only if it is still the process the sampler saw: its CreateTime must be
+/// `created` (FILETIME ticks, see `ProcInfo.create`). Windows hands freed PIDs to new processes
+/// quickly; the check and the kill use one handle, so the PID can't change hands in between.
+pub fn kill(pid: u32, created: i64) -> Result<(), str> needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_TERMINATE | os.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if h == 0 { return .Err(describe(os.Kernel.last_error())) }
+    defer { let _ = os.Kernel.close(h) }
+    let (c, x, k, u) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+    if os.Kernel.process_times(h, mut c, mut x, mut k, mut u) == 0 { return .Err(describe(os.Kernel.last_error())) }
+    // A different time: the PID now belongs to a different process.
+    if !same_create(c.ticks(), created) { return .Err(describe(87)) }
+    if os.Kernel.terminate(os.ptr(h), 1) == 0 { return .Err(describe(os.Kernel.last_error())) }
+    .Ok(())
+}
+
+/// `a / b` rounded down, also for negative `a`.
+priv fn div_down(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+/// Is `actual` (a live process's CreateTime) the `recorded` one? Both are FILETIME ticks.
+/// A record in whole seconds matches any time within that second.
+pub fn same_create(actual: i64, recorded: i64) -> bool {
+    actual == recorded || (recorded % TICKS_PER_SEC == 0 && div_down(actual, TICKS_PER_SEC) == div_down(recorded, TICKS_PER_SEC))
+}
+
+/// The system double-click time (Control Panel > Mouse), in seconds.
+pub fn double_click_secs() -> f32 needs { os.Host } { os.User.double_click_ms().to_f32() / 1000.0 }
+
+priv fn describe(code: u32) -> str {
+    match code {
+        5 => "Access denied. Try Run as administrator."
+        87 => "That process has already exited."
+        _ => "Windows error $code"
+    }
+}
+
+/// Straight-alpha RGBA pixels, row by row from the top.
+pub struct Picture { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// The exe's own icon.
+pub fn file_icon(path: str) -> Option<Picture> needs { os.Host } {
+    let info = os.ShellFileInfo {}
+    // SHGFI_ICON | SHGFI_LARGEICON
+    if os.Processes.file_info(os.wide(path), 0, mut info, std.mem.size_of<os.ShellFileInfo>().to_u32(), 0x100) == 0 || info.icon == 0 { return .None }
+    let out = icon_pixels(info.icon)
+    let _ = os.User.destroy_icon(info.icon)
+    out
+}
+
+priv fn bitmap_bits(bmp: u64, w: i32, h: i32) -> Option<Vec<u8>> needs { os.Host } {
+    let info = os.BitmapHeader { width: w, height: -h }
+    let out: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0u8)
+    let dc = os.Gdi.create_compatible_dc(0)
+    let lines = os.Gdi.bitmap_bits(dc, bmp, 0, h.to_u32(), mut out, mut info, 0)
+    let _ = os.Gdi.delete_dc(dc)
+    if lines == h { .Some(out) } else { .None }
+}
+
+priv fn icon_pixels(icon: u64) -> Option<Picture> needs { os.Host } {
+    let ii = os.IconInfo {}
+    if os.User.icon_info(icon, mut ii) == 0 { return .None }
+    defer {
+        if ii.color != 0 { let _ = os.Gdi.delete_object(ii.color) }
+        if ii.mask != 0 { let _ = os.Gdi.delete_object(ii.mask) }
+    }
+    if ii.color == 0 { return .None }
+    let bm = os.Bitmap {}
+    if os.Gdi.bitmap_info(ii.color, std.mem.size_of<os.Bitmap>().to_i32(), mut bm) == 0 { return .None }
+    if bm.width < 1 || bm.width > 256 || bm.height < 1 || bm.height > 256 { return .None }
+    let .Some(px) = bitmap_bits(ii.color, bm.width, bm.height) else { return .None }
+    let n = px.len() / 4
+    let has_alpha = false
+    for i in 0..n { if px[i * 4 + 3] != 0 { has_alpha = true; break } }
+    let mask: Option<Vec<u8>> = if has_alpha { .None } else { bitmap_bits(ii.mask, bm.width, bm.height) }
+    for i in 0..n {
+        // BGRA -> RGBA
+        let blue = px[i * 4]
+        px[i * 4] = px[i * 4 + 2]
+        px[i * 4 + 2] = blue
+        if !has_alpha {
+            // Legacy icon: AND-mask black means opaque.
+            px[i * 4 + 3] = if mask is .Some(m) && m[i * 4] != 0 { 0 } else { 255 }
+        }
+    }
+    .Some(Picture { w: bm.width.to_u64(), h: bm.height.to_u64(), rgba: move px })
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn to_local(unix: u64) -> Option<os.SystemTime> needs { os.Host } {
+    // Far beyond any date Windows can name; a damaged file may hold one, and the sum below would overflow.
+    if unix >= 1 << 38 { return .None }
+    let utc = os.FileTime.from_ticks(((unix + 11_644_473_600) * 10_000_000).to_i64())
+    let local = os.FileTime {}
+    let st = os.SystemTime {}
+    if os.Kernel.to_local(utc, mut local) == 0 || os.Kernel.to_parts(local, mut st) == 0 { return .None }
+    .Some(st)
+}
+
+/// "Today 7:23 AM", "Yesterday 7:01 PM", "Dec 12, 9:15 AM".
+pub fn format_start(unix: u64) -> str needs { os.Host } {
+    if unix == 0 { return "Unknown" }
+    let now = os.unix_now()
+    match (to_local(unix), to_local(now), to_local(now.saturating_sub(86_400))) {
+        (.Some(st), .Some(today), .Some(yesterday)) => start_text(st, today, yesterday)
+        _ => "Unknown"
+    }
+}
+
+priv fn same_day(a: os.SystemTime, b: os.SystemTime) -> bool { a.year == b.year && a.month == b.month && a.day == b.day }
+
+priv fn start_text(st: os.SystemTime, today: os.SystemTime, yesterday: os.SystemTime) -> str {
+    let h12 = if st.hour % 12 == 0 { 12 } else { st.hour % 12 }
+    let hm = "$h12:${fmt.two(st.minute.to_u64())} ${if st.hour < 12 { "AM" } else { "PM" }}"
+    if same_day(st, today) { return "Today $hm" }
+    if same_day(st, yesterday) { return "Yesterday $hm" }
+    let m = std.num.clamp(st.month.to_u64(), 1, 12) - 1
+    "${MONTHS[m]} ${st.day}, $hm"
+}

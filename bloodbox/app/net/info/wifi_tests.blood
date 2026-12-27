@@ -1,0 +1,141 @@
+namespace net.info
+
+test "Wi‑Fi: bands and channels" {
+    assert band_of(2412) == .Some(2.4) && band_of(5180) == .Some(5.0) && band_of(5955) == .Some(6.0) && band_of(60_480) == .Some(60.0) && band_of(3000) is .None
+    assert channel_of(2412) == 1 && channel_of(2472) == 13 && channel_of(2484) == 14 && channel_of(5180) == 36 && channel_of(5885) == 177
+    assert channel_of(5935) == 2 && channel_of(5955) == 1 && channel_of(7115) == 233 && channel_of(58_320) == 1 && channel_of(4920) == 184 && channel_of(1) == 0
+    assert rssi_quality(-120) == 0 && rssi_quality(-75) == 50 && rssi_quality(-30) == 100
+    assert mbps(0) is .None && mbps(866_700) == .Some(866.7) && mbps(100_000_000) is .None
+}
+
+test "Wi‑Fi: labels" {
+    assert phy_label(10, .Some(6.0)) == "Wi‑Fi 6E (802.11ax)" && phy_label(10, .Some(5.0)) == "Wi‑Fi 6 (802.11ax)" && phy_label(0, .None) == ""
+    assert security_label(1, 0, false) == "Open" && security_label(1, 0x101, false) == "WEP" && security_label(1, 0, true) == "WEP"
+    assert security_label(7, 4, true) == "WPA2‑Personal" && security_label(9, 4, true) == "WPA3‑Personal" && security_label(77, 0, true) == "Secured" && security_label(77, 0, false) == ""
+}
+
+/// An RSN element with these AKM suites.
+fn rsn(suites: [u8]) -> Vec<u8> {
+    let n = suites.len().to_u8()
+    let v: Vec<u8> = [48, 14 + 4 * n, 1, 0, 0, 0x0F, 0xAC, 4, 1, 0, 0, 0x0F, 0xAC, 4, n, 0]
+    for s in suites { v.push_bytes([0u8, 0x0F, 0xAC, s]) }
+    v
+}
+
+test "Wi‑Fi: security from the beacon" {
+    assert ie_security(rsn([2]), true) == "WPA2‑Personal"
+    assert ie_security(rsn([8]), true) == "WPA3‑Personal"
+    assert ie_security(rsn([2, 8]), true) == "WPA2/WPA3‑Personal"
+    assert ie_security(rsn([1]), true) == "WPA2‑Enterprise"
+    assert ie_security(rsn([12]), true) == "WPA3‑Enterprise 192‑bit"
+    assert ie_security(rsn([18]), true) == "OWE"
+    assert ie_security(rsn([]), true) == "WPA2"
+    assert ie_security([48u8, 2, 1, 0], true) == "WPA2"
+    assert ie_security([0u8, 1, 65, 221, 6, 0, 0x50, 0xF2, 1, 1, 0], true) == "WPA"
+    assert ie_security([], true) == "WEP" && ie_security([], false) == "Open"
+    // Cut short.
+    assert ie_security([48u8, 20, 1, 0], true) == "Secured" && ie_security([48u8, 20, 1, 0], false) == "Open"
+}
+
+/// Writes `x` in little-endian at `at`.
+fn put(mut b: Vec<u8>, at: u64, x: u32) { for i in 0..4u64 { b[at + i] = (x >> (8 * i.to_u32())).to_u8() } }
+fn put_text(mut b: Vec<u8>, at: u64, s: str) { for i in 0..s.len() { b[at + i] = s.byte(i) } }
+
+/// An access point in a WLAN_BSS_LIST. Its beacon says WPA2.
+fn put_bss(mut b: Vec<u8>, k: u64, ssid: str, last: u8, rssi: i32, mhz: u32) {
+    let at = 8 + k * 360
+    put(mut b, at, ssid.len().to_u32())
+    put_text(mut b, at + 4, ssid)
+    b[at + 40] = 2
+    b[at + 45] = last
+    put(mut b, at + 56, rssi.to_u32())
+    b[at + 88] = 0x10
+    put(mut b, at + 92, mhz * 1000)
+}
+
+test "Wi‑Fi: Windows' two lists become the page's" {
+    let ies = rsn([2])
+    let b: Vec<u8> = Vec.filled(8 + 3 * 360, 0u8)
+    put(mut b, 4, 3)
+    put_bss(mut b, 0, "Far", 1, -80, 2412)
+    put_bss(mut b, 1, "Near", 2, -40, 5180)
+    put_bss(mut b, 2, "", 3, -60, 5955)
+    put(mut b, 8 + 720 + 352, 360)
+    put(mut b, 8 + 720 + 356, ies.len().to_u32())
+    b.push_bytes(ies)
+    let all = bss_in(b)
+    assert all.len() == 3 && all[1].ssid == "Near" && all[1].security == "WEP" && all[2].ssid == "" && all[2].security == "WPA2‑Personal"
+
+    let l: Vec<u8> = Vec.filled(3 * 628, 0u8)
+    for k in 0..3u64 {
+        let at = k * 628
+        let name = if k == 0 { "Far" } else { "Near" }
+        put(mut l, at + 512, name.len().to_u32())
+        put_text(mut l, at + 516, name)
+        put(mut l, at + 608, 1)
+        put(mut l, at + 612, if k == 2 { 9 } else { 7 })
+        put(mut l, at + 620, if k == 1 { 1 } else { 0 })
+    }
+    let listed = listed_in(l)
+    assert listed.len() == 2 && listed[0].security == .Some("WPA2‑Personal") && listed[1].security is .None && listed[1].connected
+
+    let page = join_lists(all, listed, .None)
+    assert page[0] == net.WifiNetwork { ssid: "Near", bssid: [2, 0, 0, 0, 0, 2], rssi: -40, signal: 100, channel: 36, band_ghz: 5.0, security: "WEP", connected: true }
+    assert page[1] == net.WifiNetwork { ssid: "", bssid: [2, 0, 0, 0, 0, 3], rssi: -60, signal: 80, channel: 1, band_ghz: 6.0, security: "WPA2‑Personal", connected: false }
+    assert page[2] == net.WifiNetwork { ssid: "Far", bssid: [2, 0, 0, 0, 0, 1], rssi: -80, signal: 40, channel: 1, band_ghz: 2.4, security: "WPA2‑Personal", connected: false }
+    // Knowing which one it is beats the name.
+    assert join_lists(all, listed, .Some([2, 0, 0, 0, 0, 1])).view_of().find_index({ n => n.connected }) == .Some(2)
+}
+
+test "Wi‑Fi: the connection" {
+    let c: Vec<u8> = Vec.filled(604, 0u8)
+    let w = net.WifiStatus {}
+    assert read_connection(mut w, c) == 0 && w.note == .Some(LOCATION_NOTE) && w.ssid is .None
+    put(mut c, 520, 4)
+    put_text(mut c, 524, "Home")
+    c[560] = 2
+    put(mut c, 568, 10)
+    put(mut c, 576, 250)
+    put(mut c, 580, 1_200_000)
+    put(mut c, 588, 1)
+    put(mut c, 596, 9)
+    let on = net.WifiStatus {}
+    assert read_connection(mut on, c) == 10 && on.note is .None && on.ssid == .Some("Home") && on.bssid == .Some([2, 0, 0, 0, 0, 0])
+    assert on.signal == 100 && on.rx_mbps == .Some(1200.0) && on.tx_mbps is .None && on.security == "WPA3‑Personal"
+}
+
+test "Wi‑Fi: live quality and radio switches" {
+    let q: Vec<u8> = Vec.filled(24, 0u8)
+    put(mut q, 4, 130)
+    let r = realtime_in(q)
+    assert if r is .Some(x) { x.quality == 100 && x.mhz is .None } else { false }
+    put(mut q, 20, 1)
+    q.append_cloned(Vec.filled(272, 0u8))
+    put(mut q, 28, 5955)
+    put(mut q, 36, (-51i32).to_u32())
+    let l = realtime_in(q)
+    assert if l is .Some(x) { x.mhz == .Some(5955) && x.rssi == .Some(-51) } else { false }
+    assert realtime_in([1u8, 2]) is .None
+
+    let s: Vec<u8> = Vec.filled(28, 0u8)
+    assert !all_off(s)
+    put(mut s, 0, 2)
+    put(mut s, 8, 2)
+    assert !all_off(s)
+    put(mut s, 24, 2)
+    assert all_off(s)
+}
+
+test "Wi‑Fi: what went wrong with a scan" {
+    assert scan_error(5) == LOCATION_SCAN_ERROR && scan_error(1062).contains("AutoConfig") && scan_error(21).contains("isn't ready") && scan_error(170).contains("busy")
+    assert scan_error(1234) == "The Wi‑Fi scan failed (Windows error 1234)."
+}
+
+test "Wi‑Fi: a driver's impossible signal" {
+    assert rssi_quality(-100) == 0 && rssi_quality(-60) == 80 && rssi_quality(-50) == 100 && rssi_quality(-101) == 0 && rssi_quality(0) == 100
+    // "Unknown", as some value that can't be: the quality is made from it when the driver gives none.
+    let odd: Vec<Bss> = [Bss { ssid: "Odd", ssid_raw: [79, 100, 100], bssid: [2, 0, 0, 0, 0, 1], rssi: std.i32.MAX, quality: 0, freq_mhz: 2412, security: "Open" }]
+    assert join_lists(odd, [], .None)[0].signal == 100
+    odd[0].rssi = std.i32.MIN
+    assert join_lists(odd, [], .None)[0].signal == 0
+}

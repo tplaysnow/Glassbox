@@ -1,0 +1,326 @@
+/// Words, numbers and small drawings of the Space page. Port of the helpers at the top of src/storui/space.rs.
+namespace storui.space
+
+pub const SMALL_GREY: gui.Color = gui.rgb(142, 142, 150)
+pub const AGG_GREY: gui.Color = gui.rgb(112, 112, 124)
+
+/// Memory that is used again in every frame, so a page that rests allocates nothing.
+pub struct Scratch {
+    /// Empty texts that keep their memory: `taken` and `give`.
+    priv lines: Vec<str> = []
+    /// Nodes from the root down to one of them.
+    priv chain: Vec<u32> = []
+}
+
+/// An empty text to build a line in. Give it back when it is painted.
+priv fn taken(mut t: Scratch) -> str {
+    match move t.lines.try_pop() { .Some(s) => s, .None => std.text.with_capacity(160) }
+}
+
+priv fn give(mut t: Scratch, move s: str) {
+    s.clear()
+    t.lines.push(move s)
+}
+
+/// egui's `lerp` weighs both ends; this is the other formula, which space.rs has for itself.
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn smooth(t: f32) -> f32 {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+priv fn hsv(hue: f32, s: f32, v: f32) -> gui.Color {
+    let h = std.f32.rem_euclid(hue, 360.0)
+    let c = v * s
+    let hp = h / 60.0
+    let x = c * (1.0 - std.f32.abs(hp % 2.0 - 1.0))
+    let (r, g, b): (f32, f32, f32) = match hp.to_u32() {
+        0 => (c, x, 0.0)
+        1 => (x, c, 0.0)
+        2 => (0.0, c, x)
+        3 => (0.0, x, c)
+        4 => (x, 0.0, c)
+        _ => (c, 0.0, x)
+    }
+    let m = v - c
+    gui.rgb(channel(r + m), channel(g + m), channel(b + m))
+}
+
+@inline
+priv fn channel(f: f32) -> u8 { std.f32.round(f * 255.0).to_u8() }
+
+/// "912", "84 K", "1.2 M".
+priv fn compact(n: u64) -> str {
+    if n <= 9_999 { return util.thousands(n) }
+    if n <= 999_999 { return "${fmt.fixed(n.to_f64() / 1.0e3, 0)} K" }
+    if n < 10_000_000 { return "${fmt.fixed(n.to_f64() / 1.0e6, 1)} M" }
+    "${fmt.fixed(n.to_f64() / 1.0e6, 0)} M"
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { "${compact(n)} ${if n == 1 { one } else { many }}" }
+
+/// The extension in small letters, or "" for a name without one (and for what is too long to be one).
+priv fn ext_of(name: str) -> str {
+    let n = name.len()
+    let dot = n
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    // `dot` is where the extension starts, or 0.
+    if dot < 2 || dot == n || n - dot > 12 { return "" }
+    std.text.ascii_lower_str(name[dot..].clone())
+}
+
+priv fn cat_of(name: str) -> storage.Category { storage.analyzer.category_of(ext_of(name)) }
+
+/// A path without backslashes at its end.
+priv fn rootless(p: str) -> view str {
+    let n = p.len()
+    while n > 0 && p.byte(n - 1) == '\\' { n -= 1 }
+    p[0..n]
+}
+
+priv fn same_root(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(rootless(a), rootless(b)) }
+
+/// The last part of a path.
+priv fn leaf_name(path: str) -> view str {
+    let end = rootless(path).len()
+    if end == 0 { return path[0..] }
+    let from = end
+    while from > 0 && path.byte(from - 1) != '\\' { from -= 1 }
+    path[from..end]
+}
+
+/// Worth analyzing: local and removable drives, not network or optical ones.
+priv fn scannable(v: storage.Volume) -> bool { v.kind is .Fixed | .Removable | .RamDisk && v.total > 0 }
+
+/// The scannable drive whose root this is.
+priv fn volume_for(d: storage.Drives, root: str) -> Option<view storage.Volume> {
+    for i in 0..d.volumes.len() { if scannable(d.volumes[i]) && same_root(d.volumes[i].root, root) { return d.volumes.get_view(i) } }
+    .None
+}
+
+priv fn disk_kind(d: storage.Drives, v: storage.Volume) -> (storage.Media, storage.Bus) {
+    if v.disks.len() > 0 && d.disk(v.disks[0]) is .Some(x) { (x.media, x.bus) } else { (.Unknown, .Unknown) }
+}
+
+/// Is `a` a proper ancestor of `b`?
+priv fn is_ancestor(tree: storage.SpaceTree, a: u32, b: u32) -> bool {
+    let cur = parent_of(tree, b)
+    for _ in 0..4096 {
+        if cur == storage.NO_NODE { return false }
+        if cur == a { return true }
+        cur = parent_of(tree, cur)
+    }
+    false
+}
+
+priv fn parent_of(tree: storage.SpaceTree, id: u32) -> u32 { if tree.node(id) is .Some(n) { n.parent } else { storage.NO_NODE } }
+
+/// The node exists and neither it nor an ancestor was recycled.
+priv fn alive(tree: storage.SpaceTree, id: u32) -> bool {
+    let cur = id
+    for _ in 0..4096 {
+        if cur == storage.NO_NODE { break }
+        let .Some(n) = tree.node(cur) else { return false }
+        if n.removed { return false }
+        cur = n.parent
+    }
+    id.to_u64() < tree.nodes.len()
+}
+
+priv fn is_dir(tree: storage.SpaceTree, id: u32) -> bool { if tree.node(id) is .Some(n) { n.kind is .Dir } else { false } }
+
+priv fn child_named(tree: storage.SpaceTree, parent: u32, name: str) -> Option<u32> {
+    let .Some(p) = tree.node(parent) else { return .None }
+    for c in p.children { if tree.node(c) is .Some(n) && !n.removed && std.text.eq_ignore_ascii_case(n.name, name) { return .Some(c) } }
+    .None
+}
+
+/// Root..=id. The same as `SpaceTree.ancestry`, in memory that is there already.
+priv fn chain_to(mut chain: Vec<u32>, tree: storage.SpaceTree, id: u32) {
+    chain.clear()
+    let cur = id
+    // A tree can't be deeper than it has nodes: this ends even if one is its own ancestor.
+    while cur.to_u64() < tree.nodes.len() && chain.len() <= tree.nodes.len() {
+        chain.push(cur)
+        cur = tree.nodes[cur.to_u64()].parent
+    }
+    chain.reverse()
+}
+
+/// Adds the full path of a node: `SpaceTree.path`, without memory of its own.
+priv fn push_path(mut out: str, mut t: Scratch, tree: storage.SpaceTree, id: u32) {
+    let from = out.len()
+    out.push(rootless(tree.root_path))
+    chain_to(mut t.chain, tree, id)
+    for a in t.chain {
+        if a == storage.ROOT { continue }
+        out.push("\\")
+        out.push(tree.nodes[a.to_u64()].name)
+    }
+    if out.len() == from + 2 && out.ends_with(":") { out.push("\\") }
+}
+
+/// Adds a drive's `display_name`, without the heap that long labels would take every time.
+priv fn push_drive(mut out: str, v: storage.Volume) {
+    if v.label.is_empty() || v.letter is .None { out.push(v.display_name()); return }
+    out.push(v.label)
+    out.push(" (")
+    if v.letter is .Some(l) { out.push(storage.letter_text(l)) }
+    out.push(":)")
+}
+
+/// Adds what a node is called.
+priv fn push_label(mut out: str, tree: storage.SpaceTree, id: u32, root_label: str) {
+    if tree.node(id) is .Some(n) {
+        if id == storage.ROOT { out.push(root_label) } else if n.kind is .SmallFiles { out.push("${util.thousands(n.files.to_u64())} small files") } else { out.push(n.name) }
+    }
+}
+
+priv fn items_of(n: storage.Node) -> u64 { n.files.to_u64() + if n.kind is .Dir { n.dirs.to_u64() } else { 0 } }
+
+priv fn pct(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0%" }
+    let p = part.to_f64() / whole.to_f64() * 100.0
+    if p >= 10.0 { "${fmt.fixed(p, 0)}%" } else if p >= 0.1 { "${fmt.fixed(p, 1)}%" } else { "<0.1%" }
+}
+
+/// Programs and scripts that are not started from a disk map.
+priv const EXEC: [str; 42] = [
+    "exe", "msi", "msp", "msix", "msixbundle", "appx", "appxbundle", "bat", "cmd", "com", "scr", "pif", "cpl", "ps1"
+    "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "lnk", "url", "reg", "inf", "jar", "appref-ms", "application"
+    "sys", "dll", "ocx", "drv", "msc", "chm", "scf", "xll", "ws", "gadget", "settingcontent-ms", "library-ms", "search-ms"
+]
+
+priv fn is_executable(name: str) -> bool {
+    let ext = ext_of(name)
+    if ext.is_empty() { return false }
+    for e in EXEC { if ext == e { return true } }
+    false
+}
+
+/// Where character `n` of `s` starts.
+priv fn char_at(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { break }
+        at += 1
+        while at < s.len() && (s.byte(at) & 0xC0) == 0x80 { at += 1 }
+    }
+    at
+}
+
+/// Text that is too wide keeps its start and (mostly) its end: "C:\Users\…\Cache\Data".
+priv fn elide_middle(mut ui: gui.Ui, mut t: Scratch, text: str, max_w: f32, f: gui.Font, color: gui.Color) -> gui.Galley {
+    let full = ui.line_of(text, f, color)
+    if full.size().x <= max_w { return full }
+    let chars: u64 = 0
+    for i in 0..text.len() { if (text.byte(i) & 0xC0) != 0x80 { chars += 1 } }
+    if chars < 6 || max_w < 24.0 { return glass.elided(mut ui, text, max_w, f, color) }
+    let s = taken(mut t)
+    let lo: u64 = 2
+    let hi = chars - 1
+    let best: Option<gui.Galley> = .None
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let tail = std.num.max(mid * 3 / 5, 1)
+        let head = std.num.max(mid.saturating_sub(tail), 1)
+        s.clear()
+        let start: view str = text[0..char_at(text, head)]
+        s.push(start)
+        s.push("…")
+        let end: view str = text[char_at(text, chars.saturating_sub(tail))..]
+        s.push(end)
+        let g = ui.line_of(s, f, color)
+        if g.size().x <= max_w { best = .Some(g); lo = mid + 1 } else { hi = mid - 1 }
+    }
+    give(mut t, move s)
+    if best is .Some(g) { g } else { glass.elided(mut ui, text, max_w, f, color) }
+}
+
+// ------------------------------------------------------------------ small drawings
+
+/// A bubble of dense glass with a name and an explanation, on a layer above everything. `at` is where its top left
+/// corner should be; it stays inside `bounds`. `dot` is a colour to show before the name, `sub` may be empty.
+priv fn bubble(mut ui: gui.Ui, at: gui.Pos2, bounds: gui.Rect, dot: Option<gui.Color>, title: str, sub: str) {
+    ui.begin_layer(.Tooltip, gui.id("space-bubble"))
+    let max_w = util.clamp(bounds.width() - 24.0, 120.0, 380.0)
+    let tg = glass.elided(mut ui, title, max_w, gui.font_sb(13.0), glass.TEXT)
+    let sg: Option<gui.Galley> = if sub.is_empty() { .None } else { .Some(glass.elided(mut ui, sub, max_w, gui.font(12.0), glass.text2())) }
+    let dot_w: f32 = if dot is .Some(_) { 16.0 } else { 0.0 }
+    let w = std.f32.max(tg.size().x, if sg is .Some(g) { g.size().x } else { 0.0 }) + 28.0 + dot_w
+    let r = gui.rect_at(at, w, if sg is .Some(_) { 50.0 } else { 32.0 })
+    if r.right() > bounds.right() - 6.0 { r = r.translate(bounds.right() - 6.0 - r.right(), 0.0) }
+    if r.bottom() > bounds.bottom() - 6.0 { r = r.translate(0.0, bounds.bottom() - 6.0 - r.bottom()) }
+    if r.left() < bounds.left() + 6.0 { r = r.translate(bounds.left() + 6.0 - r.left(), 0.0) }
+    let rad: f32 = 14.0
+    glass.shadow(mut ui, r, rad, 24, 8, 90)
+    glass.gradient_rrect(mut ui, r, rad, gui.rgba(46, 46, 62, 238), gui.rgba(26, 26, 38, 244))
+    if dot is .Some(c) { glass.gradient_rrect(mut ui, r, rad, glass.rgba(c, 34), glass.rgba(c, 10)) }
+    glass.lens_band(mut ui, r, rad, 7.0, 1.1, tinted(dot, 0.3))
+    glass.rim_tinted(mut ui, r, rad, 1.1, tinted(dot, 0.25))
+    let x = r.left() + 14.0
+    if dot is .Some(c) {
+        let d = gui.pos2(x + 4.0, r.top() + 16.0)
+        glass.glow(mut ui, gui.rect_around(d, 9.0, 9.0), 4.5, glass.rgba(c, 170), 10.0)
+        ui.disc(d, 4.0, glass.lerp_color(glass.rgba(c, 255), gui.WHITE, 0.2))
+        x += dot_w
+    }
+    ui.galley(gui.pos2(x, r.top() + 16.0 - tg.size().y / 2.0), tg)
+    if sg is .Some(g) { ui.galley(gui.pos2(x, r.top() + 34.0 - g.size().y / 2.0), g) }
+    ui.end_layer()
+}
+
+priv fn tinted(c: Option<gui.Color>, k: f32) -> Option<(gui.Color, f32)> { if c is .Some(x) { .Some((x, k)) } else { .None } }
+
+/// A rectangle whose colour goes from `edge` to `mid` and back, from left to right (for shimmer).
+priv fn hgrad(mut ui: gui.Ui, r: gui.Rect, edge: gui.Color, mid: gui.Color) {
+    if !r.is_positive() { return }
+    ui.begin_mesh()
+    for (x, c) in [(r.left(), edge), (r.center().x, mid), (r.right(), edge)] {
+        ui.vertex(gui.pos2(x, r.top()), c)
+        ui.vertex(gui.pos2(x, r.bottom()), c)
+    }
+    for i in 0..2u32 {
+        let b = i * 2
+        ui.triangle(b, b + 1, b + 2)
+        ui.triangle(b + 1, b + 3, b + 2)
+    }
+    ui.end_mesh()
+}
+
+/// A glowing bar on a faint track: sizes in the list, shares of types, the live preview.
+priv fn glow_bar(mut ui: gui.Ui, track: gui.Rect, frac: f32, color: gui.Color, strength: f32) {
+    let rad = track.height() / 2.0
+    ui.rect(track, rad, glass.white(10))
+    let w = track.width() * std.f32.clamp(frac, 0.0, 1.0)
+    if w < 0.5 { return }
+    let fill = gui.rect_at(track.min, std.f32.max(w, std.f32.min(track.height(), w + 2.0)), track.height())
+    glass.glow(mut ui, fill.expand(1.0), rad + 1.0, glass.rgba(color, (70.0 * strength).to_u8()), 10.0)
+    glass.gradient_rrect(mut ui, fill, rad, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.30), 245), glass.rgba(color, 215))
+}
+
+/// Stacked pages: many small files together.
+priv fn small_files_glyph(mut ui: gui.Ui, c: gui.Pos2, size: f32, color: gui.Color) {
+    let s = size * 0.28
+    for (i, k) in [(0.0f32, 0.55f32), (1.0, 0.8), (2.0, 1.0)] {
+        let o = gui.vec2(-3.0 + i * 3.0, -3.0 + i * 3.0).times(size / 18.0)
+        let r = gui.rect_around(c.plus(o), s * 1.6, s * 2.0)
+        ui.rect(r, 2.0, gui.black(90))
+        ui.rect_stroke(r, 2.0, gui.stroke(1.2, color.faded(k)), .Middle)
+    }
+}
+
+priv fn chevron_up(mut ui: gui.Ui, c: gui.Pos2, s: f32, color: gui.Color) {
+    ui.line([c.add(-s, s * 0.5), c.add(0.0, -s * 0.5), c.add(s, s * 0.5)], gui.stroke(1.6, color))
+}
+
+/// A button that can't be pressed right now. Returns its response, so that a bubble can say why.
+priv fn pill_disabled(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, label: str) -> gui.Response {
+    let resp = ui.interact(r, id, .Hover)
+    glass.capsule(mut ui, r, 0.0, .None)
+    let _ = ui.text(r.center(), .Center, label, gui.font_sb(13.0), glass.text3())
+    if resp.hovered { ui.set_cursor(.NotAllowed) }
+    resp
+}

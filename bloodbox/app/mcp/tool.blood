@@ -1,0 +1,230 @@
+/// What a tool is: its name, what it tells the AI, its arguments and what it may touch. One definition gives the
+/// schema the AI sees and the checks its calls go through, so the two can't drift apart. Port of src/mcp/tool.rs.
+///
+/// How to write one is explained in `mcp/tools.blood`.
+namespace mcp.tool
+
+/// What a tool touches. Decides whether the user is asked first (see `mcp.Access`).
+@derive(Copy, Eq, Show)
+pub enum Risk {
+    /// Only reads.
+    Look
+    /// Changes what the program itself shows: the page, the refresh speed, the look of the window.
+    App
+    /// Changes the PC, its files or another device, or opens something on the user's screen.
+    Change
+}
+
+pub enum Kind {
+    Text
+    Flag
+    Int(i64, i64)
+    /// One of these words.
+    OneOf(Vec<str>)
+    /// Up to this many texts.
+    Texts(u64)
+}
+
+pub struct Arg {
+    pub name: str
+    pub about: str
+    pub kind: Kind = .Text
+    pub needed: bool = false
+}
+
+pub fn text(name: str, about: str) -> Arg { Arg { name: name.clone(), about: about.clone() } }
+pub fn flag(name: str, about: str) -> Arg { Arg { name: name.clone(), about: about.clone(), kind: .Flag } }
+pub fn int(name: str, min: i64, max: i64, about: str) -> Arg { Arg { name: name.clone(), about: about.clone(), kind: .Int(min, max) } }
+pub fn one_of(name: str, move words: Vec<str>, about: str) -> Arg { Arg { name: name.clone(), about: about.clone(), kind: .OneOf(move words) } }
+pub fn texts(name: str, max: u64, about: str) -> Arg { Arg { name: name.clone(), about: about.clone(), kind: .Texts(max) } }
+
+/// Every tool that changes something takes one: the window shows it to the user when it asks them.
+pub fn reason() -> Arg { text("reason", "One short sentence for the user: why you want this. ${brand.NAME} shows it when it asks them.") }
+
+pub fn Arg.required(move a: Arg) -> Arg {
+    a.needed = true
+    a
+}
+
+priv fn Arg.schema(a: Arg) -> mcp.json.Json {
+    let s: mcp.json.Json = match a.kind {
+        .Text => .Obj([("type", .Str("string"))])
+        .Flag => .Obj([("type", .Str("boolean"))])
+        .Int(min, max) => .Obj([("type", .Str("integer")), ("minimum", .Int(min)), ("maximum", .Int(max))])
+        .OneOf(words) => .Obj([("type", .Str("string")), ("enum", words.json())])
+        .Texts(max) => .Obj([("type", .Str("array")), ("items", .Obj([("type", .Str("string"))])), ("minItems", .Int(1)), ("maxItems", .Int(max.to_i64()))])
+    }
+    s.set("description", .Str(a.about.clone()))
+    s
+}
+
+/// `v` in this argument's own type. Forgiving about what models get wrong ("5" for 5, "CPU" for "cpu", one text for a
+/// list of one), strict about the rest.
+priv fn Arg.check(a: Arg, v: mcp.json.Json) -> Result<mcp.json.Json, str> {
+    let n = a.name
+    match a.kind {
+        .Text => match v {
+            .Str(s) => if s.len() > MAX_TEXT { .Err("\"$n\" is too long.") } else { .Ok(.Str(mcp.trim(s))) }
+            .Int(_) => .Ok(.Str(v.text()))
+            .Num(_) => .Ok(.Str(v.text()))
+            _ => .Err("\"$n\" must be text.")
+        }
+        .Flag => match v {
+            .Bool(b) => .Ok(.Bool(b))
+            .Str(s) => if mcp.same_fold(s, "true") { .Ok(.Bool(true)) } else if mcp.same_fold(s, "false") { .Ok(.Bool(false)) } else { .Err("\"$n\" must be true or false.") }
+            _ => .Err("\"$n\" must be true or false.")
+        }
+        .Int(min, max) => {
+            let i = v.as_i64()
+            if i is .None && v is .Str(s) { i = whole(mcp.trim(s)) }
+            match i {
+                .Some(i) => if i >= min && i <= max { .Ok(.Int(i)) } else { .Err("\"$n\" must be between $min and $max.") }
+                .None => .Err("\"$n\" must be a whole number.")
+            }
+        }
+        .OneOf(words) => {
+            if v is .Str(s) { for w in words { if mcp.same_fold(w, mcp.trim(s)) { return .Ok(.Str(w.clone())) } } }
+            .Err("\"$n\" must be one of: ${std.text.join(words, ", ")}.")
+        }
+        .Texts(max) => {
+            let out: Vec<mcp.json.Json> = []
+            if v is .Str(_) {
+                if max < 1 { return .Err("\"$n\" takes at most $max at a time.") }
+                if add_text(n, v, mut out) is .Some(why) { return .Err(why) }
+            } else if v is .Arr(list) {
+                if list.len() > max { return .Err("\"$n\" takes at most $max at a time.") }
+                for x in list { if add_text(n, x, mut out) is .Some(why) { return .Err(why) } }
+            } else { return .Err("\"$n\" must be a list of texts.") }
+            .Ok(.Arr(move out))
+        }
+    }
+}
+
+/// One item of a list of texts; empty ones are left out. The answer is what is wrong with it.
+priv fn add_text(n: str, x: mcp.json.Json, mut out: Vec<mcp.json.Json>) -> Option<str> {
+    let .Str(raw) = x else { return .Some("\"$n\" must be a list of texts.") }
+    let s = mcp.trim(raw)
+    if s.len() > MAX_TEXT { return .Some("An item of \"$n\" is too long.") }
+    if s.len() > 0 { out.push(.Str(move s)) }
+    .None
+}
+
+/// A whole number the way Rust reads one: an optional sign, then digits only.
+priv fn whole(s: str) -> Option<i64> {
+    let from: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    if s.len() == from || s.len() > 40 { return .None }
+    for i in from..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .None } }
+    if s.byte(0) == '+' { (try std.num.parse_i64(s[1..])).ok() } else { (try std.num.parse_i64(s)).ok() }
+}
+
+/// Longer than any Windows path.
+const MAX_TEXT: u64 = 33_000
+
+/// A call's checked arguments.
+pub struct Args { priv given: mcp.json.Json }
+
+/// None when it wasn't given, or given empty.
+pub fn Args.text(a: Args, name: str) -> Option<str> {
+    if a.given.str_at(name) is .Some(s) && s != "" { .Some(move s) } else { .None }
+}
+/// The text, or `other` when there is none.
+pub fn Args.text_or(a: Args, name: str, other: str) -> str { a.text(name) ?? other }
+pub fn Args.int(a: Args, name: str) -> Option<i64> { if a.given.get(name) is .Some(v) { v.as_i64() } else { .None } }
+pub fn Args.flag(a: Args, name: str) -> bool { a.given.get(name) is .Some(v) && v.as_bool() == .Some(true) }
+pub fn Args.texts(a: Args, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.given.get(name) is .Some(v) && v is .Arr(list) { for x in list { if x is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+pub fn Args.has(a: Args, name: str) -> bool { a.given.get(name) is .Some(_) }
+
+/// The call without its reason, always in the same order: calls with the same one ask for the same thing.
+pub fn Args.same(a: Args) -> str {
+    let out: Vec<(str, mcp.json.Json)> = []
+    if a.given is .Obj(list) {
+        for x in list { if x.0 != "reason" { out.push((x.0.clone(), x.1.clone())) } }
+    }
+    out.sort_by({ x, y => std.text.cmp(x.0, y.0) })
+    mcp.json.Json.Obj(move out).text()
+}
+
+/// What a tool gives back.
+pub struct Output {
+    pub data: mcp.json.Json
+    /// A PNG to go with it.
+    pub image: Option<Vec<u8>> = .None
+}
+
+/// A tool's answer: what it found or did, or text for the AI saying what went wrong and what to do about it.
+/// Written out as `Result<mcp.tool.Output, str>`; `mcp.tool.ok(json)` makes the good one.
+pub fn ok(move data: mcp.json.Json) -> Result<Output, str> { .Ok(Output { data: move data }) }
+
+pub struct Tool {
+    pub name: str
+    pub title: str
+    /// What the AI reads to decide when and how to use it.
+    pub about: str
+    pub risk: Risk = .Look
+    /// Can lose something that can't be brought back.
+    pub destroys: bool = false
+    /// Talks to other devices or services.
+    pub outside: bool = false
+    pub args: Vec<Arg> = []
+    /// What the user reads in the activity list: "Looked at processes".
+    pub doing: fn(Args) -> str
+    /// Which tool this is, for `mcp.tools.run`.
+    pub run: mcp.tools.Do
+}
+
+/// The entry in `tools/list`.
+pub fn Tool.describe(t: Tool) -> mcp.json.Json {
+    let props = mcp.json.obj()
+    let required: Vec<mcp.json.Json> = []
+    for a in t.args {
+        props.set(a.name, a.schema())
+        if a.needed { required.push(.Str(a.name.clone())) }
+    }
+    let schema: mcp.json.Json = .Obj([("type", .Str("object")), ("properties", move props), ("additionalProperties", .Bool(false))])
+    if required.len() > 0 { schema.set("required", .Arr(move required)) }
+    .Obj([
+        ("name", .Str(t.name.clone())), ("title", .Str(t.title.clone())), ("description", .Str(t.about.clone())), ("inputSchema", move schema)
+        ("annotations", .Obj([
+            ("title", .Str(t.title.clone())), ("readOnlyHint", .Bool(t.risk == .Look)), ("destructiveHint", .Bool(t.destroys))
+            ("idempotentHint", .Bool(t.risk != .Change)), ("openWorldHint", .Bool(t.outside))
+        ]))
+    ])
+}
+
+/// Checks a call's arguments against the definition. The error tells the AI how to fix them.
+pub fn Tool.check(t: Tool, given: Option<view mcp.json.Json>) -> Result<Args, str> {
+    let out = mcp.json.obj()
+    if given is .Some(g) && !(g is .Null) {
+        let .Obj(list) = g else { return .Err("The arguments must be an object.") }
+        for x in list {
+            let at = t.args.len()
+            for i in 0..t.args.len() { if t.args[i].name == x.0 { at = i; break } }
+            if at == t.args.len() {
+                if at == 0 { return .Err("${t.name} takes no arguments, but \"${x.0}\" was given.") }
+                let known: Vec<str> = [a.name.clone() for a in t.args]
+                return .Err("${t.name} has no argument \"${x.0}\". It takes: ${std.text.join(known, ", ")}.")
+            }
+            // null means "not given".
+            if x.1 is .Null { continue }
+            match move t.args[at].check(x.1) {
+                .Ok(v) => out.set(t.args[at].name, move v)
+                .Err(e) => return .Err(move e)
+            }
+        }
+    }
+    let args = Args { given: move out }
+    for a in t.args {
+        if !a.needed || a.name == "reason" { continue }
+        let empty = match a.kind {
+            .Text => args.text(a.name) is .None
+            .Texts(_) => args.texts(a.name).is_empty()
+            _ => !args.has(a.name)
+        }
+        if empty { return .Err("${t.name} needs \"${a.name}\": ${a.about}") }
+    }
+    .Ok(move args)
+}

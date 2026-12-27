@@ -1,0 +1,45 @@
+namespace gui
+
+priv fn big(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+
+/// Reads back what `png` writes: one IDAT, 8-bit RGBA.
+priv fn unpng(b: [u8]) -> (u32, u32, Vec<u8>) {
+    assert b[0..8] == [0x89u8, 0x50, 0x4E, 0x47, 13, 10, 26, 10]
+    let at: u64 = 8
+    let (w, h): (u32, u32) = (0, 0)
+    let packed: Vec<u8> = []
+    while at < b.len() {
+        let n = big(b, at).to_u64()
+        let name = std.utf16.utf16_to_utf8_lossy([b[at + 4 + i].to_u16() for i in 0..4u64])
+        assert big(b, at + 8 + n) == std.hash.crc32(b[at + 4..at + 8 + n])
+        if name == "IHDR" { w = big(b, at + 8); h = big(b, at + 12); assert b[at + 16..at + 21] == [8u8, 6, 0, 0, 0] }
+        if name == "IDAT" { packed.push_bytes(b[at + 8..at + 8 + n]) }
+        at += 12 + n
+    }
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options {}) ?? []
+    let row = w.to_u64() * 4
+    assert raw.len() == (row + 1) * h.to_u64()
+    let out: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        let filter = raw[y * (row + 1)]
+        for i in 0..row {
+            let v = raw[y * (row + 1) + 1 + i]
+            let from: u8 = if filter == 2 { out[(y - 1) * row + i] } else if i >= 4 { out[y * row + i - 4] } else { 0 }
+            out.push(v.wrapping_add(from))
+        }
+    }
+    (w, h, out)
+}
+
+test "a PNG reads back as it was" {
+    let (w, h): (u32, u32) = (37, 21)
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { for k in [x * 7 + y, y * 11, x * y, 255 - x] { px.push(k.to_u8()) } } }
+    let got = unpng(png(px, w, h))
+    assert got.0 == w && got.1 == h
+    assert got.2 == px
+    // One pixel, and a flat picture that hardly takes room.
+    assert unpng(png([1u8, 2, 3, 4], 1, 1)).2 == [1u8, 2, 3, 4]
+    let flat: Vec<u8> = Vec.filled(400 * 300 * 4, 200u8)
+    assert png(flat, 400, 300).len() < 2000
+}

@@ -1,0 +1,380 @@
+/// Tests of the storage actions. Only refusals and lookups: nothing is recycled, ejected, formatted or renamed.
+///
+/// The original's cases on drive D: that ask Windows something use E: here, and the walks over all volumes leave D:
+/// out: that drive fails on the PC this is written on. Nothing else about them is different.
+namespace storage.actions
+
+/// Two calls only these tests make.
+priv shareable extern service TestOnly {
+    fn define_dos_device(flags: u32, @ptr name: [u16], @ptr target: [u16]) -> i32 = "DefineDosDeviceW"
+    fn firmware_type(mut kind: i32) -> i32 = "GetFirmwareType"
+    fn shell_window() -> u64 = "GetShellWindow"
+    fn window_thread(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+}
+
+priv const SPARED: u8 = 'D'
+
+priv fn prof() -> str needs { os.Host } { os.env("USERPROFILE") ?? "C:\\Users\\Default" }
+
+/// `mklink /J`: a link to a folder.
+priv fn junction(link: str, to: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd")
+    cmd.args = ["/d", "/c", "mklink", "/J", link.clone(), to.clone()]
+    match (try std.sys.run_batch([cmd], 1)) { .Ok(out) => out[0].status is .Code { code: 0 }, .Err(_) => false }
+}
+
+priv fn says(r: Result<(), str>, part: str) -> bool { match r { .Ok(_) => false, .Err(why) => why.contains(part) } }
+
+/// Pins the folder of `path`, and lets go of it again: true if Windows could tell where it is.
+priv fn pinned(path: str) -> Result<bool, str> needs { os.Host } {
+    match move pin_folder_of(path) {
+        .Ok(.Some(h)) => { let _ = os.Kernel.close(h); .Ok(true) }
+        .Ok(.None) => .Ok(false)
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+/// A folder that was swapped for a link after the user looked at it must not lead somewhere else.
+test "what is recycled is where its path says" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let base = "${os.env("GLASSBOX_TEST_SCRATCH") ?? os.env("TEMP") ?? "."}\\glassbox-pin-${os.Kernel.current_process_id()}"
+        std.sys.Fs.make_dir_all("$base\\real\\App")?
+        std.sys.Fs.make_dir_all("$base\\t")?
+        let link = "$base\\t\\x"
+        assert junction(link, "$base\\real")
+        assert pinned("$base\\real\\App") == .Ok(true)
+        match pinned("$base\\t\\x\\App") { .Ok(_) => { assert false }, .Err(why) => { assert why.contains("another place") } }
+        assert says(recycle(["$base\\t\\x\\App"]), "another place") && is_folder("$base\\real\\App")
+        // While it is held, the folder can't be swapped.
+        match move pin_folder_of("$base\\real\\App") {
+            .Ok(.Some(h)) => {
+                assert (try std.sys.Fs.rename("$base\\real", "$base\\gone")) is .Err(_)
+                let _ = os.Kernel.close(h)
+            }
+            _ => { assert false }
+        }
+        std.sys.Fs.rename("$base\\real", "$base\\gone")?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.remove_tree(base)?
+        // Only folders are opened as folders.
+        assert open_folder("$base\\t") is .Err(_) && open_folder("C:\\Windows\\explorer.exe") is .Err(_)
+    } }
+}
+
+/// Of two files whose names differ only at the end, the one that was picked goes, or none. (Nothing is moved here.)
+test "a file is not mistaken for the one beside it" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let base = "${os.env("GLASSBOX_TEST_SCRATCH") ?? os.env("TEMP") ?? "."}\\glassbox-twin-${os.Kernel.current_process_id()}"
+        std.sys.Fs.make_dir_all(base)?
+        let plain = "$base\\report.txt"
+        std.sys.Fs.write(plain, [1u8])?
+        assert recyclable(plain) == .Ok(plain.clone())
+        // Windows keeps other white space than the ordinary space at the end of a name.
+        for end in ["\u{3000}", "\u{A0}"] {
+            let twin = "$plain$end"
+            assert says(when_gone(recyclable(twin)), "no longer exists")
+            std.sys.Fs.write(twin, [2u8])?
+            assert recyclable(twin) == .Ok(twin.clone()) && exists(twin)
+        }
+        // It drops these, so what is asked for "report.txt." happens to "report.txt".
+        for end in [".", " ", "..", ". ."] { assert says(when_gone(recyclable("$plain$end")), "for “$plain”") }
+        assert says(when_gone(recyclable("$base.\\report.txt")), "for “$plain”")
+        // Such names are kept inside a path.
+        std.sys.Fs.make_dir_all("\\\\?\\$base\\and so on...\\x")?
+        assert recyclable("$base\\and so on...\\x") is .Ok(_)
+        assert recyclable("$base\\") == .Ok(base.clone())
+        std.sys.Fs.remove_tree("\\\\?\\$base")?
+    } }
+}
+
+priv fn when_gone(r: Result<str, str>) -> Result<(), str> { match r { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) } }
+
+/// `a` and `b` mean the same place.
+priv fn same(a: str, b: str) -> bool { NPath.parse(a) is .Some(_) && NPath.parse(a) == NPath.parse(b) }
+
+test "normalizes paths" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let n = np("\\\\?\\C:\\Users\\.\\me\\..\\Me\\Docs\\")
+        assert n.root == "c:" && n.parts == ["users", "me", "docs"]
+        assert same("c:/a//b/", "C:\\A\\B")
+        assert same("C:\\Windows. \\x", "c:\\windows\\X")
+        assert same("\\\\?\\UNC\\srv\\share\\x", "\\\\SRV\\Share\\X")
+        assert same("C:\\a\\b::$$DATA", "C:\\a\\b")
+        assert same("C:\\a\\..\\..\\..\\b", "C:\\b")
+        assert NPath.parse("C:\\a\\. \\b") is .None
+        assert NPath.parse("C:\\a\\...\\b") is .None
+        assert is_protected("C:\\Windows\\...\\x")
+        assert NPath.parse("relative\\path") is .None
+        assert NPath.parse("C:foo") is .None
+        assert NPath.parse("") is .None
+    } }
+}
+
+test "protected cases" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let p = prof()
+        let win = windows_dir()
+        let protected: Vec<str> = [
+            "C:", "C:\\", "c:/", "\\\\?\\C:\\", "D:\\", "C:\\..\\..", win.clone(), "$win\\", "$win\\System32\\drivers\\etc\\hosts"
+            std.text.ascii_upper_str(win), "$win\\Temp", "$win\\Temp\\..\\System32\\kernel32.dll", "$win\\..\\Windows\\explorer.exe"
+            "C:\\Windows.", "  C:\\Windows  ", "C:\\Program Files", "C:\\Program Files (x86)\\", "C:\\ProgramData"
+            "C:\\ProgramData\\Microsoft", "C:\\Users", "C:\\Users\\Public", "C:\\Users\\Default", p.clone(), "$p\\Documents"
+            "$p\\Desktop\\", "$p\\Downloads\\..\\", "$p/Pictures", "$p\\AppData", "$p\\AppData\\Local", "$p\\AppData\\Local\\Temp"
+            "$p\\AppData\\Roaming\\Microsoft", "$p\\OneDrive", "$p\\NTUSER.DAT", "$p\\Desktop:stream", "\\\\?\\$p\\Music"
+            "D:\\System Volume Information", "D:\\System Volume Information\\tracking.log"
+            "E:\\$$RECYCLE.BIN\\S-1-5-21-1\\$$R123.txt", "C:\\Recovery", "C:\\pagefile.sys", "c:\\HIBERFIL.SYS", "C:\\swapfile.sys"
+            "C:\\Boot\\BCD", "D:\\Users\\someone", "\\\\server\\share", "\\\\server", "\\\\?\\UNC\\server\\share\\"
+            "\\\\.\\PhysicalDrive0", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\x"
+            "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\", "relative\\file.txt", "", "C:foo", "C:\\PROGRA~1"
+        ]
+        assert protected.len() == 54
+        for path in protected { if !is_protected(path) { std.sys.Stdio.eprintln("should be protected: “$path”"); assert false } }
+        let free: Vec<str> = [
+            "$win\\Temp\\old-installer.log", "$win\\Temp\\sub\\dir\\x.tmp", "$p\\Documents\\notes.txt", "$p\\AppData\\Local\\Temp\\abc.tmp"
+            "$p\\AppData\\Local\\Temp\\~DF1234.tmp", "$p\\AppData\\Local\\npm-cache\\_cacache", "$p\\Downloads\\setup.exe"
+            "$p\\.cargo\\registry\\cache", "$p\\OneDrive\\file.docx", "C:\\Program Files\\SomeApp", "C:\\ProgramData\\SomeVendor\\cache"
+            "E:\\Projects\\scratch\\cleanup\\a.txt", "\\\\server\\share\\dir\\file.txt", "E:\\Games\\Steam"
+        ]
+        for path in free { if is_protected(path) { std.sys.Stdio.eprintln("should not be protected: “$path”"); assert false } }
+    } }
+}
+
+test "unsafe roots" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let p = prof()
+        for r in [
+            "C:\\", "C:\\Users", "C:\\Users\\Someone", windows_dir(), "C:\\ProgramData", "D:\\Program Files", "C:\\PROGRA~1", p.clone()
+            "$p\\Documents", "$p\\AppData\\Local", "$p\\AppData", "relative"
+        ] { assert unsafe_to_empty(r) }
+        for r in ["$p\\AppData\\Local\\Temp", "$p\\AppData\\Local\\npm-cache", "${windows_dir()}\\Temp"] { assert !unsafe_to_empty(r) }
+    } }
+}
+
+priv fn np(s: str) -> NPath {
+    if NPath.parse(s) is .Some(n) { return n.clone() }
+    assert false
+    NPath { root: "" }
+}
+
+test "ancestors of protected folders" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // Known folders moved with Properties › Location, and a profile living outside C:\Users.
+        let r = Rules {
+            windows: [np("C:\\Windows")]
+            exact: [np("D:\\Data\\Documents"), np("D:\\Data\\Pictures"), np("C:\\Program Files")]
+            subtree: [np("C:\\Program Files\\WindowsApps")]
+            profile_dirs: [np("C:\\Users")]
+            profile_roots: [np("D:\\Profiles\\bob")]
+        }
+        for p in [
+            "D:\\Data", "d:/data/", "D:\\Data\\Documents", "D:\\Profiles", "D:\\Profiles\\bob", "D:\\Profiles\\bob\\Desktop", "D:\\"
+            "C:\\Program Files"
+        ] { assert protected_by(np(p), r) }
+        for p in [
+            "D:\\Data\\Documents\\notes.txt", "D:\\Data\\Other", "D:\\Dat", "D:\\Data2", "E:\\Data", "D:\\Profiles\\bob\\Projects\\x"
+            "C:\\Program Files\\SomeApp"
+        ] { assert !protected_by(np(p), r) }
+        // This PC's rules: every folder that holds a protected folder is protected itself.
+        with_rules { mut real =>
+            let all: Vec<NPath> = []
+            for c in real.windows { all.push(c.clone()) }
+            for c in real.exact { all.push(c.clone()) }
+            for c in real.subtree { all.push(c.clone()) }
+            for c in real.profile_dirs { all.push(c.clone()) }
+            for c in real.profile_roots { all.push(c.clone()) }
+            assert all.len() > 20
+            for c in all {
+                let parent = c.clone()
+                while (try parent.parts.pop()).ok() is .Some(_) { assert protected_by(parent, real) }
+            }
+        }
+    } }
+}
+
+/// The part of the original's test that needs no drive letter: paths that name the server.
+test "network paths cost no network io" {
+    provide { std.Unsafe } { provide { os.Host } {
+        // An address nobody answers (TEST-NET-1).
+        let started = os.now()
+        assert !is_protected("\\\\192.0.2.1\\glassbox-test\\a\\b")
+        assert is_protected("\\\\192.0.2.1\\glassbox-test\\DOCUME~1")
+        assert started.elapsed() < 0.5
+    } }
+}
+
+@skip("adds a drive letter to this session for a moment: only when the user asks for it")
+test "a network drive costs no network io" {
+    provide { std.Unsafe } { provide { os.Host, TestOnly } {
+        // A letter for a share on an unreachable address, visible only to this logon session (no broadcast) and
+        // removed at the end. Without the DRIVE_REMOTE check, GetVolumePathName on it blocks for about 20 s.
+        let l: u8 = 'Y'
+        while l >= 'M' && drive_present(l) { l -= 1 }
+        if l < 'M' { return }
+        let d = storage.letter_text(l)
+        let (name, target) = (os.wide("$d:"), os.wide("\\Device\\Mup\\192.0.2.1\\glassbox-test"))
+        // DDD_RAW_TARGET_PATH, DDD_NO_BROADCAST_SYSTEM
+        if TestOnly.define_dos_device(1 | 8, name, target) == 0 { return }
+        let kind = drive_type(l)
+        let started = os.now()
+        let answers = [is_protected("$d:\\photos\\2024"), is_protected("$d:\\photos\\2024\\IMG_0001.jpg"), is_protected("$d:\\"), is_protected("$d:\\PROGRA~1\\x")]
+        let took = started.elapsed()
+        // DDD_REMOVE_DEFINITION, DDD_EXACT_MATCH_ON_REMOVE
+        let _ = TestOnly.define_dos_device(1 | 2 | 4 | 8, name, target)
+        assert kind == os.DRIVE_REMOTE
+        assert answers == [false, false, true, true]
+        assert took < 0.5
+    } }
+}
+
+/// PARTITION_INFORMATION_EX bytes as the IOCTL returns them.
+priv fn part_info(style: u32, kind: (u64, u64), attrs: u64, mbr: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(144, 0u8)
+    put(mut b, 0, style.to_u64(), 4)
+    if style == 1 {
+        put(mut b, 32, kind.0 >> 32, 4)
+        put(mut b, 36, (kind.0 >> 16) & 0xFFFF, 2)
+        put(mut b, 38, kind.0 & 0xFFFF, 2)
+        for i in 0..8u64 { b[40 + i] = ((kind.1 >> (56 - 8 * i)) & 0xFF).to_u8() }
+        put(mut b, 64, attrs, 8)
+    } else {
+        b[32] = mbr
+    }
+    b
+}
+
+/// Writes the low `n` bytes of `v` at `at`, little endian.
+priv fn put(mut b: Vec<u8>, at: u64, v: u64, n: u64) { for i in 0..n { b[at + i] = ((v >> (8 * i)) & 0xFF).to_u8() } }
+
+test "partition kinds" {
+    let basic: (u64, u64) = (0xEBD0A0A2_B9E5_4433, 0x87C0_68B6B72699C7)
+    let none: (u64, u64) = (0, 0)
+    assert classify_partition(part_info(1, EFI_SYSTEM, 0, 0)) == .Special("EFI system")
+    assert classify_partition(part_info(1, MS_RECOVERY, 0x8000_0000_0000_0001, 0)) == .Special("recovery")
+    assert classify_partition(part_info(1, MS_RESERVED, 0, 0)) == .Special("Microsoft reserved")
+    assert classify_partition(part_info(1, basic, 1, 0)) == .Special("system-required")
+    assert classify_partition(part_info(1, basic, 0, 0)) == .Data
+    assert classify_partition(part_info(0, none, 0, 0xEF)) == .Special("EFI system")
+    assert classify_partition(part_info(0, none, 0, 0x27)) == .Special("recovery")
+    assert classify_partition(part_info(0, none, 0, 7)) == .Data
+    assert classify_partition(part_info(2, none, 0, 0)) == .Data
+    assert classify_partition(part_info(7, none, 0, 0)) == .Unknown
+    let whole = part_info(1, EFI_SYSTEM, 0, 0)
+    assert classify_partition(whole[0..20]) == .Unknown
+    assert classify_partition([]) == .Unknown
+}
+
+/// Read-only: asks every volume what partition it is; assigns no letters, writes nothing.
+test "finds efi and boot partitions" {
+    provide { std.Unsafe } { provide { os.Host, TestOnly } {
+        let spared = guid_of(SPARED)
+        let seen: Vec<(PartCheck, bool)> = []
+        let name: [u16; 128] = [0; 128]
+        let find = os.Kernel.first_volume(mut name, 128)
+        assert find != os.INVALID_HANDLE
+        loop {
+            let dev = util.trim_end_matches(os.from_wide(name), "\\")
+            if spared.is_empty() || dev != spared { seen.push((partition_check(dev), is_boot_partition(util.after(dev, "\\\\?\\") ?? dev))) }
+            if os.Kernel.next_volume(find, mut name, 128) == 0 { break }
+        }
+        let _ = os.Kernel.volume_close(find)
+        let kind: i32 = 0
+        // FirmwareTypeUefi
+        if TestOnly.firmware_type(mut kind) != 0 && kind == 2 {
+            assert seen.any({ s => s.0 == .Special("EFI system") }) // a UEFI PC has one
+            assert seen.any({ s => s.1 }) // the partition this PC booted through
+            for s in seen { if s.1 { assert s.0 == .Special("EFI system") } }
+        }
+        // What the Format button says about every drive on this PC (nothing is formatted).
+        for l in 65..91u8 { if drive_present(l) && l != SPARED { let _ = format_refusal(l) } }
+    } }
+}
+
+/// "\\?\Volume{…}" of a drive, from the mount manager: the drive itself isn't touched.
+priv fn guid_of(l: u8) -> str needs { os.Host } {
+    let out: [u16; 128] = [0; 128]
+    if os.Kernel.volume_name_for_mount_point(os.wide("${storage.letter_text(l)}:\\"), mut out, 128) == 0 { return "" }
+    util.trim_end_matches(os.from_wide(out), "\\")
+}
+
+test "page file entries" {
+    assert letter_of_page_file("\\??\\C:\\pagefile.sys") == .Some('C')
+    assert letter_of_page_file("d:\\pagefile.sys") == .Some('D')
+    assert letter_of_page_file("garbage") is .None
+}
+
+/// Why this drive won't be ejected; the same checks `eject` makes.
+priv fn eject_refusal(l: u8) -> Option<str> needs { os.Host } {
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let .Some(d) = drive_letter(l) else { return .Some("That isn't a drive letter.") }
+    match eject_plan(d) { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
+}
+
+/// Never opens the Format dialog or ejects anything: only the refusals.
+test "format and eject refusals" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert format_refusal('1') is .Some(_) && eject_refusal('#') is .Some(_)
+        let sys = system_drive() ?? 'C'
+        assert (format_refusal(sys) ?? "").contains("Windows") && eject_refusal(sys) is .Some(_)
+        let free: u8 = 'D'
+        while free <= 'Z' && drive_present(free) { free += 1 }
+        if free <= 'Z' { assert (format_refusal(free) ?? "").contains("isn't connected") && eject_refusal(free) is .Some(_) }
+        for l in page_file_drives() { if l != SPARED { assert format_refusal(l) is .Some(_) && eject_refusal(l) is .Some(_) } }
+    } }
+}
+
+test "roots and names" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert volume_root("e") == .Some("E:\\") && volume_root("E:") == .Some("E:\\") && volume_root("e:/") == .Some("E:\\")
+        assert volume_root("D:\\Mount\\Disk2") == .Some("D:\\Mount\\Disk2\\")
+        assert volume_root("12") is .None
+        assert plain_path("\\\\?\\C:\\x\\y") == "C:\\x\\y"
+        assert plain_path("\\\\?\\UNC\\srv\\share\\f") == "\\\\srv\\share\\f"
+        assert display_name("C:\\a\\b\\c.txt") == "c.txt"
+        assert is_runnable("C:\\x\\setup.EXE") && !is_runnable("C:\\x\\photos")
+        assert std.utf16.utf16_to_utf8_lossy(long_path("C:\\a\\b\\")) == "\\\\?\\C:\\a\\b"
+        assert std.utf16.utf16_to_utf8_lossy(long_path("C:\\")) == "\\\\?\\C:\\"
+        assert std.utf16.utf16_to_utf8_lossy(long_path("\\\\srv\\share\\x")) == "\\\\?\\UNC\\srv\\share\\x"
+        assert recycle([]) is .Err(_)
+        assert recycle(["C:\\Windows"]) is .Err(_)
+        assert recycle(["E:\\Projects\\scratch\\cleanup\\*"]) is .Err(_)
+        assert recycle(["relative.txt"]) is .Err(_)
+    } }
+}
+
+/// The desktop's own window is one that can be seen; this thread has none.
+test "sees a visible window of a thread" {
+    provide { std.Unsafe } { provide { os.Host, TestOnly } {
+        assert !thread_has_visible_window()
+        let desktop = TestOnly.shell_window()
+        if desktop == 0 || os.User.is_visible(desktop) == 0 { return }
+        let pid: u32 = 0
+        let thread = TestOnly.window_thread(desktop, mut pid)
+        let found = os.alloc(8)
+        let _ = os.Actions.thread_windows(thread, os.Actions.visible_window(), found.to_i64())
+        assert os.load_u32(found) == 1
+        os.free(found)
+    } }
+}
+
+/// What the original leaves to Rust's own text functions.
+test "text helpers follow unicode" {
+    assert trimmed("\u{A0}\u{3000} a b \u{2009}\r\n\u{85}") == "a b"
+    assert trimmed(" \t ") == "" && trimmed("") == "" && trimmed("é") == "é" && trimmed("x\u{200B}") == "x\u{200B}"
+    assert folded("ÄÖ\u{130}ΣΑΣ") == "äöi\u{307}σασ"
+    assert has_control("a\u{9F}") && has_control("\u{7F}") && has_control("a\tb") && !has_control("aé\u{A0}")
+    assert is_runnable("a.tar.Lnk") && !is_runnable("exe") && !is_runnable("a.") && !is_runnable("a.b c") && !is_runnable("a.exe\\b")
+}
+
+/// The messages of what these tests must not try.
+test "eject label and recycle messages" {
+    assert eject_error("X", 51, 0, "") == "Ejecting X: needs administrator rights."
+    assert eject_error("X", 23, 0, "") == "Windows couldn't eject X: (error 23)."
+    assert eject_error("X", 23, 6, "C:\\Apps\\Player.EXE") == "X: is in use by Player.EXE. Close it and try again."
+    assert eject_error("X", 23, 6, "Something") == "X: is in use. Close any files or windows using it and try again."
+    assert label_refusal("TWELVE CHARS", "FAT32") == .Some("That name is too long; FAT32 drives allow 11 characters.")
+    assert label_refusal("A.B", "FAT") == .Some("FAT drive names can't contain * ? . , ; : / \\ | + = < > [ ] or quotes.")
+    assert label_refusal("a.b", "exFAT") is .None && label_refusal(std.text.repeat("x", 33), "NTFS") is .Some(_)
+    assert recycle_error(0x78, "a") == "Access to “a” was denied."
+    assert recycle_error(0x10074, "a") == "Windows couldn't move “a” to the Recycle Bin (error 0x10074)."
+}

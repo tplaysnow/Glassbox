@@ -1,0 +1,36 @@
+/// What layout needs to know about single characters. Port of the character tests in epaint 0.33.3's
+/// `font.rs`, and of Rust's `char::is_whitespace`.
+namespace gui
+
+/// Characters that take no room and draw nothing: carriage return, joiners, direction marks.
+priv fn is_invisible(c: u32) -> bool {
+    c == 0x0D || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206F) || c == 0xFEFF
+}
+
+priv fn is_whitespace(c: u32) -> bool {
+    if c < 0x80 { return c == 0x20 || (c >= 9 && c <= 13) }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn is_ascii_punctuation(c: u32) -> bool {
+    (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
+}
+
+/// Chinese, Japanese and Korean: may break between any two characters, and sits on whole pixels.
+priv fn is_cjk(c: u32) -> bool {
+    (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x2_B740 && c <= 0x2_B81F) || (c >= 0x3040 && c <= 0x30FF)
+}
+
+/// Characters a row must not start with.
+priv const HELD: str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。."
+
+/// Whether a row may break before `c`.
+priv fn is_cjk_break_allowed(c: u32) -> bool {
+    let at: u64 = 0
+    while at < HELD.len() {
+        let d = std.text.decode_char(HELD, at)
+        if d.c == c { return false }
+        at += d.len
+    }
+    true
+}

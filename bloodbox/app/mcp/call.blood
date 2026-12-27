@@ -1,0 +1,105 @@
+/// One call of a tool: who is calling, how to reach them while it runs, and what the tool gets to work with. Port of
+/// `Caller` and `Ctx` in src/mcp/mod.rs.
+namespace mcp
+
+/// The way back to an app while its call runs. The Rust original hands closures over; here it is data, so a tool's
+/// context is too.
+pub struct Wire {
+    /// The connection; None in tests.
+    pub tcp: Option<os.Tcp> = .None
+    /// More has arrived than this call: the app is certainly there.
+    pub more: bool = false
+    /// Set when the app calls it off.
+    pub off: os.Flag
+    /// Set once the reply has turned into an event stream.
+    pub streaming: os.Flag
+    /// What to call this call in progress messages; None if the app doesn't want any.
+    pub token: Option<mcp.json.Json> = .None
+}
+
+/// Who is calling.
+pub struct Caller {
+    pub name: str
+    pub program: Option<str> = .None
+    pub wire: Wire
+}
+
+/// What a tool gets to work with.
+pub struct Ctx {
+    pub hub: McpHub
+    pub back: Backend
+    priv from: Caller
+    priv tool: mcp.tool.Tool
+    /// The call without its reason (see `Args.same`).
+    priv what: str
+    priv entry: u64
+    priv reason: Option<str>
+}
+
+/// The app closed the connection or called it off: nobody waits for the outcome.
+pub fn Ctx.gone(cx: Ctx) -> bool needs { os.Host } {
+    let w = cx.from.wire
+    if w.off.is_set() { return true }
+    if w.more { return false }
+    if w.tcp is .Some(t) { t.gone() } else { false }
+}
+
+/// Tells apps that show how a call is going (progress, total, message).
+pub fn Ctx.progress(cx: Ctx, done: f64, total: Option<f64>, message: str) needs { os.Host } {
+    let w = cx.from.wire
+    let .Some(token) = w.token else { return }
+    let .Some(tcp) = w.tcp else { return }
+    if !w.streaming.is_set() {
+        // As in Rust: once begun it is a stream, also when the beginning didn't get through.
+        w.streaming.set(true)
+        if (try mcp.http.start_events(tcp)).is_err() { return }
+    }
+    let _ = try mcp.http.event(tcp, mcp.rpc.progress_note(token, done, total, message).text())
+}
+
+/// Tries `f` until it has something, `secs` are up or the app hangs up.
+pub fn Ctx.wait<T>(cx: Ctx, secs: f64, f: () -> Option<T> from { f }) -> Option<T> needs { os.Host } {
+    let end = os.now().plus(secs)
+    loop {
+        let got = f()
+        if got is .Some(_) { return got }
+        if os.now() >= end || cx.gone() { return .None }
+        os.sleep_ms(40)
+    }
+}
+
+/// Everything that changes the PC goes through here: asks the user first (unless they chose otherwise), then does
+/// `act`, on a thread of its own and maybe after this call has returned. Never act before.
+pub fn Ctx.ask(cx: Ctx, move ask: Ask, move act: mcp.tools.Act) -> Result<mcp.tool.Output, str> needs { os.Host } { cx.hub.ask(cx, move ask, .Tool(move act)) }
+
+/// Something for the window to do.
+pub fn Ctx.ui(cx: Ctx, move cmd: UiCmd) needs { os.Host } {
+    let given: Option<UiCmd> = .Some(move cmd)
+    cx.hub.with() { mut s => if given.take() is .Some(c) { s.ui.push(move c) } }
+    cx.hub.draw(true)
+}
+
+/// The window as it was on its last frame.
+pub fn Ctx.window(cx: Ctx) -> WindowState needs { os.Host } { cx.hub.with() { mut s => s.window.clone() } }
+
+/// The outcome of an earlier request, waiting a little for it.
+pub fn Ctx.collect(cx: Ctx, id: u64) -> Result<mcp.tool.Output, str> needs { os.Host } { cx.hub.await_answer(cx, id, cx.hub.ask_wait, false) }
+
+/// A picture of the window as a PNG, or why there is none. None if the window doesn't answer within `secs`.
+pub fn Ctx.picture(cx: Ctx, secs: f64) -> Option<Result<Vec<u8>, str>> needs { os.Host } {
+    let id = cx.hub.with() { mut s =>
+        let id = s.next
+        s.next += 1
+        s.shots.push((id, .None))
+        id
+    }
+    cx.ui(.Shot(id))
+    let got = cx.wait(secs) { cx.hub.with() { mut s => take_shot(mut s, id) } }
+    cx.hub.with() { mut s => s.shots.retain({ x => x.0 != id }) }
+    got
+}
+
+priv fn take_shot(mut s: State, id: u64) -> Option<Result<Vec<u8>, str>> {
+    for i in 0..s.shots.len() { if s.shots[i].0 == id { return s.shots[i].1.take() } }
+    .None
+}

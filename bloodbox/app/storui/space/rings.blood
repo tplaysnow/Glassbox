@@ -1,0 +1,265 @@
+/// The left half of a result: the sunburst with its orb, and what was analyzed. Port of `result_view`, `sun_pane` and
+/// `paint_orb` in src/storui/space.rs.
+namespace storui.space
+
+/// Paints a result. `version` is the hub's name for this tree.
+priv fn result_view(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, tree: storage.SpaceTree, version: u64, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    sync_tree(mut ui, mut st, tree, version)
+    let gap: f32 = 12.0
+    let left = rect
+    let right = rect
+    if rect.height() > rect.width() * 1.05 {
+        let th = std.f32.min(rect.height() * 0.5, rect.width() + 60.0)
+        left = gui.ltrb(rect.left(), rect.top(), rect.right(), rect.top() + th)
+        right = gui.ltrb(rect.left(), rect.top() + th + gap, rect.right(), rect.bottom())
+    } else {
+        let lw = std.f32.max(std.f32.min(std.f32.min(rect.width() * 0.5, rect.height() + 70.0), rect.width() - 340.0), 300.0)
+        left = gui.ltrb(rect.left(), rect.top(), rect.left() + lw, rect.bottom())
+        right = gui.ltrb(rect.left() + lw + gap, rect.top(), rect.right(), rect.bottom())
+    }
+    let root_label = taken(mut st.scratch)
+    if volume_for(v.drives, tree.root_path) is .Some(d) { push_drive(mut root_label, d) } else { root_label.push(leaf_name(tree.root_path)) }
+    sun_pane(mut ui, left, mut st, v, tree, root_label, cx.is_admin)
+    list_pane(mut ui, right, mut st, tree, mut cx, root_label)
+    give(mut st.scratch, move root_label)
+}
+
+/// How far a change has come: 0 is the old picture, 1 the new one (it overshoots a little).
+priv fn progress_of(mut ui: gui.Ui, mut st: State) -> (f32, Option<Motion>) {
+    let .Some(tr) = st.trans else { return (1.0, .None) }
+    let (id, motion) = (tr.id, tr.motion)
+    let (x, v) = glass.spring(mut ui, id, 1.0)
+    if std.f32.abs(x - 1.0) < 1.0e-3 && std.f32.abs(v) < 1.0e-3 {
+        st.trans = .None
+        glass.forget_spring(mut ui, id)
+    }
+    (x, motion)
+}
+
+priv fn sun_pane(mut ui: gui.Ui, r: gui.Rect, mut st: State, v: storage.StorView, tree: storage.SpaceTree, root_label: str, is_admin: bool) needs { os.Host } {
+    let inner = r.shrink2(18.0, 16.0)
+    let area = gui.ltrb(r.left() + 10.0, inner.top() + 40.0, r.right() - 10.0, inner.bottom() - 16.0 - 2.0)
+    let rad = radii(area)
+    ensure_sun(mut st, tree, rad.rings)
+    let (t, motion) = progress_of(mut ui, mut st)
+    let tt = std.f32.clamp(t, 0.0, 1.0)
+    // The segments and the change are read while the rest of the state changes: they go back below, before anything
+    // can start another change.
+    let .Some(sun) = std.mem.take(mut st.sun) else {
+        netui.widgets.panel(mut ui, r)
+        return
+    }
+    let trans = std.mem.take(mut st.trans)
+    let hue = if trans is .Some(tr) { glass.lerp_color(tr.old_hue, sun.hue, smooth(tt)) } else { sun.hue }
+    glass.card_lit(mut ui, r, 22.0, hue, 0.28, rad.c)
+    let around = ui.clip
+    ui.clip = r.shrink(1.0)
+    captions(mut ui, inner, mut st, v, tree, is_admin)
+
+    // What the pointer is on, as if everything had settled.
+    ui.clip = around
+    let resp = ui.interact(area, gui.id("space-sun"), .Click)
+    ui.clip = r.shrink(1.0)
+    let hit: Option<Hit> = if resp.hover_pos is .Some(p) { hit_test(rad, sun.segs, p) } else { .None }
+    let over: Option<u64> = if hit is .Some(.Seg(i)) { .Some(i) } else { .None }
+    if st.hooks.hover is .Some(name) && child_named(tree, st.current, name) is .Some(c) { over = seg_of(sun, c) }
+    let orb_hot = hit == .Some(.Orb) && st.current != storage.ROOT
+    let lit: Option<u64> = if over is .Some(_) { over } else if st.list_hover is .Some(n) { seg_of(sun, n) } else { .None }
+    let hovered: Option<u32> = if over is .Some(i) && sun.segs[i].node != storage.NO_NODE { .Some(sun.segs[i].node) } else { .None }
+    if hovered != st.sun_hover {
+        st.sun_hover = hovered
+        ui.request_repaint()
+    }
+    lift(mut ui, mut st, if lit is .Some(i) && t >= 0.98 { .Some(seg_key(sun.segs[i])) } else { .None })
+
+    // Old rings on their way out, the new rings, then the lifted segments on top.
+    st.draws.clear()
+    st.raised.clear()
+    if trans is .Some(tr) && motion is .Some(.In { k, s0, s1 }) {
+        for s in tr.old { if moved_old(s, k, s0, s1, t) is .Some(d) { st.draws.push(d) } }
+    }
+    let chosen: Option<Draw> = .None
+    for s in sun.segs {
+        let .Some(d) = moved_new(s, motion, t, rad.rings, lent_trans(trans)) else { continue }
+        let up = lift_of(st, seg_key(s))
+        if up > 0.001 { st.raised.push((d, up)); continue }
+        if st.selected == .Some(s.node) { chosen = .Some(d) }
+        st.draws.push(d)
+    }
+    paint_segs(mut ui, rad, st.draws, 0.0)
+    if chosen is .Some(d) { seg_outline(mut ui, rad, d, 0.0, glass.white(150)) }
+    for (d, up) in st.raised {
+        paint_segs(mut ui, rad, [d], up)
+        seg_outline(mut ui, rad, d, up, glass.white((170.0 * up).to_u8()))
+    }
+    paint_orb(mut ui, rad, mut st, tree, root_label, hue, tt, orb_hot)
+    ui.clip = around
+
+    let bounds = r.shrink(4.0)
+    let picked: Option<Seg> = if hit is .Some(.Seg(i)) { .Some(sun.segs[i]) } else { .None }
+    if over is .Some(i) { seg_bubble(mut ui, mut st, tree, sun.segs[i], rad, bounds, root_label, resp.hover_pos) } else if orb_hot { orb_bubble(mut ui, mut st, tree, bounds, root_label, resp.hover_pos) }
+
+    st.sun = .Some(move sun)
+    st.trans = move trans
+    if resp.clicked || resp.secondary_clicked {
+        if hit == .Some(.Orb) { go_up(mut ui, mut st, tree) } else if picked is .Some(s) { press_seg(mut ui, mut st, tree, s, resp.secondary_clicked) }
+    }
+}
+
+priv fn lent_trans(t: Option<Trans>) -> Option<view Trans> { if t is .Some(x) { .Some(x) } else { .None } }
+
+priv fn seg_of(sun: Sun, node: u32) -> Option<u64> { sun.segs.find_index({ s => s.node == node }) }
+
+/// A click on a segment: folders open, files are selected (the second button selects folders, too).
+priv fn press_seg(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, s: Seg, secondary: bool) {
+    if s.node == storage.NO_NODE {
+        if s.parent != st.current { go(mut ui, mut st, tree, s.parent, .None) }
+        return
+    }
+    if tree.node(s.node) is .None { return }
+    if is_dir(tree, s.node) && !secondary { go(mut ui, mut st, tree, s.node, .None) } else if s.parent != st.current { go(mut ui, mut st, tree, s.parent, .Some(s.node)) } else {
+        st.selected = .Some(s.node)
+        st.tab = .Folders
+        st.scroll_to = .None
+        st.confirm = .None
+    }
+}
+
+/// Above the rings: what was analyzed and how full its drive is. Below: how the scan went.
+priv fn captions(mut ui: gui.Ui, inner: gui.Rect, mut st: State, v: storage.StorView, tree: storage.SpaceTree, is_admin: bool) needs { os.Host } {
+    let vol = volume_for(v.drives, tree.root_path)
+    let root = tree.node(storage.ROOT)
+    let total: u64 = if root is .Some(n) { n.size } else { 0 }
+    let files: u64 = if root is .Some(n) { n.files.to_u64() } else { 0 }
+    let s = taken(mut st.scratch)
+    let right_x = inner.right()
+    if vol is .Some(d) && inner.width() > 330.0 {
+        let track = gui.ltrb(inner.right() - 112.0, inner.top() + 24.0, inner.right(), inner.top() + 30.0)
+        glow_bar(mut ui, track, d.fill(), storui.glyphs.fill_color(d.fill()), 1.0)
+        s.push(fmt.bytes(d.free))
+        s.push(" free of ")
+        s.push(fmt.bytes(d.total))
+        let _ = ui.text(gui.pos2(inner.right(), inner.top() + 9.0), .RightCenter, s, gui.font(11.5), glass.text2())
+        right_x = track.left() - 16.0
+    }
+    let room = std.f32.max(right_x - inner.left(), 60.0)
+    s.clear()
+    if vol is .Some(d) { push_drive(mut s, d) } else { s.push(tree.root_path) }
+    let g = elide_middle(mut ui, mut st.scratch, s, room, gui.font_sb(15.0), glass.TEXT)
+    ui.galley(inner.min, g)
+    s.clear()
+    s.push(fmt.bytes(total))
+    s.push(" in ")
+    s.push(plural(files, "file", "files"))
+    let g = glass.elided(mut ui, s, room, gui.font(12.0), glass.text2())
+    ui.galley(gui.pos2(inner.left(), inner.top() + 21.0), g)
+    s.clear()
+    push_scan(mut s, tree, vol, total, is_admin)
+    let g = glass.elided(mut ui, s, inner.width(), gui.font(11.5), glass.text3())
+    ui.galley(gui.pos2(inner.left(), inner.bottom() - g.size().y), g)
+    give(mut st.scratch, move s)
+}
+
+/// "Scanned in 24s · 3 min ago · 12 folders couldn't be read …"
+priv fn push_scan(mut s: str, tree: storage.SpaceTree, vol: Option<view storage.Volume>, total: u64, is_admin: bool) needs { os.Host } {
+    s.push("Scanned in ")
+    s.push(fmt.duration(std.num.max(tree.elapsed.to_u64(), 1)))
+    s.push(" · ")
+    s.push(fmt.ago(tree.scanned_at))
+    if tree.denied_dirs > 0 {
+        s.push(" · ")
+        s.push(plural(tree.denied_dirs.to_u64(), "folder", "folders"))
+        s.push(" couldn't be read")
+        if !is_admin { s.push(" (run as administrator to include them)") }
+    }
+    if vol is .Some(d) {
+        let hidden = d.used().saturating_sub(total)
+        if hidden > std.num.max(1 << 30, d.used() / 50) {
+            s.push(" · ")
+            s.push(fmt.bytes(hidden))
+            s.push(" not visible to ")
+            s.push(brand.NAME)
+        }
+    }
+}
+
+priv fn seg_bubble(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, s: Seg, rad: Radii, bounds: gui.Rect, root_label: str, pointer: Option<gui.Pos2>) needs { os.Crt } {
+    let whole = std.num.max(size_of(tree, st.current), 1)
+    let title = taken(mut st.scratch)
+    let sub = taken(mut st.scratch)
+    sub.push(fmt.bytes(s.size))
+    sub.push(" · ")
+    sub.push(pct(s.size, whole))
+    if s.node == storage.NO_NODE {
+        title.push(util.thousands(s.count.to_u64()))
+        title.push(" smaller items")
+    } else {
+        push_label(mut title, tree, s.node, root_label)
+        if tree.node(s.node) is .Some(n) {
+            match n.kind {
+                .Dir => {
+                    sub.push(" · ")
+                    sub.push(if n.denied { "access denied" } else { plural(items_of(n), "item", "items") })
+                }
+                .File => {
+                    sub.push(" · ")
+                    sub.push(cat_of(n.name).label())
+                }
+                .SmallFiles => {}
+            }
+        }
+    }
+    let at = if pointer is .Some(p) { p.add(16.0, 18.0) } else {
+        let (_, r1) = ring_span(rad, s.depth.to_f32())
+        rad.c.plus(dir_at((s.a0 + s.a1) * 0.5).times(r1 + 10.0))
+    }
+    bubble(mut ui, at, bounds, .Some(s.rgb), title, sub)
+    if s.node != storage.NO_NODE || s.parent != st.current { ui.set_cursor(.PointingHand) }
+    give(mut st.scratch, move title)
+    give(mut st.scratch, move sub)
+}
+
+priv fn orb_bubble(mut ui: gui.Ui, mut st: State, tree: storage.SpaceTree, bounds: gui.Rect, root_label: str, pointer: Option<gui.Pos2>) {
+    ui.set_cursor(.PointingHand)
+    let .Some(p) = pointer else { return }
+    let title = taken(mut st.scratch)
+    title.push("Back to ")
+    push_label(mut title, tree, parent_of(tree, st.current), root_label)
+    bubble(mut ui, p.add(16.0, 18.0), bounds, .None, title, "Backspace also goes up")
+    give(mut st.scratch, move title)
+}
+
+/// The open folder: a glass bead in the middle, lit in its colour.
+priv fn paint_orb(mut ui: gui.Ui, rad: Radii, mut st: State, tree: storage.SpaceTree, root_label: str, hue: gui.Color, tt: f32, hot: bool) {
+    let (heat, _) = glass.spring(mut ui, gui.id("space-orb-hot"), if hot { 1.0 } else { 0.0 })
+    let h = std.f32.clamp(heat, 0.0, 1.2)
+    let or = (rad.orb - 3.0) * (1.0 + 0.05 * (1.0 - tt)) + 2.0 * h
+    let c = rad.c
+    let orb = gui.rect_around(c, or * 2.0, or * 2.0)
+    glass.glow(mut ui, orb.expand(2.0), or + 2.0, glass.rgba(hue, (54.0 + 40.0 * h).to_u8()), 30.0)
+    glass.material(mut ui, orb, or, glass.Mat {
+        fill: ((34.0 + 18.0 * h).to_u8(), (12.0 + 8.0 * h).to_u8()), tint: .Some((hue, 0.14 + 0.06 * h)), edge_tint: .Some((hue, 0.38))
+        band: std.f32.clamp(or * 0.2, 6.0, 20.0), band_strength: 1.35 + 0.3 * h, rim: 1.2 + 0.3 * h, shadow: .Some((26, 6, 70))
+        spot: (20.0 + 20.0 * h).to_u8(), spill: .Some((c.add(0.0, or * 0.7), glass.rgba(hue, 40), or * 1.6))
+    })
+    let .Some(n) = tree.node(st.current) else { return }
+    let a = std.f32.min(tt * 1.6, 1.0)
+    let name = taken(mut st.scratch)
+    push_label(mut name, tree, st.current, root_label)
+    let g = elide_middle(mut ui, mut st.scratch, name, or * 1.7, gui.font_sb(std.f32.clamp(or * 0.15, 10.5, 15.0)), glass.TEXT.faded(a))
+    ui.galley(gui.pos2(c.x - g.size().x / 2.0, c.y - or * 0.38 - g.size().y / 2.0), g)
+    give(mut st.scratch, move name)
+    let p = fmt.bytes_parts(n.size)
+    let vs = std.f32.clamp(or * 0.30, 17.0, 34.0)
+    let vg = ui.line_of(p.value, gui.font_sb(vs), glass.TEXT.faded(a))
+    let ug = ui.line_of(p.unit, gui.font_sb(vs * 0.5), glass.text2().faded(a))
+    let vx = c.x - (vg.size().x + 3.0 + ug.size().x) / 2.0
+    let vh = vg.size().y
+    let vy = c.y - vh / 2.0 + 1.0
+    ui.galley(gui.pos2(vx, vy), vg)
+    ui.galley(gui.pos2(vx + vg.size().x + 3.0, vy + vh - ug.size().y - vs * 0.12), ug)
+    let sub = if n.denied { "Access denied" } else { plural(items_of(n), "item", "items") }
+    let sg = glass.elided(mut ui, sub, or * 1.5, gui.font(std.f32.clamp(or * 0.12, 10.5, 12.5)), glass.text2().faded(a))
+    ui.galley(gui.pos2(c.x - sg.size().x / 2.0, c.y + or * 0.36 - sg.size().y / 2.0), sg)
+    if st.current != storage.ROOT { chevron_up(mut ui, gui.pos2(c.x, c.y - or * 0.68), 4.5, if hot { glass.TEXT } else { glass.text3() }) }
+}

@@ -1,0 +1,429 @@
+/// What the AI page and the request card share: the orb, the switch, small buttons, and the wording of times, counts,
+/// paths and quotations. The little drawings are in `widgets_glyphs.blood`. Port of src/mcpui/widgets.rs.
+namespace mcpui.widgets
+
+pub const PAD: f32 = 18.0
+pub const GAP: f32 = 12.0
+/// Things that are off, or say nothing good or bad.
+pub const NEUTRAL: gui.Color = gui.rgb(150, 150, 172)
+/// Text in the hue of a warning or an error, light enough to read on glass.
+pub const CARE_TEXT: gui.Color = gui.rgb(255, 205, 135)
+pub const BAD_TEXT: gui.Color = gui.rgb(255, 176, 168)
+pub const GOOD_TEXT: gui.Color = gui.rgb(150, 235, 170)
+
+/// Time between frames while something moves by the clock.
+priv const FRAME: f64 = 0.033
+priv const PI: f32 = 3.14159265358979323846
+priv const TAU: f32 = 6.28318530717958647692
+
+/// Small print that still has to be read: between the kit's `text2` and `text3`.
+pub fn small_print() -> gui.Color { gui.rgba(235, 235, 245, 126) }
+
+// ------------------------------------------------------------------ times
+
+/// Whole seconds since `t`.
+pub fn secs_since(t: os.Instant) -> u64 needs { os.Host } { os.now().ns.saturating_sub(t.ns) / 1_000_000_000 }
+
+/// Seconds since `t`, to the last bit as Rust's `as_secs_f32`.
+pub fn age_of(t: os.Instant) -> f32 needs { os.Host } {
+    let ns = os.now().ns.saturating_sub(t.ns)
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9
+}
+
+// ------------------------------------------------------------------ wording
+
+/// Adds how long ago, in the page's words: "now", "9 s ago", "5 min ago", "2 h ago", "3 days ago".
+pub fn say_ago(mut s: str, secs: u64) {
+    if secs <= 1 { s.push("now"); return }
+    let (n, unit) = if secs < 60 { (secs, " s ago") } else if secs < 3_600 { (secs / 60, " min ago") } else if secs < 172_800 { (secs / 3_600, " h ago") } else { (secs / 86_400, " days ago") }
+    std.text.push_u64(mut s, n)
+    s.push(unit)
+}
+
+/// Adds "Active now · 1 call", "Active 2 s ago · 23 calls".
+pub fn say_activity(mut s: str, secs: u64, calls: u32) {
+    s.push("Active ")
+    say_ago(mut s, secs)
+    s.push(" · ")
+    std.text.push_u64(mut s, calls.to_u64())
+    s.push(if calls == 1 { " call" } else { " calls" })
+}
+
+/// An AI app's own words, as a quotation. Double quotes inside it turn into single ones, so the text can't end
+/// the quotation early and go on as if this program were speaking.
+pub fn quote(words: str) -> str {
+    let out = std.text.with_capacity(words.len() + 6)
+    out.push("“")
+    let open = false
+    let said = mcp.trim(words)
+    for c: u32 in said.chars() {
+        if c == 0x201C || c == 0x201E || c == 0x201F || c == 0xAB || c == 0x301D { out.push("‘") }
+        else if c == 0x201D || c == 0xBB || c == 0x301E || c == 0x301F { out.push("’") }
+        else if c == '"' || c == 0xFF02 {
+            open = !open
+            out.push(if open { "‘" } else { "’" })
+        } else { out.push_scalar(c) }
+    }
+    out.push("”")
+    out
+}
+
+/// Shortens a path in the middle until it `fits`: whole folders first, so the drive and the file's own name stay
+/// readable, then letters out of the name (its beginning and its end stay). Works for any other text, too.
+pub fn shorten(text: str, fits: str -> bool) -> str {
+    if fits(text) { return text.clone() }
+    let parts = text.split("\\")
+    let n = parts.len()
+    if n >= 3 {
+        for drop in 1..n - 1 {
+            // What stays is split evenly around the gap; the odd one goes to the end, near the file's name.
+            let head = std.num.max((n - drop) / 2, 1)
+            let s = with_gap(parts, head, head + drop)
+            if fits(s) { return s }
+        }
+    }
+    let head = if n >= 3 { "${parts[0]}\\…\\" } else { "" }
+    let chars: Vec<u32> = []
+    for c: u32 in (if n >= 3 { parts[n - 1].clone() } else { text.clone() }).chars() { chars.push(c) }
+    let lo: u64 = 0
+    let hi = chars.len().saturating_sub(1)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if fits(ends_of(head, chars, mid)) { lo = mid } else { hi = mid - 1 }
+    }
+    ends_of(head, chars, lo)
+}
+
+/// The first `head` folders, a gap, and those from `tail` on.
+priv fn with_gap(parts: [str], head: u64, tail: u64) -> str {
+    let s = ""
+    for i in 0..head { s.push(parts[i]); s.push("\\") }
+    s.push("…")
+    for i in tail..parts.len() { s.push("\\"); s.push(parts[i]) }
+    s
+}
+
+/// `head`, then `keep` of the `chars` with a gap in their middle.
+priv fn ends_of(head: str, chars: [u32], keep: u64) -> str {
+    let front = (keep + 1) / 2
+    let s = head.clone()
+    for i in 0..front { s.push_scalar(chars[i]) }
+    s.push("…")
+    for i in chars.len() - (keep - front)..chars.len() { s.push_scalar(chars[i]) }
+    s
+}
+
+// ------------------------------------------------------------------ text
+
+pub fn width(mut ui: gui.Ui, s: str, f: gui.Font) -> f32 { ui.line_of(s, f, glass.TEXT).size().x }
+
+/// Paints a galley left-aligned with its middle at `y`; returns where it is.
+pub fn put(mut ui: gui.Ui, x: f32, y: f32, g: gui.Galley) -> gui.Rect {
+    let r = gui.rect_at(gui.pos2(x, y - g.size().y / 2.0), g.size().x, g.size().y)
+    ui.galley(r.min, g)
+    r
+}
+
+/// The whole text on hover, for one that had to be cut off.
+pub fn full_on_hover(mut ui: gui.Ui, r: gui.Rect, id: gui.Id, shown: gui.Galley, full: str) {
+    if !shown.elided { return }
+    let resp = ui.interact(r, id, .Hover)
+    ui.hover_text(resp, full)
+}
+
+/// The clip and the opacity that a painter in Rust would have kept while another one was used.
+@derive(Copy)
+pub struct Pen { clip: gui.Rect, fade: f32 }
+
+/// How `ui` paints now.
+pub fn pen(ui: gui.Ui) -> Pen { Pen { clip: ui.clip, fade: ui.fade } }
+/// Paints with `p` from now on. Returns how it was before.
+pub fn use_pen(mut ui: gui.Ui, p: Pen) -> Pen {
+    let was = pen(ui)
+    ui.clip = p.clip
+    ui.fade = p.fade
+    was
+}
+
+// ------------------------------------------------------------------ surfaces
+
+/// A full turn in 56 and in 48 steps.
+priv const ROUND: [gui.Vec2; 56] = turn_56()
+priv const RING: [gui.Vec2; 48] = turn_48()
+
+priv fn turn_56() -> [gui.Vec2; 56] {
+    let out: [gui.Vec2; 56] = [gui.Vec2 {}; 56]
+    for i in 0..56u64 { out[i] = direction(i.to_f32() / 56.0 * TAU) }
+    out
+}
+
+priv fn turn_48() -> [gui.Vec2; 48] {
+    let out: [gui.Vec2; 48] = [gui.Vec2 {}; 48]
+    for i in 0..48u64 { out[i] = direction(i.to_f32() / 48.0 * TAU) }
+    // The one that C's `sinf` rounds differently.
+    out[28].y = -0.5
+    out
+}
+
+/// In `f64` and rounded once: for these fixed angles that is what the Rust app has (`tools\angles.py`).
+priv fn direction(angle: f32) -> gui.Vec2 { gui.Vec2 { x: std.f64.cos(angle.to_f64()).to_f32(), y: std.f64.sin(angle.to_f64()).to_f32() } }
+
+/// A rounded shape whose colour runs from `a` (top left) to `b` (bottom right).
+priv fn diagonal(mut ui: gui.Ui, r: gui.Rect, radius: f32, a: gui.Color, b: gui.Color) {
+    let points = ui.take_points()
+    if radius >= r.width() / 2.0 {
+        for d in ROUND { points.push(r.center().plus(d.times(r.width()).over(2.0))) }
+    } else { glass.rounded_points(mut points, r, radius) }
+    ui.begin_mesh()
+    ui.vertex(r.center(), glass.lerp_color(a, b, 0.5))
+    for q in points {
+        let t = ((q.x - r.left()) / r.width() + (q.y - r.top()) / r.height()) / 2.0
+        // The corners of the box are outside a round shape: stretch what is left to the full range.
+        ui.vertex(q, glass.lerp_color(a, b, 0.5 + (t - 0.5) * 1.35))
+    }
+    let n = points.len().to_u32()
+    for i in 0..n { ui.triangle(0, 1 + i, 1 + (i + 1) % n) }
+    ui.end_mesh()
+    ui.give_points(move points)
+}
+
+/// How far out the rings of a halo are, and how much of its light is left there.
+priv const RINGS: [(f32, f32); 6] = [(0.0, 1.0), (0.14, 0.70), (0.30, 0.44), (0.50, 0.22), (0.74, 0.07), (1.0, 0.0)]
+
+/// Light around something round: even out to `r`, gone at `r + reach`. (The kit's `glow` blurs a rectangle, which
+/// shows its corners at the size of a dot.)
+pub fn halo(mut ui: gui.Ui, c: gui.Pos2, r: f32, reach: f32, color: gui.Color) {
+    let k = ui.glow
+    if k <= 0.01 || color.a == 0 { return }
+    let color = glass.boost(color, k)
+    let n: u32 = if r + reach < 14.0 { 24 } else { 48 }
+    let step: u64 = if n == 24 { 2 } else { 1 }
+    ui.begin_mesh()
+    ui.vertex(c, color)
+    for (at, a) in RINGS {
+        let (far, faint) = (r + reach * at, color.faded(a))
+        for i in 0..n.to_u64() { ui.vertex(c.plus(RING[i * step].times(far)), faint) }
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        ui.triangle(0, 1 + i, 1 + j)
+        for ring in 0..5u32 {
+            let (a, b) = (1 + ring * n, 1 + (ring + 1) * n)
+            ui.triangle(a + i, b + i, a + j)
+            ui.triangle(a + j, b + i, b + j)
+        }
+    }
+    ui.end_mesh()
+}
+
+/// The kit's sparkle with soft edges (a bare mesh has jagged ones, which show at this size on a dark ground).
+pub fn sparkle(mut ui: gui.Ui, c: gui.Pos2, s: f32, color: gui.Color) {
+    glass.sparkle(mut ui, c, s, color)
+    soft_star(mut ui, c.add(-s * 0.14, s * 0.1), s, color)
+    soft_star(mut ui, c.add(s * 0.78, -s * 0.72), s * 0.42, color)
+}
+
+priv fn soft_star(mut ui: gui.Ui, c: gui.Pos2, r: f32, color: gui.Color) {
+    let soft = 0.9 / ui.ppp
+    let tips = [gui.vec2(0.0, -r), gui.vec2(r, 0.0), gui.vec2(0.0, r), gui.vec2(-r, 0.0)]
+    let points = ui.take_points()
+    for i in 0..4u64 {
+        let (a, b) = (tips[i], tips[(i + 1) % 4])
+        let mid = a.plus(b).times(0.13)
+        for k in 0..10 {
+            let v = k.to_f32() / 10.0
+            let u = 1.0 - v
+            points.push(c.plus(a.times(u).times(u)).plus(mid.times(2.0).times(u).times(v)).plus(b.times(v).times(v)))
+        }
+    }
+    let n = points.len()
+    ui.begin_mesh()
+    for i in 0..n {
+        let along = points[(i + 1) % n].sub(points[(i + n - 1) % n]).normalized()
+        ui.vertex(points[i], color)
+        ui.vertex(points[i].plus(gui.vec2(along.y, -along.x).times(soft)), gui.CLEAR)
+    }
+    let last = n.to_u32()
+    for i in 0..last {
+        let (a, b) = (2 * i, 2 * ((i + 1) % last))
+        ui.triangle(a, a + 1, b)
+        ui.triangle(b, a + 1, b + 1)
+    }
+    ui.end_mesh()
+    ui.give_points(move points)
+}
+
+/// The glass orb with the sparkle, purple running into blue. `lit` 0..1: grey or in colour; `busy` 0..1: an AI app
+/// is at work, so it shines.
+pub fn orb(mut ui: gui.Ui, c: gui.Pos2, d: f32, lit: f32, busy: f32) {
+    let r = gui.rect_around(c, d, d)
+    let lit = std.f32.clamp(lit, 0.0, 1.0)
+    let busy = std.f32.clamp(busy, 0.0, 1.0) * lit
+    let purple = glass.lerp_color(NEUTRAL, mcpui.ACCENT, lit)
+    let blue = glass.lerp_color(NEUTRAL, glass.BLUE, lit)
+    if lit > 0.01 {
+        halo(mut ui, c.add(-d * 0.05, -d * 0.04), d * 0.42, d * (0.40 + 0.22 * busy), glass.rgba(mcpui.ACCENT, ((84.0 + 92.0 * busy) * lit).to_u8()))
+        halo(mut ui, c.add(d * 0.10, d * 0.12), d * 0.38, d * (0.38 + 0.18 * busy), glass.rgba(glass.BLUE, ((66.0 + 60.0 * busy) * lit).to_u8()))
+    }
+    let from = glass.rgba(glass.lerp_color(purple, gui.WHITE, 0.10), (34.0 + (168.0 - 34.0) * lit).to_u8())
+    let to = glass.rgba(glass.lerp_color(blue, gui.BLACK, 0.12), (24.0 + (176.0 - 24.0) * lit).to_u8())
+    diagonal(mut ui, r.shrink(0.5), d / 2.0, from, to)
+    glass.material(mut ui, r, d / 2.0, glass.Mat {
+        fill: (26, 4), edge_tint: .Some((purple, 0.30 * lit)), band: d * 0.16, band_strength: 1.45, rim: 1.3, shadow: .None, spot: 24
+        spill: .Some((c.add(d * 0.10, d * 0.26), glass.rgba(glass.lerp_color(purple, gui.WHITE, 0.25), (18.0 + (52.0 + 70.0 * busy) * lit).to_u8()), d * 0.62))
+    })
+    glass.blob(mut ui, c.add(-d * 0.14, -d * 0.24), d * 0.22, glass.white((14.0 + 26.0 * lit).to_u8()))
+    if lit > 0.01 { halo(mut ui, c, d * 0.06, d * 0.30, glass.white(((40.0 + 66.0 * busy) * lit).to_u8())) }
+    sparkle(mut ui, c, d * 0.25, glass.lerp_color(glass.text2(), glass.white(250), lit))
+}
+
+/// A tile like an app's icon, purple running into blue, with the sparkle.
+pub fn sparkle_tile(mut ui: gui.Ui, r: gui.Rect) {
+    let radius = r.width() * 0.29
+    glass.glow(mut ui, r.shrink(2.0).translate(0.0, 2.0), radius, glass.rgba(mcpui.ACCENT, 88), 20.0)
+    diagonal(mut ui, r, radius, glass.rgba(glass.lerp_color(mcpui.ACCENT, gui.WHITE, 0.08), 235), glass.rgba(glass.lerp_color(glass.BLUE, gui.BLACK, 0.08), 235))
+    glass.gradient_rrect(mut ui, r.with_max_y(r.center().y), radius, glass.white(46), glass.white(4))
+    glass.lens_band(mut ui, r, radius, 6.0, 1.0, .None)
+    glass.rim(mut ui, r, radius, 1.0)
+    sparkle(mut ui, r.center(), r.width() * 0.25, glass.white(252))
+}
+
+/// A tinted glass tile with a glyph, as on the Cleanup page.
+pub fn tile(mut ui: gui.Ui, r: gui.Rect, color: gui.Color, glyph: Glyph) {
+    let radius = r.width() * 0.29
+    glass.glow(mut ui, r.shrink(3.0), radius, glass.rgba(color, 40), 12.0)
+    glass.gradient_rrect(mut ui, r, radius, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.12), 84), glass.rgba(color, 38))
+    glass.rim_tinted(mut ui, r, radius, 0.8, .Some((color, 0.45)))
+    glyph.paint(mut ui, r.center(), glass.lerp_color(color, gui.WHITE, 0.6))
+}
+
+/// A quiet capsule with text, for things that are just good to know. Returns its rect.
+pub fn quiet_chip(mut ui: gui.Ui, left_center: gui.Pos2, text: str) -> gui.Rect {
+    let g = ui.line_of(text, gui.font_sb(11.0), glass.TEXT)
+    let r = gui.rect_at(gui.pos2(left_center.x, left_center.y - 10.0), quiet_chip_w(mut ui, text), 20.0)
+    glass.capsule(mut ui, r, 0.0, .Some((NEUTRAL, 0.30)))
+    ui.galley(r.center().minus(g.size().over(2.0)), g)
+    r
+}
+
+pub fn quiet_chip_w(mut ui: gui.Ui, text: str) -> f32 { width(mut ui, text, gui.font_sb(11.0)) + 18.0 }
+
+// ------------------------------------------------------------------ controls
+
+/// A small glass button (the kit's pill at a smaller text size).
+pub fn small_button(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, label: str, size: f32, tone: glass.Tone, emphasized: bool) -> gui.Response {
+    let resp = ui.interact(r, id, .Click)
+    let (swell, _) = glass.spring(mut ui, id.with("swell"), if resp.down { 1.0 } else { 0.0 })
+    let shape = r.expand(swell * 1.5)
+    let hot: f32 = if resp.down { 1.0 } else if resp.hovered { 0.6 } else { 0.0 }
+    let tint: Option<(gui.Color, f32)> = match tone {
+        .Glass => .None
+        .Danger => .Some((glass.RED, if emphasized { 0.62 } else { 0.24 }))
+        .Accent => .Some((glass.BLUE, if emphasized { 0.62 } else { 0.26 }))
+    }
+    if tint is .Some(t) && (emphasized || resp.hovered) { glass.glow(mut ui, shape.expand(1.0), shape.height() / 2.0, glass.rgba(t.0, (90.0 * t.1 + 30.0 * hot).to_u8()), 16.0) }
+    glass.capsule(mut ui, shape, hot, tint)
+    let color = if emphasized || (tone == .Glass && resp.hovered) { glass.TEXT } else {
+        match tone { .Glass => glass.white(225), .Danger => BAD_TEXT, .Accent => gui.rgb(176, 214, 255) }
+    }
+    let g = glass.elided(mut ui, label, shape.width() - 14.0, gui.font_sb(size), color)
+    ui.galley(shape.center().minus(g.size().over(2.0)), g)
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    resp
+}
+
+/// An iPhone-style switch. The track is clear glass when off and fills with glowing green when on. The white thumb
+/// springs across; while it is pressed or dragged it swells into a clear lens, like the sliders' thumbs. True when
+/// the user flips it.
+pub fn switch(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, on: bool) -> bool {
+    let resp = ui.interact(r.expand(5.0), id, .ClickDrag)
+    let inset: f32 = 3.0
+    let h = r.height()
+    let (tw, th) = (std.f32.round(r.width() * 0.57), h - 2.0 * inset)
+    let travel = r.width() - 2.0 * inset - tw
+    let pulled: Option<f32> = if resp.dragged && resp.pos is .Some(q) { .Some(std.f32.clamp((q.x - r.left() - inset - tw / 2.0) / travel, 0.0, 1.0)) } else { .None }
+    // Remembered for the frame that ends the drag, which no longer has a position of its own.
+    let last = ui.kept(id.with("pulled")) ?? (if on { 1.0 } else { 0.0 })
+    if pulled is .Some(t) { ui.keep(id.with("pulled"), t.to_f64()) }
+    let flip = resp.clicked || (resp.drag_stopped && (last > 0.5) != on)
+
+    let (t, v) = glass.spring(mut ui, id.with("t"), pulled ?? (if on != flip { 1.0 } else { 0.0 }))
+    let (swell, _) = glass.spring(mut ui, id.with("lens"), if resp.down || pulled is .Some(_) { 1.0 } else { 0.0 })
+    let (k, lens) = (std.f32.clamp(t, 0.0, 1.0), std.f32.clamp(swell, 0.0, 1.15))
+    let radius = h / 2.0
+    if k > 0.01 { glass.glow(mut ui, r.shrink(1.0), radius, glass.rgba(glass.GREEN, (112.0 * k).to_u8()), 22.0) }
+    glass.shadow(mut ui, r, radius, 14, 3, 40)
+    glass.gradient_rrect(mut ui, r, radius, gui.black(84), gui.black(44))
+    glass.gradient_rrect(mut ui, r, radius, glass.white(16), glass.white(30))
+    if k > 0.01 {
+        // egui's own rounded rectangle has soft edges, the kit's gradient doesn't: one under the other.
+        ui.rect(r, radius, glass.rgba(glass.GREEN, (255.0 * k).to_u8()))
+        glass.gradient_rrect(mut ui, r.shrink(0.75), radius, glass.rgba(glass.lerp_color(glass.GREEN, gui.BLACK, 0.08), (255.0 * k).to_u8()), glass.rgba(glass.lerp_color(glass.GREEN, gui.WHITE, 0.20), (250.0 * k).to_u8()))
+    }
+    glass.lens_band(mut ui, r, radius, 6.0, 0.9 + 0.3 * k, .Some((glass.GREEN, 0.4 * k)))
+    glass.rim_tinted(mut ui, r, radius, 1.0, if k > 0.01 { .Some((glass.GREEN, 0.4 * k)) } else { .None })
+
+    // The thumb: stretched by its speed, bigger than the track while it is a lens.
+    let stretch = std.f32.min(std.f32.abs(v) * 1.1, 7.0)
+    let cx = std.f32.clamp(r.left() + inset + tw / 2.0 + travel * t, r.left() + tw / 2.0, r.right() - tw / 2.0)
+    let thumb = gui.rect_around(gui.pos2(cx, r.center().y), tw + stretch + 9.0 * lens, th - stretch * 0.25 + 9.0 * lens)
+    let tr = thumb.height() / 2.0
+    let solid = std.f32.clamp(1.0 - lens, 0.0, 1.0)
+    glass.shadow(mut ui, thumb, tr, 12, 3, (90.0 - 30.0 * lens).to_u8())
+    if solid > 0.01 {
+        ui.rect(thumb, tr, gui.rgb(246, 246, 250).faded(solid))
+        glass.gradient_rrect(mut ui, thumb.shrink(0.75), tr, glass.white((255.0 * solid).to_u8()), gui.rgb(232, 233, 240).faded(solid))
+    }
+    glass.material(mut ui, thumb, tr, glass.Mat {
+        fill: ((56.0 * std.f32.min(lens, 1.0)).to_u8(), (26.0 * std.f32.min(lens, 1.0)).to_u8()), band: 6.0, band_strength: 0.35 + 1.3 * lens
+        rim: 0.7 + 0.8 * lens, shadow: .None, spot: (26.0 * lens).to_u8()
+    })
+    if resp.hovered || pulled is .Some(_) { ui.set_cursor(.PointingHand) }
+    flip
+}
+
+/// Three dots that take turns: something has been worked on for `age` seconds. After a while they come to rest, so
+/// that something that hangs doesn't keep the window painting.
+pub fn busy_dots(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color, age: f32) needs { os.Crt } {
+    let calm = std.f32.clamp((age - 12.0) / 1.5, 0.0, 1.0)
+    for i in 0..3 {
+        let phase = part_of_one(age * 1.25 - i.to_f32() * 0.17)
+        let wave = std.f32.max(os.Crt.sinf(phase * PI), 0.0)
+        let k = wave * wave * (1.0 - calm) + 0.45 * calm
+        let q = c.add((i.to_f32() - 1.0) * 9.0, 0.0)
+        halo(mut ui, q, 2.0, 5.0, glass.rgba(color, (110.0 * k).to_u8()))
+        ui.disc(q, 2.2 + 0.7 * k, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.35), (90.0 + 165.0 * k).to_u8()))
+    }
+    if calm < 1.0 { ui.request_repaint_after(FRAME) }
+}
+
+/// Rust's `x.rem_euclid(1.0)`.
+priv fn part_of_one(x: f32) -> f32 {
+    let left = x - std.f32.trunc(x)
+    if left < 0.0 { left + 1.0 } else { left }
+}
+
+/// A dot in an activity line or a status: lit, or a quiet grey one.
+pub fn dot(mut ui: gui.Ui, c: gui.Pos2, color: gui.Color) {
+    if color == NEUTRAL { ui.disc(c, 3.6, glass.rgba(NEUTRAL, 150)); return }
+    halo(mut ui, c, 2.6, 6.4, glass.rgba(color, 120))
+    ui.disc(c, 3.6, color)
+}
+
+/// A thin line between parts of a panel.
+pub fn hairline(mut ui: gui.Ui, x0: f32, x1: f32, y: f32) { ui.segment(gui.pos2(x0, y), gui.pos2(x1, y), gui.stroke(1.0, glass.white(18))) }
+
+/// How much of a line in a scrolling list shows, 0..1: a line that is cut off at the list's edge dissolves, so it is
+/// plain that the list goes on.
+pub fn in_view(line: gui.Rect, clip: gui.Rect) -> f32 {
+    let t = std.f32.clamp((std.f32.min(line.bottom(), clip.bottom()) - std.f32.max(line.top(), clip.top())) / line.height(), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A panel's title with a quiet line under it (when there is one). Returns the bottom of the text.
+pub fn heading(mut ui: gui.Ui, r: gui.Rect, title: str, under: Option<gui.Galley>) -> f32 {
+    let t = ui.text(gui.pos2(r.left() + PAD, r.top() + 14.0), .LeftTop, title, gui.font_sb(15.0), glass.TEXT)
+    let .Some(g) = under else { return t.bottom() }
+    ui.galley(gui.pos2(r.left() + PAD, t.bottom() + 1.0), g)
+    t.bottom() + 1.0 + g.size().y
+}

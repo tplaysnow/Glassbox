@@ -1,0 +1,68 @@
+/// What the sampler reports about processes and the whole machine. Port of the types in `src/collector.rs`.
+namespace collector
+
+pub struct ProcInfo {
+    pub pid: u32 = 0
+    pub ppid: Option<u32> = .None
+    pub name: str = ""
+    pub exe: Option<str> = .None
+    pub cmd: str = ""
+    pub user: Option<str> = .None
+    /// Percent of the whole machine (like Task Manager).
+    pub cpu: f32 = 0.0
+    /// Logical cores in use.
+    pub cores: f32 = 0.0
+    pub mem: u64 = 0
+    pub read_ps: f64 = 0.0
+    pub write_ps: f64 = 0.0
+    /// Unix seconds.
+    pub start_time: u64 = 0
+    /// CreateTime as Windows reports it (100 ns ticks since 1601). Tells this process apart from a later
+    /// one that reuses its PID.
+    pub create: i64 = 0
+    pub cpu_time_ms: u64 = 0
+}
+
+pub struct Snapshot {
+    pub procs: Vec<ProcInfo> = []
+    pub cpu_total: f32 = 0.0
+    pub per_core: Vec<f32> = []
+    pub logical: u64 = 0
+    pub physical: Option<u64> = .None
+    pub cpu_brand: str = ""
+    pub mem_used: u64 = 0
+    pub mem_total: u64 = 0
+    pub net_rx_ps: f64 = 0.0
+    pub net_tx_ps: f64 = 0.0
+    pub io_read_ps: f64 = 0.0
+    pub io_write_ps: f64 = 0.0
+    pub uptime: u64 = 0
+    /// Counts up with every sample: two snapshots with the same number are the same one.
+    pub id: u64 = 0
+}
+
+/// Position of `pid` in `procs`.
+pub fn Snapshot.find(s: Snapshot, pid: u32) -> Option<u64> {
+    for i in 0..s.procs.len() { if s.procs[i].pid == pid { return .Some(i) } }
+    .None
+}
+
+/// An exe's icon, read once per program.
+pub struct Icon { pub path: str, pub picture: win.Picture }
+
+/// What the sampler has for the UI since it last asked.
+pub struct News { pub snapshot: Option<Snapshot> = .None, pub icons: Vec<Icon> = [] }
+
+/// The whole machine at one sample.
+@derive(Copy, Eq, Show)
+pub struct Load {
+    /// Percent.
+    pub cpu: f32
+    /// Bytes per second.
+    pub disk: f64
+    pub net: f64
+}
+
+/// A process's CPU use over the samples remembered, percent of the whole machine.
+@derive(Copy, Eq, Show)
+pub struct CpuPast { pub avg: f32, pub peak: f32 }

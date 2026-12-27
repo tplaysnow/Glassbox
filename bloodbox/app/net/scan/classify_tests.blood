@@ -1,0 +1,40 @@
+namespace net.scan.classify
+
+fn guess(f: (mut net.Device) -> () from {}, model: Option<str>) -> (net.DeviceKind, str) {
+    let d = net.Device { model_hint: model.clone() }
+    f(mut d)
+    apply(mut d)
+    (d.kind, d.os_hint ?? "-")
+}
+
+test "typical devices" {
+    assert guess({ mut d => d.mdns = .Some("Johns-iPhone.local") }, .None) == (.Phone, "iOS")
+    assert guess({ mut d => { d.netbios = .Some("DESKTOP-4K2J9"); d.ttl = .Some(128) } }, .None) == (.Computer, "Windows")
+    assert guess({ mut d => {
+        d.upnp = .Some(net.UpnpInfo { device_type: .Some("urn:schemas-upnp-org:device:ZonePlayer:1") })
+        d.ports.push(net.OpenPort { port: 1400, service: "sonos" })
+    } }, .None).0 == .Speaker
+    assert guess({ mut d => d.services = ["_googlecast._tcp"] }, .Some("Google Nest Mini")).0 == .Speaker
+    assert guess({ mut d => { d.services = ["_airplay._tcp", "_raop._tcp"]; d.vendor = .Some("Apple") } }, .Some("AppleTV11,1")) == (.Tv, "tvOS")
+    assert guess({ mut d => d.ttl = .Some(64) }, .None) == (.Unknown, "Linux / Unix")
+    assert guess({ mut d => { d.is_gateway = true; d.ttl = .Some(64) } }, .None) == (.Router, "Network device")
+}
+
+/// Every rule in every table reads back as a known kind, a sensible weight and a needle.
+test "the tables are well formed" {
+    let tables: [(str, u64); 3] = [(NAME_RULES, 185), (SERVICE_RULES, 63), (VENDOR_RULES, 113)]
+    for (table, want) in tables {
+        let (at, n): (u64, u64) = (0, 0)
+        while next_rule(table, mut at) is .Some(r) {
+            assert kind_of(r.kind) is .Some(_) && r.weight >= 2 && r.weight <= 11 && r.to > r.from
+            assert table.byte(r.from - 1) == ':' && (r.os == '-' || os_name(r.os) != "Embedded")
+            n += 1
+        }
+        assert n == want
+    }
+}
+
+test "names as words" {
+    assert words("Johns-iPhone.local") == " johns iphone local " && words("--") == " " && words("") == " "
+    assert words("İX ÉTÉ") == " i\u{307}x été "
+}

@@ -1,0 +1,50 @@
+/// Bloodbox: Glassbox, a lightweight, liquid-glass task manager for Windows, in Blood. Port of src/main.rs.
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { os.Host, std.sys.SystemEnv } {
+        // `Bloodbox.exe --mcp` is what AI apps start: no window, it passes their messages on to the one that is open.
+        if mcp.bridge.wanted(std.os.args()) { mcp.bridge.run(); return 0 }
+        win.com_init()
+        let .Some(opening) = gui.Window.begin(window_options()) else { return 1 }
+        let waker = opening.waker()
+        let (net_hub, stor_hub, picker) = (net.NetHub.new(waker), storage.StorHub.new(waker), storage.Picker.new(waker))
+        let runner = desk.Runner.start(net_hub, stor_hub, picker)
+        // The pages and AI apps work with the same hubs.
+        let (sampler, gpu_hub) = (collector.Sampler.start(waker), gpu.GpuHub.new(waker))
+        let .Some(w) = opening.finish() else { return 1 }
+        let back = mcp.Backend { ctl: sampler, net: net_hub, stor: stor_hub, gpu: gpu_hub, hwnd: w.hwnd(), admin: win.is_admin() }
+        let hub = mcp.McpHub.new(waker, back)
+        provide {
+            desk.Net.Live(net_hub, runner), desk.Stor.Live(stor_hub, runner), desk.Gpu.Live(back.gpu)
+            desk.Procs.Live(back.ctl), desk.Pc.Live(picker, runner)
+        } {
+            let a = shell.App.new(mut w, brand.NAME, hub, false)
+            shell.run(mut w, mut a)
+        }
+        if w.has_failed() { 1 } else { 0 }
+    } }
+}
+
+/// "x,y" as two numbers. What isn't a number doesn't count.
+pub fn pair(text: str) -> Option<gui.Pos2> {
+    let v: Vec<f32> = []
+    for p in text.split(",") {
+        let n = std.num.parse_f32(p.trim()) ?? std.f32.NAN
+        if std.f32.is_finite(n) { v.push(n) }
+    }
+    if v.len() == 2 { .Some(gui.pos2(v[0], v[1])) } else { .None }
+}
+
+/// The window as the test hooks want it.
+pub fn window_options() -> gui.WindowOptions needs { os.Host } {
+    let o = gui.WindowOptions { title: brand.NAME, centered: true }
+    // GLASSBOX_OFFSCREEN=1 (or "x,y") opens the window at a fixed spot, mostly off-screen (automated visual checks).
+    if os.env("GLASSBOX_OFFSCREEN") is .Some(spec) {
+        o.centered = false
+        o.position = .Some(pair(spec) ?? gui.pos2(-1192.0, 40.0))
+    }
+    // GLASSBOX_SIZE=w,h overrides the initial window size (testing layouts).
+    if os.env("GLASSBOX_SIZE") is .Some(spec) && pair(spec) is .Some(p) { o.size = gui.vec2(std.f32.max(p.x, 780.0), std.f32.max(p.y, 520.0)) }
+    o
+}

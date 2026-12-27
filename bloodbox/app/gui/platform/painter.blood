@@ -1,0 +1,307 @@
+/// Draws a frame with OpenGL: egui_glow 0.33.3's painter, with the same shader, blending, clipping and pixel format.
+namespace gui.platform
+
+priv const ARRAY_BUFFER: u32 = 0x8892
+priv const ELEMENT_BUFFER: u32 = 0x8893
+priv const STREAM_DRAW: u32 = 0x88E0
+priv const FLOAT: u32 = 0x1406
+priv const UNSIGNED_BYTE: u32 = 0x1401
+priv const UNSIGNED_INT: u32 = 0x1405
+priv const TRIANGLES: u32 = 4
+priv const TEXTURE_2D: u32 = 0x0DE1
+priv const RGBA: u32 = 0x1908
+priv const SCISSOR_TEST: u32 = 0x0C11
+/// Bytes of a `Vertex`: position, texture position, colour.
+priv const STRIDE: i32 = 20
+
+/// `I`, `O` and `T` are what changed names in GLSL 1.30.
+priv const NEW_NAMES: str = "#version 140\n#define I in\n#define O out\n#define T texture\nout vec4 f_color;\n"
+priv const OLD_NAMES: str = "#version 120\n#define I varying\n#define O varying\n#define T texture2D\n#define f_color gl_FragColor\n"
+
+/// The font atlas is addressed in texels: `u_uv` makes them 0..1.
+priv const VERTEX: str = "
+uniform vec2 u_screen_size;
+uniform vec2 u_uv;
+A vec2 a_pos;
+A vec4 a_srgba;
+A vec2 a_tc;
+O vec4 v_rgba_in_gamma;
+O vec2 v_tc;
+O vec2 v_pos;
+void main() {
+    gl_Position = vec4(2.0 * a_pos.x / u_screen_size.x - 1.0, 1.0 - 2.0 * a_pos.y / u_screen_size.y, 0.0, 1.0);
+    v_rgba_in_gamma = a_srgba / 255.0;
+    v_tc = a_tc * u_uv;
+    v_pos = a_pos;
+}"
+
+/// Colours are multiplied as they are stored (gamma space), which is what makes text look right, and get a little
+/// noise before they become 8 bits, so that long gradients don't show bands.
+///
+/// `blood` is the Blood theme: above the pouring edge (`gui.blood_edge`, the same formula) every colour turns red,
+/// about as bright as it was. With `u_blood` 0 none of that runs.
+priv const FRAGMENT: str = "
+uniform sampler2D u_sampler;
+uniform vec2 u_screen_size;
+uniform float u_blood;
+I vec4 v_rgba_in_gamma;
+I vec2 v_tc;
+I vec2 v_pos;
+float interleaved_gradient_noise(vec2 n) {
+    float f = 0.06711056 * n.x + 0.00583715 * n.y;
+    return fract(52.9829189 * fract(f));
+}
+vec3 dither_interleaved(vec3 rgb, float levels) {
+    float noise = interleaved_gradient_noise(gl_FragCoord.xy);
+    noise = (noise - 0.5) * 0.95;
+    return rgb + noise / (levels - 1.0);
+}
+vec3 blood(vec4 c) {
+    float x = v_pos.x;
+    float edge = u_blood * (u_screen_size.y + 160.0) - 80.0 + 26.0 * sin(x * 0.0115 + 1.3) + 15.0 * sin(x * 0.031 + 4.1) + 9.0 * sin(x * 0.073 + 0.7);
+    float light = max(dot(c.rgb, vec3(0.299, 0.587, 0.114)), 0.7 * max(c.r, max(c.g, c.b)));
+    vec3 red = vec3(min(light * 1.35, max(light, c.a)), light * light * 0.55, light * light * 0.5);
+    return mix(red, c.rgb, clamp(v_pos.y - edge + 0.5, 0.0, 1.0));
+}
+void main() {
+    vec4 c = v_rgba_in_gamma * T(u_sampler, v_tc);
+    if (u_blood > 0.0 && v_tc.x >= 0.0) c.rgb = blood(c);
+    c.rgb = dither_interleaved(c.rgb, 256.);
+    f_color = c;
+}"
+
+/// Addresses of the driver's functions, and the numbers of our objects.
+@derive(Copy)
+pub struct Painter {
+    pub dc: u64 = 0
+    pub context: u64 = 0
+    /// The biggest texture the card takes, in pixels a side.
+    pub max_side: u32 = 0
+    swap_interval: u64 = 0
+    buffer_data: u64 = 0
+    buffer_part: u64 = 0
+    uniform1f: u64 = 0
+    uniform2f: u64 = 0
+    screen_size: i32 = 0
+    uv: i32 = 0
+    blood: i32 = 0
+}
+
+/// Bytes of vertices or indices that go to the card at once.
+priv const PIECE: u64 = 120_000
+
+/// A texture on the card.
+@derive(Copy)
+pub struct Picture { pub id: gui.TextureId, name: u32, w: u32, h: u32 }
+
+/// `(major, minor)` of an OpenGL version text such as "3.3.0 NVIDIA 566.36".
+pub fn gl_version(s: str) -> (u32, u32) {
+    let numbers: [u32; 2] = [0, 0]
+    let at: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 48 && c <= 57 { numbers[at] = (numbers[at] * 10 + (c - 48).to_u32()) % 1000 } else if c == 46 && at == 0 { at = 1 } else { break }
+    }
+    (numbers[0], numbers[1])
+}
+
+priv fn compile(kind: u32, source: str) -> u32 needs { os.Host } {
+    let shader = os.GlCall.u_u(os.Gl.proc(c"glCreateShader"), kind)
+    let text = std.bytes.of_str(source)
+    text.push(0)
+    let at = os.alloc(text.len())
+    os.put_bytes(at, text)
+    os.GlCall.source(os.Gl.proc(c"glShaderSource"), shader, 1, [at], 0)
+    os.free(at)
+    os.GlCall.v_u(os.Gl.proc(c"glCompileShader"), shader)
+    shader
+}
+
+/// Sets the context up to draw frames. It must be current. False if the driver refuses the shader.
+pub fn Painter.prepare(mut p: Painter) -> bool needs { os.Host } {
+    let version = gl_version(if os.Gl.get_string(0x1F02) is .Some(v) { v.to_str() ?? "" } else { "" })
+    let new = version.0 > 3 || (version.0 == 3 && version.1 >= 1)
+    if version.0 < 2 { return false }
+    let (names, attribute) = if new { (NEW_NAMES, "#define A in\n") } else { (OLD_NAMES, "#define A attribute\n") }
+    // The vertex shader has no `f_color`.
+    let vertex_names = names.replace("out vec4 f_color;\n", "")
+    let program = os.GlCall.u_v(os.Gl.proc(c"glCreateProgram"))
+    let attach = os.Gl.proc(c"glAttachShader")
+    os.GlCall.v_uu(attach, program, compile(0x8B31, "$vertex_names$attribute$VERTEX"))
+    os.GlCall.v_uu(attach, program, compile(0x8B30, "$names$FRAGMENT"))
+    let bind = os.Gl.proc(c"glBindAttribLocation")
+    os.GlCall.bind_attribute(bind, program, 0, c"a_pos")
+    os.GlCall.bind_attribute(bind, program, 1, c"a_tc")
+    os.GlCall.bind_attribute(bind, program, 2, c"a_srgba")
+    os.GlCall.v_u(os.Gl.proc(c"glLinkProgram"), program)
+    let linked: i32 = 0
+    os.GlCall.get_iv(os.Gl.proc(c"glGetProgramiv"), program, 0x8B82, mut linked)
+    if linked == 0 { return false }
+    os.GlCall.v_u(os.Gl.proc(c"glUseProgram"), program)
+
+    let place = os.Gl.proc(c"glGetUniformLocation")
+    p.screen_size = os.GlCall.location(place, program, c"u_screen_size")
+    p.uv = os.GlCall.location(place, program, c"u_uv")
+    p.blood = os.GlCall.location(place, program, c"u_blood")
+    p.uniform1f = os.Gl.proc(c"glUniform1f")
+    p.uniform2f = os.Gl.proc(c"glUniform2f")
+    p.buffer_data = os.Gl.proc(c"glBufferData")
+    p.buffer_part = os.Gl.proc(c"glBufferSubData")
+    os.GlCall.v_ii(os.Gl.proc(c"glUniform1i"), os.GlCall.location(place, program, c"u_sampler"), 0)
+
+    // One program, one pair of buffers, one layout: they stay bound for good.
+    let id: u32 = 0
+    let arrays = os.Gl.proc(c"glGenVertexArrays")
+    if arrays != 0 {
+        os.GlCall.gen(arrays, 1, mut id)
+        os.GlCall.v_u(os.Gl.proc(c"glBindVertexArray"), id)
+    }
+    let gen = os.Gl.proc(c"glGenBuffers")
+    let bind_buffer = os.Gl.proc(c"glBindBuffer")
+    for target in [ARRAY_BUFFER, ELEMENT_BUFFER] {
+        os.GlCall.gen(gen, 1, mut id)
+        os.GlCall.v_uu(bind_buffer, target, id)
+    }
+    let pointer = os.Gl.proc(c"glVertexAttribPointer")
+    os.GlCall.attribute(pointer, 0, 2, FLOAT, 0, STRIDE, 0)
+    os.GlCall.attribute(pointer, 1, 2, FLOAT, 0, STRIDE, 8)
+    os.GlCall.attribute(pointer, 2, 4, UNSIGNED_BYTE, 0, STRIDE, 16)
+    for i in 0..3u32 { os.GlCall.v_u(os.Gl.proc(c"glEnableVertexAttribArray"), i) }
+
+    // Backs of triangles count too, nothing has depth, and glass is premultiplied: ONE, ONE_MINUS_SRC_ALPHA for the
+    // colour; ONE_MINUS_DST_ALPHA, ONE for how much of the desktop stays visible.
+    os.Gl.disable(0x0B44)
+    os.Gl.disable(0x0B71)
+    os.Gl.color_mask(1, 1, 1, 1)
+    os.Gl.enable(0x0BE2)
+    os.GlCall.v_uu(os.Gl.proc(c"glBlendEquationSeparate"), 0x8006, 0x8006)
+    os.GlCall.v_uuuu(os.Gl.proc(c"glBlendFuncSeparate"), 1, 0x0303, 0x0305, 1)
+    // Colours are written as they are, not converted to sRGB. (On old drivers this is an error that changes nothing.)
+    os.Gl.disable(0x8DB9)
+    os.Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+    os.Gl.pixel_store(0x0CF5, 1)
+    let _ = os.Gl.get_error()
+    let side: i32 = 0
+    os.Gl.get_integer(0x0D33, mut side)
+    p.max_side = side.to_u32()
+    p.swap_interval = os.Gl.proc(c"wglSwapIntervalEXT")
+    true
+}
+
+/// Whether a swap waits for the screen.
+pub fn Painter.wait_for_screen(p: Painter, on: bool) needs { os.Host } {
+    if p.swap_interval != 0 { let _ = os.GlCall.i_i(p.swap_interval, if on { 1 } else { 0 }) }
+}
+
+/// How many rows of `w` pixels go to the card at once, of the `left` ones: 256 KB, but a row at least.
+pub fn strip(w: u32, left: u32) -> u32 { std.num.min(left, std.num.max(0x1_0000 / std.num.max(w, 1), 1)) }
+
+/// Brings textures up to date.
+pub fn Painter.upload(_p: Painter, mut pictures: Vec<Picture>, updates: [gui.TextureUpdate]) needs { os.Host } {
+    for u in updates {
+        let whole = u.x == 0 && u.y == 0 && u.rw == u.w && u.rh == u.h
+        let at = find(pictures, u.id)
+        if at == pictures.len() {
+            let name: u32 = 0
+            os.Gl.gen_textures(1, mut name)
+            pictures.push(Picture { id: u.id, name, w: 0, h: 0 })
+            os.Gl.bind_texture(TEXTURE_2D, name)
+            // LINEAR and CLAMP_TO_EDGE, both ways
+            for k in [(0x2800u32, 0x2601i32), (0x2801, 0x2601), (0x2802, 0x812F), (0x2803, 0x812F)] { os.Gl.tex_parameter(TEXTURE_2D, k.0, k.1) }
+        } else {
+            os.Gl.bind_texture(TEXTURE_2D, pictures[at].name)
+        }
+        let (w, h) = (u.w.to_i32(), u.h.to_i32())
+        if whole || pictures[at].w != u.w || pictures[at].h != u.h { os.Gl.tex_room(TEXTURE_2D, 0, 0x8058, w, h, 0, RGBA, UNSIGNED_BYTE, .None) }
+        // The driver copies what it is given, and keeps the room it needed for that. The whole atlas at once would be 4 MB.
+        let row = u.rw.to_u64() * 4
+        let y: u32 = 0
+        while y < u.rh {
+            let n = strip(u.rw, u.rh - y)
+            let from = y.to_u64() * row
+            os.Gl.tex_sub_image(TEXTURE_2D, 0, u.x.to_i32(), (u.y + y).to_i32(), u.rw.to_i32(), n.to_i32(), RGBA, UNSIGNED_BYTE, u.rgba[from..from + n.to_u64() * row])
+            y += n
+            // One strip at a time: the driver uses the same room again.
+            if y < u.rh { os.Gl.finish() }
+        }
+        pictures[at].w = u.w
+        pictures[at].h = u.h
+    }
+}
+
+priv fn find(pictures: [Picture], id: gui.TextureId) -> u64 {
+    for i in 0..pictures.len() { if pictures[i].id == id { return i } }
+    pictures.len()
+}
+
+/// Draws `frame` into the back buffer of a window `w` by `h` pixels big.
+pub fn Painter.draw(p: Painter, pictures: [Picture], frame: gui.Frame, w: i32, h: i32, ppp: f32) needs { os.Host } {
+    os.Gl.disable(SCISSOR_TEST)
+    os.Gl.viewport(0, 0, w, h)
+    os.Gl.clear(0x4000)
+    os.Gl.enable(SCISSOR_TEST)
+    if frame.calls.is_empty() || frame.vertices.is_empty() || frame.indices.is_empty() { return }
+    os.GlCall.v_iff(p.uniform2f, p.screen_size, w.to_f32() / ppp, h.to_f32() / ppp)
+    os.GlCall.v_if(p.uniform1f, p.blood, frame.blood)
+    // NVIDIA's driver keeps copies of what it was given last. In pieces they take 5 to 10 MB less than in one.
+    let (nv, ni) = (frame.vertices.len(), frame.indices.len())
+    os.GlCall.buffer_data(p.buffer_data, ARRAY_BUFFER, (nv * 20).to_i64(), .None, STREAM_DRAW)
+    let at: u64 = 0
+    while at < nv {
+        let n = std.num.min(nv - at, PIECE / 20)
+        os.GlCall.buffer_vertices(p.buffer_part, ARRAY_BUFFER, (at * 20).to_i64(), (n * 20).to_i64(), frame.vertices[at..at + n])
+        at += n
+    }
+    os.GlCall.buffer_data(p.buffer_data, ELEMENT_BUFFER, (ni * 4).to_i64(), .None, STREAM_DRAW)
+    at = 0
+    while at < ni {
+        let n = std.num.min(ni - at, PIECE / 4)
+        os.GlCall.buffer_indices(p.buffer_part, ELEMENT_BUFFER, (at * 4).to_i64(), (n * 4).to_i64(), frame.indices[at..at + n])
+        at += n
+    }
+    let bound: u64 = pictures.len()
+    for c in frame.calls {
+        let at = find(pictures, c.texture)
+        if at == pictures.len() || c.count == 0 { continue }
+        if at != bound {
+            bound = at
+            let t = pictures[at]
+            os.Gl.bind_texture(TEXTURE_2D, t.name)
+            if c.texture == gui.ATLAS {
+                os.GlCall.v_iff(p.uniform2f, p.uv, 1.0 / t.w.to_f32(), 1.0 / t.h.to_f32())
+            } else {
+                os.GlCall.v_iff(p.uniform2f, p.uv, 1.0, 1.0)
+            }
+        }
+        let s = scissor(c.clip, ppp, w, h)
+        os.Gl.scissor(s[0], s[1], s[2], s[3])
+        os.Gl.draw_elements(TRIANGLES, c.count.to_i32(), UNSIGNED_INT, c.first.to_u64() * 4)
+    }
+}
+
+/// egui_glow's `set_clip_rect`: x, y (from the bottom), width and height in pixels.
+pub fn scissor(clip: gui.Rect, ppp: f32, w: i32, h: i32) -> [i32; 4] {
+    let left = std.num.clamp(std.f32.round(ppp * clip.min.x).to_i32(), 0, w)
+    let top = std.num.clamp(std.f32.round(ppp * clip.min.y).to_i32(), 0, h)
+    let right = std.num.clamp(std.f32.round(ppp * clip.max.x).to_i32(), left, w)
+    let bottom = std.num.clamp(std.f32.round(ppp * clip.max.y).to_i32(), top, h)
+    [left, h - bottom, right - left, bottom - top]
+}
+
+/// The back buffer: premultiplied RGBA, rows from the top.
+pub fn read_back(w: i32, h: i32) -> Vec<u8> needs { os.Host } {
+    let row = w.to_u64() * 4
+    let rows = h.to_u64()
+    let out: Vec<u8> = Vec.filled(row * rows, 0u8)
+    os.Gl.read_pixels(0, 0, w, h, RGBA, UNSIGNED_BYTE, mut out)
+    // OpenGL counts rows from the bottom.
+    for y in 0..rows / 2 {
+        for i in 0..row {
+            let (a, b) = (y * row + i, (rows - 1 - y) * row + i)
+            let t = out[a]
+            out[a] = out[b]
+            out[b] = t
+        }
+    }
+    out
+}

@@ -1,0 +1,20 @@
+/// Dates as the lab writes them. In `win`'s namespace, to share the wording with the real ones.
+namespace win
+
+/// `format_start` with UTC as the time zone and `now` as the time.
+pub fn format_start_utc(unix: u64, now: u64) -> str needs { os.Host } {
+    if unix == 0 { return "Unknown" }
+    match (utc_parts(unix), utc_parts(now), utc_parts(now.saturating_sub(86_400))) {
+        (.Some(st), .Some(today), .Some(yesterday)) => start_text(st, today, yesterday)
+        _ => "Unknown"
+    }
+}
+
+priv fn utc_parts(unix: u64) -> Option<os.SystemTime> needs { os.Host } {
+    // Far beyond any date Windows can name; a damaged file may hold one, and the sum below would overflow.
+    if unix >= 1 << 38 { return .None }
+    let utc = os.FileTime.from_ticks(((unix + 11_644_473_600) * 10_000_000).to_i64())
+    let st = os.SystemTime {}
+    if os.Kernel.to_parts(utc, mut st) == 0 { return .None }
+    .Some(st)
+}

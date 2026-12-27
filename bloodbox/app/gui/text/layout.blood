@@ -1,0 +1,341 @@
+/// Turns text into rows of placed glyphs. Port of epaint 0.33.3's `text_layout.rs`, without what the app
+/// never uses: underline, strike-through, background colour, italics and justified text.
+///
+/// The arithmetic is kept as it is there, also where it looks odd: the last pixel depends on it.
+namespace gui
+
+/// How to lay out a text: the part of a `Job` that isn't text or style.
+@derive(Copy)
+struct Wrap {
+    pub max_width: f32 = std.f32.INFINITY
+    pub max_rows: u64 = UNLIMITED
+    pub break_anywhere: bool = false
+    pub ellipsis: Option<u32> = .Some(0x2026)
+    pub break_on_newline: bool = true
+    pub halign: Align = .Min
+    /// How far down a glyph goes in a row that is higher than its own: 1 is the bottom.
+    pub valign: f32 = 1.0
+}
+priv const UNLIMITED: u64 = 0xFFFF_FFFF_FFFF
+
+/// A glyph while its row is being put together. Everything in points.
+@derive(Copy)
+struct Placed {
+    pub c: u32
+    pub x: f32
+    pub y: f32 = 0.0
+    pub advance: f32
+    pub line_height: f32
+    /// The face the glyph is from, and the first one of its family, which sets the baseline.
+    pub face_height: f32
+    pub face_ascent: f32
+    pub main_height: f32
+    pub ink: Ink
+    pub section: u32
+}
+
+@inline
+fn Placed.max_x(g: Placed) -> f32 { g.x + g.advance }
+
+/// Text up to a line break: `count` glyphs from `first`.
+@derive(Copy)
+struct Paragraph {
+    pub first: u64
+    pub count: u64 = 0
+    pub section: u32
+    /// Its height if it has no glyphs.
+    pub height: f32 = 0.0
+    /// Where the next glyph goes, in pixels.
+    pub pen: f32 = 0.0
+}
+
+@derive(Copy)
+struct PlanRow {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32
+    pub h: f32 = 0.0
+    pub first: u64
+    pub count: u64
+    pub section: u32
+    pub newline: bool = false
+}
+
+/// The layout being worked on. Its space is used again for the next text.
+struct Plan {
+    pub glyphs: Vec<Placed> = []
+    pub paragraphs: Vec<Paragraph> = []
+    pub rows: Vec<PlanRow> = []
+    pub elided: bool = false
+}
+
+/// `layout`: lays out bytes `from..to` of `text` into `f.plan`. `whole` unless that is one paragraph of
+/// several.
+fn Fonts.lay_out(mut f: Fonts, text: str, from: u64, to: u64, whole: bool, sections: [Section], w: Wrap) {
+    f.plan.glyphs.clear()
+    f.plan.paragraphs.clear()
+    f.plan.rows.clear()
+    f.plan.elided = false
+    let first: u64 = 0
+    // Sections that end before this part of the text belong to an earlier paragraph.
+    if !whole { while first < sections.len() && sections[first].to <= from { first += 1 } }
+    f.plan.paragraphs.push(Paragraph { first: 0, section: first.to_u32() })
+    for i in first..sections.len() {
+        if to < sections[i].from { break }
+        f.lay_out_section(text, from, to, sections[i], i.to_u32(), w.break_on_newline)
+    }
+    f.plan.make_rows(w)
+    if f.plan.elided && f.plan.rows.len() > 0 { f.add_ellipsis(sections, w) }
+    if w.halign != .Min { for i in 0..f.plan.rows.len() { f.plan.align_row(i, w.halign, f.ppp) } }
+    f.plan.place_rows(w.valign, f.ppp)
+}
+
+/// Places the glyphs of one section side by side.
+priv fn Fonts.lay_out_section(mut f: Fonts, text: str, from: u64, to: u64, s: Section, index: u32, break_on_newline: bool) {
+    let main = f.main_face(s.font)
+    let ppp = f.ppp
+    let p = f.plan.paragraphs[f.plan.paragraphs.len() - 1]
+    if p.count == 0 { p.height = main.row_height }
+    if from <= s.from { p.pen += s.leading_space * ppp }
+
+    let last: Option<u32> = .None
+    let face: Option<u32> = .None
+    let scaled = Scaled {}
+    let at = std.num.max(s.from, from)
+    let end = std.num.min(s.to, to)
+    while at < end {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        let c: u32 = d.c
+        if break_on_newline && c == '\n' {
+            f.plan.paragraphs[f.plan.paragraphs.len() - 1] = p
+            p = Paragraph { first: f.plan.glyphs.len(), section: index, height: main.row_height }
+            f.plan.paragraphs.push(p)
+            continue
+        }
+        let info = f.info(s.font.family, c)
+        if face != .Some(info.face) {
+            face = .Some(info.face)
+            scaled = f.faces[info.face.to_u64()].scaled(ppp, s.font.size)
+        }
+        if last is .Some(left) {
+            if info.glyph != 0 {
+                p.pen += f.faces[info.face.to_u64()].kerning(left, info.pair) * scaled.px
+                p.pen += s.letter_spacing * ppp
+            }
+        }
+        let advance = info.advance * scaled.px
+        let (ink, px) = f.ink(info, scaled.px, c, p.pen)
+        f.plan.glyphs.push(Placed {
+            c, x: px.to_f32() / ppp, advance: advance / ppp, line_height: main.row_height
+            face_height: scaled.row_height, face_ascent: scaled.ascent, main_height: main.row_height, ink, section: index
+        })
+        p.count += 1
+        p.pen += advance
+        last = .Some(info.pair)
+    }
+    f.plan.paragraphs[f.plan.paragraphs.len() - 1] = p
+}
+
+/// `effective_wrap_width`: half a point more than asked for. A width that was measured and rounded down
+/// must not break the same text when it comes back as a limit.
+@inline
+priv fn Wrap.limit(w: Wrap) -> f32 { w.max_width + 0.5 }
+
+/// `rows_from_paragraphs`
+priv fn Plan.make_rows(mut p: Plan, w: Wrap) {
+    for i in 0..p.paragraphs.len() {
+        if w.max_rows <= p.rows.len() {
+            p.elided = true
+            return
+        }
+        let g = p.paragraphs[i]
+        let newline = i + 1 != p.paragraphs.len()
+        if g.count == 0 {
+            p.rows.push(PlanRow { w: 0.0, h: g.height, first: g.first, count: 0, section: g.section, newline })
+            continue
+        }
+        let max_x = p.glyphs[g.first + g.count - 1].max_x()
+        if max_x <= w.limit() {
+            p.rows.push(PlanRow { w: max_x, first: g.first, count: g.count, section: g.section, newline })
+        } else {
+            p.break_paragraph(g, w)
+            let last = p.rows.len() - 1
+            p.rows[last].newline = newline
+        }
+    }
+}
+
+/// The last places where a row could end. `NOWHERE` if there is none.
+@derive(Copy)
+struct Breaks {
+    pub space: u64 = NOWHERE
+    /// After a Chinese, Japanese or Korean character, and before one.
+    pub cjk: u64 = NOWHERE
+    pub pre_cjk: u64 = NOWHERE
+    pub dash: u64 = NOWHERE
+    pub punctuation: u64 = NOWHERE
+    pub any: u64 = NOWHERE
+}
+priv const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Notes glyph `i` with character `c`, and `next` after it if there is one.
+priv fn Breaks.add(mut b: Breaks, i: u64, c: u32, next: Option<u32>) {
+    if is_whitespace(c) && c != 0xA0 { b.space = i } else if is_cjk(c) && (if next is .Some(n) { is_cjk_break_allowed(n) } else { true }) { b.cjk = i } else if c == '-' { b.dash = i } else if is_ascii_punctuation(c) { b.punctuation = i } else if next is .Some(n) {
+        if is_cjk(n) { b.pre_cjk = i }
+    }
+    b.any = i
+}
+
+/// The later of two places.
+priv fn later(a: u64, b: u64) -> u64 { if a == NOWHERE { b } else if b == NOWHERE { a } else { std.num.max(a, b) } }
+
+priv fn Breaks.word_boundary(b: Breaks) -> u64 { later(later(b.space, b.cjk), b.pre_cjk) }
+
+priv fn Breaks.best(b: Breaks, anywhere: bool) -> u64 {
+    if anywhere { return b.any }
+    let word = b.word_boundary()
+    if word != NOWHERE { word } else if b.dash != NOWHERE { b.dash } else if b.punctuation != NOWHERE { b.punctuation } else { b.any }
+}
+
+priv fn Breaks.forget_before(mut b: Breaks, i: u64) {
+    if b.space < i { b.space = NOWHERE }
+    if b.cjk < i { b.cjk = NOWHERE }
+    if b.pre_cjk < i { b.pre_cjk = NOWHERE }
+    if b.dash < i { b.dash = NOWHERE }
+    if b.punctuation < i { b.punctuation = NOWHERE }
+    if b.any < i { b.any = NOWHERE }
+}
+
+/// `line_break`: puts a paragraph that is too wide on several rows.
+priv fn Plan.break_paragraph(mut p: Plan, g: Paragraph, w: Wrap) {
+    let limit = w.limit()
+    let breaks = Breaks {}
+    let indentation = p.glyphs[g.first].x
+    let start_x: f32 = 0.0
+    let start = g.first
+    let end = g.first + g.count
+    for i in g.first..end {
+        if w.max_rows <= p.rows.len() {
+            p.elided = true
+            break
+        }
+        if limit < p.glyphs[i].max_x() - start_x {
+            let keep = breaks.best(w.break_anywhere)
+            let good = if w.break_anywhere { breaks.any } else { breaks.word_boundary() }
+            if indentation > 0.0 && good == NOWHERE {
+                // Nothing fits behind the indentation: leave the row empty and start on the next one.
+                p.rows.push(PlanRow { w: 0.0, first: start, count: 0, section: g.section })
+                start_x += indentation
+                indentation = 0.0
+            } else if keep != NOWHERE {
+                p.finish_row(start, keep + 1, start_x)
+                start = keep + 1
+                start_x = p.glyphs[start].x
+                breaks.forget_before(start)
+            }
+        }
+        breaks.add(i, p.glyphs[i].c, if i + 1 < end { .Some(p.glyphs[i + 1].c) } else { .None })
+    }
+    if start < end {
+        if w.max_rows <= p.rows.len() { p.elided = true } else {
+            p.finish_row(start, end, start_x)
+            // The last row keeps what is left of its indentation as its position.
+            let last = p.rows.len() - 1
+            let x = p.glyphs[start].x
+            p.rows[last].x = x
+            p.rows[last].w -= x
+        }
+    }
+}
+
+/// Makes a row of glyphs `from..to`, moved left by `x`.
+priv fn Plan.finish_row(mut p: Plan, from: u64, to: u64, x: f32) {
+    for i in from..to { p.glyphs[i].x -= x }
+    p.rows.push(PlanRow { w: p.glyphs[to - 1].max_x(), first: from, count: to - from, section: p.glyphs[from].section })
+}
+
+/// `replace_last_glyph_with_overflow_character`: drops glyphs from the end of the last row until "…" fits.
+priv fn Fonts.add_ellipsis(mut f: Fonts, sections: [Section], w: Wrap) {
+    let at = f.plan.rows.len() - 1
+    let r = f.plan.rows[at]
+    let .Some(c) = w.ellipsis else {
+        f.plan.set_width(at)
+        return
+    }
+    let section = if r.count > 0 { f.plan.glyphs[r.first + r.count - 1].section } else { r.section }
+    while true {
+        let s = sections[section.to_u64()]
+        let info = f.info(s.font.family, c)
+        let scaled = f.faces[info.face.to_u64()].scaled(f.ppp, s.font.size)
+        let x: f32 = 0.0
+        if r.count > 0 {
+            let before = f.plan.glyphs[r.first + r.count - 1]
+            let left = (f.info_in(info.face, before.c) ?? Info {}).pair
+            let kerning = if left != 0 && info.glyph != 0 { f.faces[info.face.to_u64()].kerning(left, info.pair) * scaled.px / f.ppp } else { 0.0 }
+            x = before.max_x() + s.letter_spacing + kerning
+        }
+        // epaint compares points with pixels here. At scales other than 100 % it cuts off a little more
+        // than it has to, and so does this.
+        if x + info.advance * scaled.px <= w.limit() || r.count == 0 {
+            let main = f.main_face(s.font)
+            let (ink, px) = f.ink(info, scaled.px, c, x * f.ppp)
+            let g = Placed {
+                c, x: px.to_f32() / f.ppp, advance: info.advance * scaled.px / f.ppp, line_height: main.row_height
+                face_height: scaled.row_height, face_ascent: scaled.ascent, main_height: main.row_height, ink, section
+            }
+            f.plan.glyphs.truncate(r.first + r.count)
+            f.plan.glyphs.push(g)
+            r.count += 1
+            break
+        }
+        r.count -= 1
+        section = f.plan.glyphs[r.first + r.count].section
+    }
+    f.plan.rows[at] = r
+    f.plan.set_width(at)
+}
+
+/// Makes row `at` end where its last glyph does.
+priv fn Plan.set_width(mut p: Plan, at: u64) {
+    let r = p.rows[at]
+    if r.count > 0 { p.rows[at].w = p.glyphs[r.first + r.count - 1].max_x() }
+}
+
+/// `halign_and_justify_row`: moves row `at` so that its text without the spaces around it is centred on
+/// 0 or ends there.
+priv fn Plan.align_row(mut p: Plan, at: u64, halign: Align, ppp: f32) {
+    let r = p.rows[at]
+    if r.count == 0 { return }
+    let from = r.first
+    let to = r.first + r.count
+    while from < to && is_whitespace(p.glyphs[from].c) { from += 1 }
+    if from == to { from = r.first } else { while is_whitespace(p.glyphs[to - 1].c) { to -= 1 } }
+
+    let min_x = p.glyphs[from].x
+    let width = p.glyphs[to - 1].max_x() - min_x
+    let target = match halign { .Min => 0.0, .Center => -width / 2.0, .Max => -width }
+    let target_end = match halign { .Min => width, .Center => width / 2.0, .Max => 0.0 }
+    p.rows[at].x = round_to_pixels(target, ppp)
+    p.rows[at].w = target_end - target
+    for i in r.first..r.first + r.count { p.glyphs[i].x = round_to_pixels(p.glyphs[i].x + -min_x, ppp) }
+}
+
+/// The first half of `galley_from_rows`: gives rows their height and place, and glyphs their baseline.
+priv fn Plan.place_rows(mut p: Plan, valign: f32, ppp: f32) {
+    let y: f32 = 0.0
+    for i in 0..p.rows.len() {
+        let r = p.rows[i]
+        let height = std.f32.max(0.0, r.h)
+        for g in r.first..r.first + r.count { height = std.f32.max(height, p.glyphs[g].line_height) }
+        height = round_to_pixels(height, ppp)
+        for at in r.first..r.first + r.count {
+            let g = p.glyphs[at]
+            // A glyph from a fallback face is centred on the line of the family's own face.
+            p.glyphs[at].y = round_to_pixels(g.face_ascent + valign * (height - g.line_height) + 0.5 * (g.main_height - g.face_height), ppp)
+        }
+        p.rows[i].y = y
+        p.rows[i].h = height
+        y = round_to_pixels(y + height, ppp)
+    }
+}

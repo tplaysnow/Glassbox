@@ -1,0 +1,147 @@
+/// Port of the tests in src/mcp/json.rs, plus random input.
+namespace mcp.json
+
+/// Random numbers that are the same every time (splitmix64), for the tests that throw damaged input at the parsers.
+pub struct Dice { pub seed: u64 }
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 {
+    d.seed += 0x9E37_79B9_7F4A_7C15
+    let x = d.seed
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+priv fn read(t: str) -> Json { (try_read(t)) ?? Json.Str("could not read") }
+priv fn try_read(t: str) -> Option<Json> { match move parse(t) { .Ok(j) => .Some(move j), .Err(_) => .None } }
+priv fn repeat(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "round trips" {
+    let all: Vec<str> = [
+        "null", "true", "[]", "{}", "0", "-12", "9007199254740993", "1.5", "\"a\\\"b\\\\c\\n\\u0001\""
+        "{\"a\":[1,2,{\"b\":null}],\"c\":\"d\",\"e\":false}"
+    ]
+    for t in all { assert read(t).text() == t }
+    // Order and unusual ids survive.
+    assert read(" { \"z\" : 1 , \"a\" : \"é😀\" } ").text() == "{\"z\":1,\"a\":\"é😀\"}"
+    assert read("1e3").as_i64() == .Some(1000)
+    assert read("99999999999999999999").as_f64() == .Some(1.0e20)
+}
+
+test "strings" {
+    assert read("\"\\u00e9\\ud83d\\ude00\\/\"") == Json.Str("é😀/")
+    // Lone surrogates become U+FFFD; what follows them is kept.
+    assert read("\"\\ud83dx\"") == Json.Str("\u{FFFD}x")
+    assert read("\"\\ud83d\\u0041\"") == Json.Str("\u{FFFD}A")
+    assert read("\"\\ude00\"") == Json.Str("\u{FFFD}")
+    // One message is one line, whatever is in it.
+    let value: str = "a\r\nb\u{2028}\u{2029}\u{0}\u{7f}"
+    let nasty = Json.Str(value.clone()).text()
+    let never: Vec<str> = ["\r", "\n", "\u{2028}", "\u{2029}", "\u{0}"]
+    for c in never { assert !nasty.contains(c) }
+    assert nasty == "\"a\\r\\nb\\u2028\\u2029\\u0000\\u007f\""
+    assert read(nasty) == Json.Str(value.clone())
+}
+
+test "rejects what is not json" {
+    let all: Vec<str> = [
+        "", " ", "nul", "tru", "{", "[1,", "[1,]", "{\"a\"}", "{\"a\":}", "{a:1}", "{\"a\":1,}", "'a'", "\"a", "\"\\x\"", "\"\\u12g4\"", "01", "1.", "-", "1e"
+        "+1", ".5", "1 2", "\"a\nb\"", "NaN", "[1}", "\"\\u12"
+    ]
+    for t in all { assert try_read(t) is .None }
+}
+
+test "depth is limited" {
+    assert try_read("${repeat("[", 60)}${repeat("]", 60)}") is .Some(_)
+    match parse(repeat("[", 100_000)) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.contains("nested too deeply")
+    }
+    assert try_read(repeat("{\"a\":", 100_000)) is .None
+}
+
+const MESSAGE: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"end_process\",\"arguments\":{\"pid\":4120,\"name\":\"caf\\u00e9 \\ud83d\\ude00.exe\",\"x\":[1.5e-3,true,null]}}}"
+
+/// Cutting or damaging a message anywhere gives an error or a value, never a trap.
+test "never traps" {
+    let junk: Vec<str> = ["\"", "\\", "{", "]", "\\u", "é", "-", "\u{0}"]
+    assert try_read(MESSAGE) is .Some(_)
+    for i in 0..MESSAGE.len() + 1 {
+        let _ = try_read(MESSAGE[0..i])
+        for j in junk { let _ = try_read("${MESSAGE[0..i]}$j${MESSAGE[i..]}") }
+    }
+}
+
+/// Random text made of the pieces JSON is made of, and random bytes: an error or a value that survives being written.
+test "random input never traps" {
+    let r = Dice { seed: 45301 }
+    let pieces: Vec<str> = ["{", "}", "[", "]", ",", ":", "\"", "\\", "\\u", "\\ud83d", "\\ude00", "0", "-", "1", "9", ".", "e", "+", "null", "true", "fals", " ", "\n", "a", "é", "\u{2028}", "18446744073709551616", "1e999", "\u{0}"]
+    let values: u64 = 0
+    for _ in 0..20_000u64 {
+        let t: str = ""
+        for _ in 0..r.below(12) { t.push(pieces[r.below(pieces.len())]) }
+        if try_read(t) is .Some(j) {
+            values += 1
+            assert read(j.text()).text() == j.text()
+        }
+    }
+    assert values > 100
+    for _ in 0..5_000u64 {
+        let b: Vec<u8> = [r.next().to_u8() for _ in 0..r.below(40)]
+        let _ = try_read(std.text.from_utf8_lossy(b))
+    }
+}
+
+test "numbers from readings" {
+    assert (0.1f32).json().text() == "0.1"
+    assert std.f32.NAN.json().text() == "null"
+    assert Json.Num(std.f64.INFINITY).text() == "null"
+    assert round(4.249, 1).text() == "4.2"
+    assert round(4.0, 1).text() == "4"
+    assert round(-0.04, 1).text() == "0"
+    assert round(std.f64.NAN, 1).text() == "null"
+    assert (18446744073709551615u64).json().as_f64() == .Some((18446744073709551615u64).to_f64())
+}
+
+/// The same as Rust's `{}` for the same numbers.
+test "numbers are written as rust writes them" {
+    let all: Vec<(f64, str)> = [
+        (0.0, "0"), (-0.0, "-0"), (1.0, "1"), (-2.5, "-2.5"), (1.0e20, "100000000000000000000"), (1.5e-7, "0.00000015"), (123456.789, "123456.789")
+        (1.0e16, "10000000000000000"), (0.001, "0.001"), (5.0e-324, "0.000…5"), (1.7976931348623157e308, "17976931348623157…"), (100.25, "100.25"), (9.0e15, "9000000000000000")
+        // Two numbers of the same length are equally close: the upper one.
+        (93421698949874.125, "93421698949874.13"), (-1351713384984767.25, "-1351713384984767.3"), (5.9604644775390625e-8, "0.00000005960464477539063"), (93421698949874.375, "93421698949874.38"), (2228560903252947.25, "2228560903252947.3")
+    ]
+    for (f, want) in all {
+        let got = Json.Num(f).text()
+        if (try want.find("…")).ok() is .Some(cut) {
+            assert got.starts_with(want[0..cut]) && got.ends_with(if f < 1.0 { "5" } else { "0" })
+            assert got.len() == (if f < 1.0 { 326 } else { 309 })
+        } else { assert got == want }
+    }
+}
+
+test "a tie in a small number" {
+    assert (2097152.25f32).json().text() == "2097152.3" && (2097152.75f32).json().text() == "2097152.8"
+}
+
+test "builders" {
+    let name: str = "x"
+    let j = Json.Obj([("a", .Int(1)), ("b", .Arr([.Int(1), .Str("two"), .Int(1 + 2)])), ("c", .Obj([("d", .Null)])), ("e", name.json()), ("f", .Num(2.5))])
+    assert j.text() == "{\"a\":1,\"b\":[1,\"two\",3],\"c\":{\"d\":null},\"e\":\"x\",\"f\":2.5}"
+    let none: Option<i64> = .None
+    let some: Option<str> = .Some("d")
+    let k = obj().with("a", .Int(1)).with_some("b", none).with_some("c", some).with("a", .Int(2))
+    assert k.text() == "{\"a\":2,\"c\":\"d\"}"
+    assert k.str_at("c") == .Some("d")
+    assert j.at("c", "d") is .Some(_)
+    let list: Vec<u32> = [1, 2]
+    let c = k.get("c") ?? Json.Null
+    assert obj().with("l", list.json()).with_some_str("s", c.as_str()).with_some_str("t", k.as_str()).text() == "{\"l\":[1,2],\"s\":\"d\"}"
+    // A repeated key: the last one counts, everywhere.
+    assert read("{\"a\":1,\"a\":2}").get("a") == .Some(Json.Int(2))
+}

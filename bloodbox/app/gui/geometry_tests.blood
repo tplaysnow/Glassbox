@@ -1,0 +1,25 @@
+namespace gui
+
+test "rectangles behave like egui's" {
+    let r = rect_at(pos2(10.0, 20.0), 30.0, 40.0)
+    assert r.max == pos2(40.0, 60.0) && r.center() == pos2(25.0, 40.0) && r.width() == 30.0 && r.height() == 40.0
+    assert r.contains(pos2(40.0, 60.0)) && !r.contains(pos2(40.1, 60.0)) && r.is_positive() && !NOTHING.is_positive()
+    assert r.shrink(5.0) == ltrb(15.0, 25.0, 35.0, 55.0) && r.expand2(1.0, 2.0) == ltrb(9.0, 18.0, 41.0, 62.0)
+    assert rect_around(pos2(0.0, 0.0), 4.0, 2.0) == ltrb(-2.0, -1.0, 2.0, 1.0)
+    assert NOTHING.union(r) == r && EVERYTHING.intersect(r) == r && bounds([pos2(1.0, 5.0), pos2(3.0, 2.0)]) == ltrb(1.0, 2.0, 3.0, 5.0)
+    assert r.distance_sq_to_pos(pos2(43.0, 64.0)) == 25.0 && r.distance_sq_to_pos(pos2(20.0, 30.0)) == 0.0
+    assert Align2.RightCenter.anchor(pos2(100.0, 50.0), 20.0, 10.0) == ltrb(80.0, 45.0, 100.0, 55.0)
+}
+
+test "rounding and vectors" {
+    assert round_ui(0.03125 * 1.11) == 0.03125 && round_ui(-0.03125 * 1.11) == -0.03125 && round_to_pixel_center(0.17, 2.0) == 0.25
+    assert vec2(3.0, 4.0).length() == 5.0 && vec2(0.0, 2.0).normalized() == vec2(0.0, 1.0) && Vec2 {}.normalized() == Vec2 {}
+    assert vec2(1.0, 0.0).rot90() == vec2(0.0, -1.0)
+    assert remap_clamp(0.75, 0.5, 1.5, 1.0, 0.0) == 0.75 && remap_clamp(9.0, 0.5, 1.5, 1.0, 0.0) == 0.0
+}
+
+test "colours round like ecolor" {
+    assert rgba(10, 100, 200, 0) == CLEAR && rgba(10, 100, 200, 255) == rgb(10, 100, 200)
+    assert rgba(10, 132, 255, 130) == premul(5, 67, 130, 130) && rgba(255, 255, 255, 18) == premul(18, 18, 18, 18)
+    assert rgb(100, 50, 0).faded(0.5) == premul(50, 25, 0, 128) && WHITE.faded(0.0) == CLEAR
+}

@@ -1,0 +1,131 @@
+/// Made-up apps, activity and requests, for working on the AI page and for screenshots. Port of the demo in
+/// src/mcp/mod.rs. Nothing is served and allowing a request does nothing.
+///
+/// GLASSBOX_MCP_DEMO=<words, comma-separated> picks the situation:
+///   quiet      no request, nothing running
+///   empty      nobody has connected yet
+///   many       three requests: one that costs work, one with a list of files, one that can't be undone
+///   files, permanent   only the second or the third of those
+///   off, starting, elsewhere, failed   the server's other states
+///   look, full, admin   the other access levels; admin = full access while running as administrator
+namespace mcp
+
+pub fn McpHub.demo(waker: os.Waker, back: Backend) -> McpHub needs { os.Host } {
+    McpHub.demo_at(waker, back, os.env("GLASSBOX_MCP_DEMO") ?? "", os.now(), os.unix_now())
+}
+
+/// `demo` with the words given, at a given moment (`now`, and the same in unix seconds).
+pub fn McpHub.demo_at(waker: os.Waker, back: Backend, words: str, now: os.Instant, unix: u64) -> McpHub needs { os.Host } {
+    let h = McpHub.quietly(waker, back, true)
+    let kind = std.text.ascii_lower_str(words)
+    h.with() { mut s =>
+        made_up(mut s, now, unix)
+        situation(mut s, kind)
+        s.view.gen += 1
+    }
+    let still = ["quiet", "empty", "off", "starting", "elsewhere", "failed", "look"]
+    let any = false
+    for w in still { if named(kind, w) { any = true } }
+    if any {
+        h.with() { mut s =>
+            s.view.log.retain({ e => e.outcome != .Running })
+            s.view.running = 0
+        }
+        return h
+    }
+    h.with() { mut s =>
+        if !named(kind, "files") && !named(kind, "permanent") {
+            demo_request(mut s, now, Ask { title: "End node.exe", detail: "PID 9832 · 1.4 GB · alex", cost: .Care("Unsaved work in it is lost."), always: true }, "It has been using a whole CPU core for 20 minutes and nothing is connected to it.")
+        }
+        if named(kind, "many") || named(kind, "files") {
+            let items: Vec<str> = [
+                "C:\\Users\\alex\\Videos\\Captures\\2026-11-02 match.mp4 (14.2 GB)"
+                "C:\\Users\\alex\\Videos\\Captures\\2026-11-09 match.mp4 (11.8 GB)"
+                "C:\\Users\\alex\\Downloads\\ubuntu-24.04.iso (5.7 GB)"
+            ]
+            demo_request(mut s, now, Ask { title: "Move 3 items to the Recycle Bin", detail: "31.7 GB · You can restore them from there", items: move items, always: true }, "These are the largest files you haven’t opened since November.")
+        }
+        if named(kind, "many") || named(kind, "permanent") {
+            demo_request(mut s, now, Ask { title: "Empty the Recycle Bin", detail: "2,184 items · 31.7 GB", cost: .Permanent("What is in it can’t be restored.") }, "")
+        }
+        s.view.gen += 1
+    }
+    h
+}
+
+/// Is `word` one of the comma-separated words?
+priv fn named(kind: str, word: str) -> bool {
+    for k in kind.split(",") { if trim(k) == word { return true } }
+    false
+}
+
+priv fn made_up(mut s: State, now: os.Instant, unix: u64) {
+    let claude: str = "Claude Code"
+    let codex: str = "Codex"
+    s.view.on = true
+    s.view.status = .On { port: PORT }
+    s.view.clients = [
+        Client { name: claude.clone(), program: .Some("claude.exe"), last: ago(now, 2), calls: 23 }
+        Client { name: codex.clone(), program: .Some("codex.exe"), last: ago(now, 340), calls: 6 }
+    ]
+    let id: u64 = 1000
+    for l in demo_lines() {
+        id += 1
+        s.view.log.push(Entry { id, at: unix - l.secs, client: if l.codex { codex.clone() } else { claude.clone() }, text: l.text.clone(), risk: l.risk, outcome: l.outcome.clone(), times: l.times })
+    }
+    s.view.grants = [Grant { client: claude.clone(), program: .Some("claude.exe"), tool: "move_to_recycle_bin", what: "Move to the Recycle Bin" }]
+    s.view.running = 1
+    s.view.last_call = .Some(now)
+}
+
+priv fn ago(now: os.Instant, secs: u64) -> os.Instant { os.Instant { ns: if now.ns > secs * 1_000_000_000 { now.ns - secs * 1_000_000_000 } else { now.ns } } }
+
+struct DemoLine { secs: u64, codex: bool = false, text: str, risk: mcp.tool.Risk = .Look, outcome: Outcome = .Done, times: u32 = 1 }
+
+priv fn demo_lines() -> Vec<DemoLine> {
+    [
+        DemoLine { secs: 2, text: "Asked to end node.exe", risk: .Change, outcome: .Running }
+        DemoLine { secs: 9, text: "Looked at processes, by CPU", times: 4 }
+        DemoLine { secs: 31, text: "Showed node.exe in ${brand.NAME}", risk: .App }
+        DemoLine { secs: 48, text: "Moved 2 items to the Recycle Bin", risk: .Change }
+        DemoLine { secs: 75, text: "Looked into C:\\Users\\alex\\Videos" }
+        DemoLine { secs: 130, text: "Analyzed C:\\" }
+        DemoLine { secs: 340, codex: true, text: "Asked to empty the Recycle Bin", risk: .Change, outcome: .Declined }
+        DemoLine { secs: 352, codex: true, text: "Looked at cleanup suggestions" }
+        DemoLine { secs: 371, codex: true, text: "Asked to close a connection of chrome.exe", risk: .Change, outcome: .Failed("Closing connections needs administrator rights.") }
+        DemoLine { secs: 395, codex: true, text: "Looked at the overview" }
+    ]
+}
+
+priv fn situation(mut s: State, kind: str) {
+    s.view.admin = named(kind, "admin")
+    s.view.access = if named(kind, "look") { .Look } else if named(kind, "full") || named(kind, "admin") { .Full } else { .Ask }
+    if named(kind, "off") {
+        s.view.on = false
+        s.view.status = .Off
+    }
+    if named(kind, "starting") { s.view.on = true; s.view.status = .Starting }
+    if named(kind, "elsewhere") { s.view.on = true; s.view.status = .Elsewhere }
+    if named(kind, "failed") { s.view.on = true; s.view.status = .Failed("No free port was found on this PC.") }
+    if named(kind, "empty") {
+        s.view.clients.clear()
+        s.view.log.clear()
+        s.view.grants.clear()
+        s.view.running = 0
+        s.view.last_call = .None
+    }
+}
+
+priv fn demo_request(mut s: State, now: os.Instant, ask: Ask, reason: str) {
+    let id = s.next
+    s.next += 1
+    let program: Option<str> = .Some("claude.exe")
+    s.asks.push(AskSlot {
+        id, client: "Claude Code", program: program.clone(), tool: "end_process", what: ask.title.clone(), at: now, entry: 1001
+        state: .Waiting(.Pretend { done: "Done", secs: 0.0, trouble: .None })
+    })
+    s.view.requests.push(Request {
+        id, client: "Claude Code", program: move program, title: ask.title.clone(), detail: ask.detail.clone(), items: ask.items.clone()
+        reason: if reason == "" { .None } else { .Some(reason.clone()) }, cost: ask.cost.clone(), always: ask.always, at: now
+    })
+}

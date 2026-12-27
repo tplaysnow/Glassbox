@@ -1,0 +1,25 @@
+/// What an AI app that started us with pipes sends and gets: standard input and output, byte by byte, without a
+/// console and without a character set in between.
+namespace os
+
+/// Reads what is there from standard input, waiting for something. 0 at its end or when it breaks.
+pub fn stdin_read(mut into: [u8]) -> u64 needs { Host } {
+    let n: u32 = 0
+    // STD_INPUT_HANDLE
+    if Secrets.read(Secrets.std_handle(-10), mut into, into.len().to_u32(), mut n, .None) == 0 { return 0 }
+    n.to_u64()
+}
+
+/// Writes all of `bytes` to standard output. False if nobody reads it any more.
+pub fn stdout_write(bytes: [u8]) -> bool needs { Host } {
+    // STD_OUTPUT_HANDLE
+    let h = Secrets.std_handle(-11)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let part = bytes[at..]
+        let n: u32 = 0
+        if Secrets.write(h, part, part.len().to_u32(), mut n, .None) == 0 || n == 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}

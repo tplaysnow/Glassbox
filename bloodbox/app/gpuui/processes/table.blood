@@ -1,0 +1,186 @@
+/// GPU ▸ Processes: the table. Port of the part "body" of src/gpuui/processes.rs.
+namespace gpuui.processes
+
+/// Where a column starts and ends.
+@derive(Copy, Show)
+priv struct Span { from: f32, to: f32 }
+
+/// The columns, taken from the right. Shared, Engine and GPU drop out as the table narrows.
+@derive(Copy, Show)
+priv struct Cols { name: Span, pid: Span, gpu: Option<Span>, engine: Option<Span>, usage: Span, dedicated: Span, shared: Option<Span> }
+
+/// The Name column keeps at least this much; optional columns drop out (Shared, then Engine, then GPU) to give it.
+priv const NAME_MIN: f32 = 200.0
+
+priv fn columns(r: gui.Rect, multi: bool) -> Cols {
+    let gpu_w = std.f32.clamp(r.width() * 0.14, 110.0, 180.0)
+    let c = columns_with(r, true, true, multi, gpu_w)
+    if !(c.name.to - c.name.from >= NAME_MIN) { c = columns_with(r, false, true, multi, gpu_w) }
+    if !(c.name.to - c.name.from >= NAME_MIN) { c = columns_with(r, false, false, multi, gpu_w) }
+    if !(c.name.to - c.name.from >= NAME_MIN) { c = columns_with(r, false, false, false, gpu_w) }
+    c
+}
+
+/// The next column from the right.
+priv fn take_span(mut right: f32, width: f32, gap: f32) -> Span {
+    let c = Span { from: right - width, to: right }
+    right -= width + gap
+    c
+}
+
+priv fn columns_with(r: gui.Rect, shared: bool, engine: bool, gpu: bool, gpu_w: f32) -> Cols {
+    let right = r.max.x - 18.0
+    let shared_at: Option<Span> = if shared { .Some(take_span(mut right, 84.0, 12.0)) } else { .None }
+    let dedicated = take_span(mut right, 90.0, 12.0)
+    let usage = take_span(mut right, 70.0, 18.0)
+    let engine_at: Option<Span> = if engine { .Some(take_span(mut right, 122.0, 14.0)) } else { .None }
+    let gpu_at: Option<Span> = if gpu { .Some(take_span(mut right, gpu_w, 14.0)) } else { .None }
+    let pid = take_span(mut right, 56.0, 14.0)
+    Cols { name: Span { from: r.min.x + 12.0, to: right + 14.0 }, pid, gpu: gpu_at, engine: engine_at, usage, dedicated, shared: shared_at }
+}
+
+/// One column's title. A click sorts by it, another one turns the order round.
+priv fn head(mut ui: gui.Ui, r: gui.Rect, mut st: State, key: Sort, label: str, at: Span, right: bool) {
+    let active = st.sort == key
+    if !netui.widgets.header_cell(mut ui, gui.id("gpu-proc-hdr").with(label), gui.ltrb(at.from, r.min.y, at.to, r.max.y), label, right, active, st.desc) { return }
+    if active { st.desc = !st.desc } else {
+        st.sort = key
+        st.desc = key is .Usage | .Dedicated | .Shared
+    }
+    st.reveal = true
+}
+
+priv const NO_GPU: str = "Windows didn’t report a graphics adapter ${brand.NAME} can measure."
+priv const MEASURING: str = "${brand.NAME} compares two samples to see which apps use the GPU."
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: gpu.GpuView, mut cx: pages.Cx) {
+    netui.widgets.panel(mut ui, rect)
+    if v.gpus.is_empty() {
+        if v.error is .Some(e) { netui.widgets.empty_state(mut ui, rect, "Couldn’t read your GPUs", e) } else if v.updated is .None { netui.widgets.empty_state(mut ui, rect, "Reading GPU…", "") } else { netui.widgets.empty_state(mut ui, rect, "No GPU found", NO_GPU) }
+        return
+    }
+    if v.procs_error is .Some(e) { netui.widgets.empty_state(mut ui, rect, "Per-app GPU use isn’t available", e); return }
+    if !v.procs_ready { netui.widgets.empty_state(mut ui, rect, "Measuring GPU use…", MEASURING); return }
+    if v.procs.is_empty() {
+        netui.widgets.empty_state(mut ui, rect, "No app is using the GPU right now", "Games, video, browsers and creative apps show up here while they draw or compute.")
+        st.order.clear()
+        return
+    }
+    // Lent out for the frame, then put back.
+    let rows = std.mem.take(mut st.rows)
+    let shown = std.mem.take(mut st.shown)
+    st.names.sync(v.gpus)
+    name_rows(mut rows, v, st.names, cx.procs)
+    table(mut ui, rect, mut st, v, rows, mut shown, mut cx)
+    st.rows = move rows
+    st.shown = move shown
+}
+
+priv fn table(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: gpu.GpuView, rows: Vec<Row>, mut shown: Vec<u64>, mut cx: pages.Cx) {
+    let cols = columns(rect, v.gpus.len() >= 2)
+    let top = gui.rect_at(rect.min.add(0.0, 6.0), rect.width(), 28.0)
+    head(mut ui, top, mut st, .Name, "Name", cols.name, false)
+    head(mut ui, top, mut st, .Pid, "PID", cols.pid, true)
+    if cols.gpu is .Some(c) { head(mut ui, top, mut st, .Gpu, "GPU", c, false) }
+    if cols.engine is .Some(c) { head(mut ui, top, mut st, .Engine, "Engine", c, false) }
+    head(mut ui, top, mut st, .Usage, "Usage", cols.usage, true)
+    head(mut ui, top, mut st, .Dedicated, "Dedicated", cols.dedicated, true)
+    if cols.shared is .Some(c) { head(mut ui, top, mut st, .Shared, "Shared", c, true) }
+    netui.widgets.hline(mut ui, rect.min.x + 12.0, rect.max.x - 12.0, top.max.y + 3.0)
+    let body = gui.ltrb(rect.min.x, top.max.y + 6.0, rect.max.x, rect.max.y - 6.0)
+
+    order(v.procs, rows, st.search, st.sort, st.desc, mut shown)
+    st.order.clear()
+    for i in shown { st.order.push(RowKey { pid: v.procs[i].pid, gpu: v.procs[i].gpu }) }
+    if std.mem.take(mut st.reveal) { st.scroll_to = place_of(st.order, st.sel) }
+    if keys(mut ui, mut st, cx) is .Some(pid) { cx.show_process(pid) }
+    if shown.is_empty() {
+        let title = std.mem.take(mut st.label)
+        title.clear()
+        title.push("No apps match “")
+        title.push(st.search_text())
+        title.push("”")
+        netui.widgets.empty_state(mut ui, body, title, "Try an app name, a PID or an engine like 3D or Video Decode.")
+        st.label = move title
+        return
+    }
+    let chosen = place_of(st.order, st.sel)
+    let spring = gui.id("gpu-proc-sel-spring")
+    if chosen is .None { glass.forget_spring(mut ui, spring) }
+    let offset: Option<f32> = .None
+    if std.mem.take(mut st.scroll_to) is .Some(target) {
+        let y = target.to_f32() * ROW_H
+        if y < st.scrolled { offset = .Some(y) } else if st.view_h > ROW_H && y + ROW_H > st.scrolled + st.view_h { offset = .Some(y + ROW_H - st.view_h) }
+    }
+    let clicked: Option<RowKey> = .None
+    let open: Option<u32> = .None
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, to) = ui.begin_scroll_rows(ui.id().with("gpu-proc-rows"), ROW_H, shown.len(), offset: offset)
+    let content_top = ui.cursor_rect().min.y - from.to_f32() * ROW_H
+    let full_w = ui.available_width()
+    let left = ui.max_rect().min.x
+    if chosen is .Some(i) {
+        let (y, speed) = glass.spring(mut ui, spring, i.to_f32())
+        netui.widgets.selection_pill(mut ui, left, full_w, content_top + y * ROW_H, ROW_H, std.f32.min(std.f32.abs(speed) * 0.9, 10.0))
+    }
+    for i in from..to {
+        let p = v.procs[shown[i]]
+        let (r, resp) = ui.allocate(full_w, ROW_H, .Click)
+        paint_row(mut ui, r, resp, cols, p, rows[shown[i]], v, cx, chosen == .Some(i))
+        if resp.clicked { clicked = .Some(RowKey { pid: p.pid, gpu: p.gpu }) }
+        if resp.double_clicked && cx.procs.contains(p.pid) { open = .Some(p.pid) }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scrolled = out.offset
+    st.view_h = out.inside.height()
+    if clicked is .Some(_) { st.sel = clicked }
+    if open is .Some(pid) { cx.show_process(pid) }
+}
+
+/// The glow behind a number: `a` is how strong, `x0` and `x1` where it is.
+priv fn heat_pill(mut ui: gui.Ui, x0: f32, x1: f32, cy: f32, c: gui.Color, a: u8) {
+    let pill = gui.ltrb(x0, cy - 11.0, x1, cy + 11.0)
+    glass.glow(mut ui, pill.shrink(1.0), 10.0, glass.rgba(c, (a.to_f32() * 0.85).to_u8()), 16.0)
+    glass.gradient_rrect(mut ui, pill, 11.0, glass.rgba(c, a), glass.rgba(c, (a.to_f32() * 0.55).to_u8()))
+}
+
+priv fn paint_row(mut ui: gui.Ui, r: gui.Rect, resp: gui.Response, cols: Cols, p: gpu.GpuProc, row: Row, v: gpu.GpuView, cx: pages.Cx, selected: bool) {
+    if resp.hovered && !selected { netui.widgets.row_hover(mut ui, r) }
+    let cy = r.center().y
+    let main = if cx.procs.contains(p.pid) || p.pid == 4 { glass.TEXT } else { glass.text2() }
+    let small = gui.font(12.5)
+
+    let (x0, x1) = (cols.name.from, cols.name.to)
+    pages.proc_icon(mut ui, cx, gui.rect_around(gui.pos2(x0 + 10.0, cy), 20.0, 20.0), p.pid)
+    let g = glass.elided(mut ui, row.name, x1 - x0 - 36.0, gui.font(13.5), main)
+    ui.galley(gui.pos2(x0 + 30.0, cy - g.size().y / 2.0), g)
+
+    let _ = ui.text(gui.pos2(cols.pid.to, cy), .RightCenter, "${p.pid}", small, glass.text2())
+    if cols.gpu is .Some(c) {
+        let g = glass.elided(mut ui, row.gpu, c.to - c.from, small, glass.text2())
+        ui.galley(gui.pos2(c.from, cy - g.size().y / 2.0), g)
+    }
+    if cols.engine is .Some(c) {
+        // Idle (no engine busy enough to name): a quiet dash, like the other tables' empty values.
+        if p.engine.is_empty() { let _ = ui.text(gui.pos2(c.from, cy), .LeftCenter, "—", small, glass.text3()) } else {
+            ui.disc(gui.pos2(c.from + 3.5, cy), 3.0, glass.rgba(gpuui.engine_color(p.engine), 230))
+            let g = glass.elided(mut ui, p.engine, c.to - c.from - 12.0, small, glass.text2())
+            ui.galley(gui.pos2(c.from + 12.0, cy - g.size().y / 2.0), g)
+        }
+    }
+
+    // Usage with a heat pill behind it, like the CPU column of the Processes tab.
+    let u = p.util
+    let known = std.f32.is_finite(u)
+    if known && u >= 0.5 { heat_pill(mut ui, cols.usage.from + 8.0, cols.usage.to + 9.0, cy, glass.heat(std.f32.min(u * 2.5, 100.0)), (28.0 + std.f32.min(u / 30.0, 1.0) * 120.0).to_u8()) }
+    let _ = ui.text(gui.pos2(cols.usage.to, cy), .RightCenter, if known && u < 10.0 { fmt.percent(u) } else { gpuui.pct(u) }, small, if !known || u < 0.05 { glass.text3() } else { main })
+
+    // Dedicated memory, with a purple pill when it is a large share of the card's memory.
+    let total: u64 = if v.gpu(p.gpu) is .Some(g) { g.dedicated_total ?? 0 } else { 0 }
+    let share: f32 = if total > 0 { p.dedicated.to_f32() / total.to_f32() } else { 0.0 }
+    if share > 0.02 { heat_pill(mut ui, cols.dedicated.from + 4.0, cols.dedicated.to + 9.0, cy, glass.PURPLE, (26.0 + std.f32.min(share / 0.25, 1.0) * 110.0).to_u8()) }
+    let _ = ui.text(gui.pos2(cols.dedicated.to, cy), .RightCenter, fmt.bytes(p.dedicated), small, if p.dedicated == 0 { glass.text3() } else { main })
+    if cols.shared is .Some(c) { let _ = ui.text(gui.pos2(c.to, cy), .RightCenter, fmt.bytes(p.shared), small, if p.shared == 0 { glass.text3() } else { glass.text2() }) }
+}

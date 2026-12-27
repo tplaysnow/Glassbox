@@ -1,0 +1,74 @@
+/// Proof that this PC and the reference's are the same: `tools/same.py` runs this test with DEMO_DUMP set, takes the
+/// reference's dump, and compares line by line. On its own the test holds the values to the marks of dumps that
+/// were compared that way.
+namespace demo
+
+@overflow(wrap)
+priv fn mark(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+priv const MARKS: [(str, u64); 4] = [("", 0x5bad_745c_43e1_1ba8), ("fresh", 0x3969_b857_f896_7dbf), ("empty", 0x94b6_8313_e475_ed4e), ("error", 0x9d8b_c8ce_38b7_61f1)]
+
+test "the made-up PC is the reference's" {
+    provide { std.Unsafe } {
+        provide { os.Host } {
+            let folder = os.env("DEMO_DUMP")
+            for m in MARKS {
+                let text = dump(Words.parse(m.0))
+                if folder is .Some(f) { std.sys.Fs.write_atomic("$f/${if m.0.is_empty() { "full" } else { m.0 }}.txt", text)? }
+                if folder is .None { assert mark(text) == m.1 }
+            }
+        }
+    }
+}
+
+test "the sampler hands out the past first, then keeps the pace" {
+    let f = Feed.new(Words {})
+    let past = f.due(0.0, 1000, false)
+    assert past.len() == 90
+    assert past[0].id == 1 && past[89].id == 90
+    assert f.due(0.5, 1000, false).is_empty()
+    assert f.due(1.01, 1000, false).len() == 1
+    // "Refresh now" counts from the moment it was asked; paused, nothing else comes.
+    assert f.due(1.25, 1000, true)[0].id == 92
+    assert f.due(2.1, 1000, false).is_empty()
+    assert f.due(9.0, 0, false).is_empty()
+    assert f.due(9.0, 500, false).len() == 1
+    let start = Feed.new(Words.parse("fresh"))
+    assert start.due(0.0, 1000, false).len() == 1
+    let nothing = Feed.new(Words.parse(" empty,admin"))
+    assert nothing.due(0.0, 1000, true).is_empty()
+}
+
+test "an analysis brings its tree, a cleanup its notice" {
+    let s = StorSim.new(Words {})
+    assert s.trees == 1
+    s.analyze("G:\\", 2.0)
+    assert s.is_analyzing(5.9) && !s.is_analyzing(6.0)
+    s.advance(5.9)
+    assert s.trees == 1
+    s.advance(6.0)
+    s.advance(6.1)
+    assert s.trees == 2
+    s.run_cleanup("temp", 7.0)
+    assert s.take_notices(8.4).is_empty()
+    let told = s.take_notices(8.5)
+    assert told.len() == 1 && told[0].text == "Freed 6.4 GB"
+    assert s.take_notices(9.0).is_empty()
+}
+
+test "a scan ends by itself, and a stopped one stays stopped" {
+    let s = NetSim {}
+    s.start_scan(1.0)
+    assert s.is_scanning(6.9) && !s.is_scanning(7.0)
+    s.start_scan(8.0)
+    s.cancel_scan(9.0)
+    assert !s.is_scanning(9.1)
+    s.rename("a", .Some("  Porch  "))
+    assert s.names[0].name == .Some("Porch")
+    s.rename("a", .Some("  "))
+    assert s.names.len() == 1 && s.names[0].name is .None
+}

@@ -1,0 +1,162 @@
+/// Tests of `disks.blood` and `disks/`. All made-up drives.
+namespace storage.disks
+
+/// A SMART table holding only these (id, raw) attributes.
+priv fn attrs(list: [(u8, u64)]) -> Vec<Attr> { [Attr { id: a.0, value: 100, raw: a.1 } for a in list] }
+
+/// (Data written, data read).
+priv fn lifetime(model: str, media: storage.Media, list: [(u8, u64)]) -> (Option<u64>, Option<u64>) {
+    let (h, _) = ata_health(attrs(list), [], false, media, model)
+    (h.data_written, h.data_read)
+}
+
+test "lifetime units by family" {
+    // Kingston A400 (Phison) and WD Blue / SanDisk count GiB: 20 TiB written is raw 20480, not 10 MB.
+    assert lifetime("KINGSTON SA400S37240G", .Ssd, [(241, 20480), (242, 100)]) == (.Some(20480 * GIB), .Some(100 * GIB))
+    assert lifetime("WDC  WDS500G2B0A-00SM50", .Ssd, [(241, 1212), (242, 2003)]) == (.Some(1212 * GIB), .Some(2003 * GIB))
+    assert lifetime("SanDisk SDSSDA240G", .Unknown, [(241, 5)]).0 == .Some(5 * GIB)
+    // Samsung and hard disks count 512-byte sectors; Intel 32 MiB.
+    assert lifetime("Samsung SSD 870 EVO 1TB", .Ssd, [(241, 1000), (242, 10)]) == (.Some(512_000), .Some(5120))
+    assert lifetime("ST2000DM008-2FR102", .Unknown, [(241, 2)]).0 == .Some(1024)
+    assert lifetime("TOSHIBA DT01ACA100", .Hdd, [(241, 2)]).0 == .Some(1024)
+    assert lifetime("INTEL SSDSC2BW240A4", .Ssd, [(241, 3)]).0 == .Some(3 * 32 * MIB)
+    // Crucial / Micron keep host writes in 246 (sectors); 246 means something else elsewhere.
+    assert lifetime("CT500MX500SSD1", .Ssd, [(246, 4)]).0 == .Some(2048)
+    assert lifetime("Micron_1100_MTFDDAK512TBN", .Ssd, [(246, 4)]).0 == .Some(2048)
+    assert lifetime("Some OEM SSD", .Ssd, [(246, 4)]).0 is .None
+    // Unknown families show nothing rather than a guess.
+    assert lifetime("TOSHIBA THNSNK256GVN8", .Ssd, [(241, 7), (242, 7)]) == (.None, .None)
+    assert lifetime("Some OEM SSD", .Unknown, [(241, 7)]).0 is .None
+}
+
+priv fn put16(mut b: Vec<u8>, at: u64, v: u16) { b[at] = (v & 0xFF).to_u8(); b[at + 1] = (v >> 8).to_u8() }
+priv fn put32(mut b: Vec<u8>, at: u64, v: u32) { put16(mut b, at, (v & 0xFFFF).to_u16()); put16(mut b, at + 2, (v >> 16).to_u16()) }
+priv fn put64(mut b: Vec<u8>, at: u64, v: u64) { put32(mut b, at, (v & 0xFFFF_FFFF).to_u32()); put32(mut b, at + 4, (v >> 32).to_u32()) }
+
+test "SMART attributes" {
+    let data: Vec<u8> = Vec.filled(512, 0)
+    // 5: replaced sectors, pre-failure, 0x0201_0000_0003 raw; 194: 34 °C with a minimum above it.
+    data[2] = 5; data[3] = 1; data[5] = 90; data[7] = 3; data[11] = 1; data[12] = 2
+    data[14] = 194; data[17] = 66; data[19] = 34; data[21] = 20
+    let a = smart_attrs(data)
+    assert a.len() == 2 && a[0].prefail && a[0].value == 90 && a[0].raw == 0x0201_0000_0003 && !a[1].prefail
+    let (h, temp) = ata_health(a, [], false, .Hdd, "Demo HDD")
+    assert h.status is .Warning && temp == .Some(34.0)
+    assert h.note == .Some("3 bad sectors have been replaced with spares.")
+    let (h, _) = ata_health(a, [(5, 95)], false, .Hdd, "Demo HDD")
+    assert h.status is .Failing && h.note == .Some("The drive predicts it will fail soon. Back up this drive now.")
+    let (h, _) = ata_health(attrs([(5, 8), (197, 2), (9, 0x1_0000_0064)]), [], false, .Hdd, "Demo HDD")
+    assert h.note == .Some("2 sectors couldn't be read and are waiting to be remapped; 8 bad sectors have been replaced with spares. Back up important files.")
+    assert h.power_on_hours == .Some(100)
+    let (h, _) = ata_health([Attr { id: 231, value: 8, raw: 0 }], [], false, .Ssd, "Demo SSD")
+    assert h.wear_percent == .Some(92) && h.status is .Warning
+    let (h, _) = ata_health([], [], false, .Ssd, "Demo SSD")
+    assert h.status is .Healthy && h.note is .None && h.wear_percent is .None
+}
+
+test "NVMe health log" {
+    let log: Vec<u8> = Vec.filled(512, 0)
+    put16(mut log, 1, 273 + 41)
+    log[3] = 100; log[4] = 10; log[5] = 7
+    put64(mut log, 32, 2); put64(mut log, 48, 3); put64(mut log, 112, 40); put64(mut log, 128, 50); put64(mut log, 144, 6)
+    let (h, temp) = nvme_health(log)
+    assert h.status is .Healthy && h.note is .None && temp == .Some(41.0)
+    assert h.wear_percent == .Some(7) && h.available_spare == .Some(100) && h.media_errors == .Some(0)
+    assert h.data_read == .Some(1_024_000) && h.data_written == .Some(1_536_000)
+    assert h.power_cycles == .Some(40) && h.power_on_hours == .Some(50) && h.unsafe_shutdowns == .Some(6)
+    log[3] = 5
+    assert nvme_health(log).0.note == .Some("Spare capacity is below the safe threshold. Back up this drive.")
+    log[3] = 100; log[0] = 0x02
+    assert nvme_health(log).0.status is .Warning
+    log[0] = 0; log[5] = 95
+    assert nvme_health(log).0.note == .Some("The drive is near the end of its rated write endurance.")
+    // Inside Windows' answer: a header, then the log where the header says.
+    let b: Vec<u8> = Vec.filled(48 + 512, 0)
+    put32(mut b, 0, 48); put32(mut b, 4, 48); put32(mut b, 24, 40); put32(mut b, 28, 512)
+    b[48] = 9
+    let .Some(found) = log_in(b) else { assert false; return }
+    assert found.len() == 512 && found[0] == 9
+    assert log_in(b[0..559]) is .None
+}
+
+test "identity of a drive" {
+    let b: Vec<u8> = Vec.filled(120, 0)
+    let put: [(u64, u32, str); 4] = [(12, 40, "SanDisk "), (16, 56, "Ultra 3.0"), (20, 72, " 1.00 "), (24, 88, "00AA_11BB.")]
+    for (field, at, text) in put {
+        put32(mut b, field, at)
+        for i in 0..text.len() { b[at.to_u64() + i] = text.byte(i) }
+    }
+    put32(mut b, 28, 7)
+    b[10] = 1
+    let id = parse_identity(b)
+    assert id.model == "SanDisk Ultra 3.0" && id.firmware == "1.00" && id.serial == "00AA_11BB" && id.bus is .Usb && id.removable
+    assert model_name("ATA", "Demo SSD") == "Demo SSD"
+    assert model_name("Demo", "demo ssd") == "demo ssd"
+    assert model_name("", "") == ""
+    assert parse_identity([]).model == ""
+}
+
+test "temperature sensors" {
+    let b: Vec<u8> = Vec.filled(24 + 32, 0)
+    put16(mut b, 12, 2)
+    put16(mut b, 24, 1); put16(mut b, 26, 60)
+    put16(mut b, 40, 0); put16(mut b, 42, 38); put16(mut b, 44, 80)
+    // The composite sensor, with its own threshold when the device has none.
+    assert parse_temperature(b) == .Some((38.0, .Some(80.0)))
+    put16(mut b, 10, 85)
+    assert parse_temperature(b) == .Some((38.0, .Some(85.0)))
+    put16(mut b, 42, 0)
+    assert parse_temperature(b) is .None
+    assert parse_temperature([]) is .None
+}
+
+/// Writes one GPT entry; `kind` is the type GUID's first four bytes and its last eight, big endian.
+priv fn gpt_entry(mut b: Vec<u8>, i: u64, number: u32, from: u64, len: u64, a: u32, c: (u16, u16), tail: u64, name: str) {
+    let at = LAYOUT_HEAD + i * ENTRY_BYTES
+    put32(mut b, at, 1)
+    put64(mut b, at + 8, from)
+    put64(mut b, at + 16, len)
+    put32(mut b, at + 24, number)
+    put32(mut b, at + 32, a)
+    put16(mut b, at + 36, c.0)
+    put16(mut b, at + 38, c.1)
+    for k in 0..8u64 { b[at + 40 + k] = ((tail >> (56 - k * 8)) & 0xFF).to_u8() }
+    for k in 0..name.len() { put16(mut b, at + 72 + k * 2, name.byte(k).to_u16()) }
+}
+
+test "partitions of a GPT disk" {
+    let size: u64 = 1000 * MIB
+    let b: Vec<u8> = Vec.filled(LAYOUT_HEAD + 5 * ENTRY_BYTES, 0)
+    put32(mut b, 0, 1)
+    put32(mut b, 4, 5)
+    put64(mut b, 24, 1 * MIB)
+    put64(mut b, 32, 998 * MIB)
+    // Out of order, with an unused slot.
+    gpt_entry(mut b, 0, 3, 300 * MIB, 400 * MIB, 0xEBD0A0A2, (0xB9E5, 0x4433), 0x87C0_68B6B72699C7, "Basic data partition")
+    gpt_entry(mut b, 1, 1, 1 * MIB, 99 * MIB, 0xC12A7328, (0xF81F, 0x11D2), 0xBA4B_00A0C93EC93B, "EFI system partition")
+    gpt_entry(mut b, 2, 4, 700 * MIB, 200 * MIB, 0xE75CAF8F, (0xF680, 0x4CEE), 0xAFA3_B001E56EFC2D, "Pool")
+    gpt_entry(mut b, 3, 0, 0, 0, 0, (0, 0), 0, "")
+    gpt_entry(mut b, 4, 2, 100 * MIB, 190 * MIB, 0xDEADBEEF, (1, 2), 3, "")
+    let .Some(lay) = parse_layout(b, size) else { assert false; return }
+    assert lay.style is .Gpt && lay.parts.len() == 4 && lay.usable == (1 * MIB, 999 * MIB)
+    let vols = [storage.Volume { letter: .Some('E'), label: "Data" }, storage.Volume { root: "X:\\mnt\\" }]
+    let extents: Vec<Vec<storage.volumes.Extent>> = [
+        [storage.volumes.Extent { disk: 2, offset: 300 * MIB, length: 1 }]
+        // On another disk.
+        [storage.volumes.Extent { disk: 5, offset: 1 * MIB, length: 1 }]
+    ]
+    let p = partitions(2, lay, vols, extents)
+    assert [(x.number, x.offset / MIB, x.length / MIB) for x in p] == [(1, 1, 99), (2, 100, 190), (3, 300, 400), (4, 700, 200), (0, 900, 99)]
+    // The 10 MiB between 2 and 3 are slack.
+    assert p[0].kind is .Efi && p[0].label == ""
+    assert p[1].kind == .Other("Other")
+    assert p[2].kind is .Data && p[2].letter == .Some('E') && p[2].label == "Data"
+    assert p[3].kind == .Other("Storage Spaces") && p[3].label == "Pool"
+    assert p[4].kind is .Unallocated
+}
+
+test "MBR partition types" {
+    assert mbr_kind(0) is .None && mbr_kind(5) is .None && mbr_kind(0x0F) is .None
+    assert mbr_kind(7) == .Some(.Data) && mbr_kind(0x27) == .Some(.Recovery)
+    assert mbr_kind(0xA5) == .Some(.Other("Type A5h")) && mbr_kind(0x83) == .Some(.Other("Linux"))
+}

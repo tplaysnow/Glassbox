@@ -1,0 +1,42 @@
+name: Something is wrong
+description: Glassbox shows something wrong, crashes, or doesn't do what it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please don't report security problems here: use **Security > Report a vulnerability**.
+        Pictures can show your name, devices, addresses and programs. Cover what you don't want to share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you see, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Windows+R and enter "winver".
+      placeholder: Windows 11, version 25H2 (build 26200)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version of Glassbox
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Graphics card, drives or network adapter, if it matters
+  - type: checkboxes
+    id: admin
+    attributes:
+      label: How do you run it?
+      options:
+        - label: As administrator
+        - label: With display scaling other than 100 %
+        - label: With several monitors

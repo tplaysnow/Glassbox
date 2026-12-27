@@ -1,0 +1,226 @@
+namespace net.scan
+
+fn ip(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([a, b, c, d]) }
+
+fn ov_with(address: std.sys.Ipv4Addr, prefix: u8, router: Option<std.sys.Ipv4Addr>, kind: net.LinkKind) -> net.Overview {
+    let a = net.Adapter { index: 22, name: "Ethernet 2", kind, up: true, hardware: true, ipv4: [(address, prefix)] }
+    if router is .Some(g) { a.gateways.push(.V4(g)) }
+    net.Overview { adapters: [a], primary: .Some(0) }
+}
+
+fn planned(ov: net.Overview) -> Option<ScanTarget> { match plan(ov) { .Ok(t) => .Some(t), .Err(_) => .None } }
+fn refused(ov: net.Overview) -> str { match plan(ov) { .Ok(_) => "planned", .Err(e) => e } }
+
+test "plans" {
+    let .Some(t) = planned(ov_with(ip(192, 168, 0, 28), 22, .Some(ip(192, 168, 0, 1)), .Ethernet)) else { assert false; return }
+    assert t.hosts.len() == 1022 && t.network == ip(192, 168, 0, 0) && t.gateway == .Some(ip(192, 168, 0, 1)) && t.note is .None
+    let .Some(t) = planned(ov_with(ip(10, 1, 37, 5), 16, .Some(ip(10, 1, 0, 1)), .WiFi)) else { assert false; return }
+    assert t.hosts.len() == 1025 && t.hosts[0] == ip(10, 1, 0, 1)
+    assert t.note == .Some("This network has 65,534 addresses; scanned the 1,024 nearest this PC (10.1.36.0 – 10.1.39.255).")
+
+    assert refused(ov_with(ip(100, 70, 1, 2), 10, .None, .Ethernet)).contains("carrier-grade NAT address (100.64.0.0/10)")
+    assert refused(ov_with(ip(8, 8, 8, 8), 24, .None, .Ethernet)).contains("public address (8.8.8.8)")
+    assert refused(ov_with(ip(169, 254, 3, 3), 16, .None, .Ethernet)).contains("self-assigned address")
+    assert refused(ov_with(ip(192, 168, 7, 2), 31, .None, .Ethernet)) == "192.168.7.2 is on a point-to-point link with no other devices to find."
+    assert refused(ov_with(ip(10, 8, 0, 2), 24, .None, .Vpn)).contains("VPN")
+    assert refused(net.Overview {}) == "Not connected to a network."
+}
+
+test "plans a virtual switch LAN" {
+    // Hyper-V external switch / Network Bridge: the virtual adapter holds the LAN (primary picks it only then).
+    let ov = ov_with(ip(192, 168, 1, 50), 24, .Some(ip(192, 168, 1, 1)), .Virtual)
+    ov.adapters[0].hardware = false
+    ov.adapters[0].name = "vEthernet (External)"
+    let .Some(t) = planned(ov) else { assert false; return }
+    assert t.network == ip(192, 168, 1, 0) && t.prefix == 24 && t.iface_index == 22 && t.gateway == .Some(ip(192, 168, 1, 1))
+    // A VPN primary still isn't scanned.
+    let vpn = ov_with(ip(192, 168, 9, 2), 24, .Some(ip(192, 168, 9, 1)), .Vpn)
+    vpn.adapters[0].hardware = false
+    assert planned(vpn) is .None
+}
+
+test "plans the gateway's subnet" {
+    // A static alias listed before the DHCP address: the gateway's subnet is the LAN.
+    let ov = ov_with(ip(192, 168, 0, 50), 24, .Some(ip(192, 168, 1, 1)), .Ethernet)
+    ov.adapters[0].ipv4.push((ip(192, 168, 1, 20), 24))
+    let .Some(t) = planned(ov) else { assert false; return }
+    assert t.local_ip == ip(192, 168, 1, 20) && t.network == ip(192, 168, 1, 0) && t.gateway == .Some(ip(192, 168, 1, 1))
+    // No gateway: the first private address.
+    ov.adapters[0].gateways.clear()
+    let .Some(t) = planned(ov) else { assert false; return }
+    assert t.local_ip == ip(192, 168, 0, 50)
+}
+
+/// Keys first, then rows, as `admit` does.
+fn admitted(mut tab: net.DeviceTable, list: Vec<Answer>) -> Vec<str> {
+    let keys = assign_keys(tab, list)
+    for j in 0..list.len() {
+        let i = upsert(mut tab, keys[j], list[j].ip, .Some(list[j].mac))
+        tab.devices[i].online = true
+        tab.devices[i].is_gateway = list[j].ip == ip(192, 168, 1, 1)
+    }
+    keys
+}
+
+fn all_offline(mut tab: net.DeviceTable) { for d in mut tab.devices { d.online = false } }
+
+fn at(n: u8) -> std.sys.Ipv4Addr { ip(192, 168, 1, n) }
+
+test "one MAC at several addresses" {
+    let mac: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+    let other: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x66]
+    let base = mac_key(mac)
+    assert base == "02:11:22:33:44:55"
+    let tab = net.DeviceTable {}
+    // First sweep: the gateway and a VM behind the same MAC, in one batch, plus another device.
+    let keys = admitted(mut tab, [Answer { ip: at(1), mac }, Answer { ip: at(30), mac: other }, Answer { ip: at(40), mac }])
+    assert keys == [base.clone(), mac_key(other), "$base@192.168.1.40"]
+    assert tab.devices.len() == 3 && tab.devices[0].key == base && tab.devices[0].ip == at(1) && tab.devices[0].is_gateway
+    // A later batch of the same sweep: the MAC's row was confirmed at .1, so .41 gets its own row too.
+    assert admitted(mut tab, [Answer { ip: at(41), mac }]) == ["$base@192.168.1.41"]
+    assert tab.online() == tab.devices.len() && tab.devices[0].key == base && tab.devices[0].ip == at(1) && tab.devices[0].is_gateway
+
+    // Next sweep (`begin` takes every row offline). The extra address answers first: it keeps its row.
+    all_offline(mut tab)
+    assert admitted(mut tab, [Answer { ip: at(40), mac }]) == ["$base@192.168.1.40"]
+    assert admitted(mut tab, [Answer { ip: at(1), mac }]) == [base.clone()]
+    assert tab.devices.len() == 4
+    // Both in one batch with the extra address listed first: same keys.
+    all_offline(mut tab)
+    assert admitted(mut tab, [Answer { ip: at(41), mac }, Answer { ip: at(1), mac }]) == ["$base@192.168.1.41", base.clone()]
+
+    // A single-address device that moved (DHCP) keeps its key.
+    all_offline(mut tab)
+    assert admitted(mut tab, [Answer { ip: at(31), mac: other }]) == [mac_key(other)]
+    let rows = [d.ip for d in tab.devices if d.key == mac_key(other)]
+    assert rows == [at(31)]
+}
+
+test "discovery progress moves" {
+    let t0 = os.Instant { ns: 5_000_000_000 }
+    let state: Vec<Host> = [.Waiting, .Kicked(t0), .Done, .Resolving]
+    let (a, b, c) = (discovery_progress(state, t0), discovery_progress(state, t0.plus(1.0)), discovery_progress(state, t0.plus(10.0)))
+    assert a > 0.0 && a < b && b < c && c < DISCOVERY_SHARE
+    assert std.f32.abs(discovery_progress([Host.Done, .Done, .Done], t0) - DISCOVERY_SHARE) < 1.0e-6
+    assert discovery_progress([], t0) == 0.0
+}
+
+test "names and ids" {
+    assert looks_like_id("6d4c1f0a2b3c4d5e") && looks_like_id("6d4c1f0a-2b3c-4d5e-8f90-123456789abc") && !looks_like_id("Johns-iPhone")
+    assert clean_host("Johns-iPhone.local.") == .Some("Johns-iPhone") && clean_host("Android.local") is .None
+    assert service_type(["_airplay", "_tcp", "local"]) == .Some("_airplay._tcp")
+    assert friendly_instance("_raop._tcp", "AABBCCDDEEFF@Living Room", []) == .Some("Living Room")
+    assert printable("SSH-2.0-OpenSSH_9.6\r") == .Some("SSH-2.0-OpenSSH_9.6")
+    assert printable("\u{1}\u{2}\u{3}J8.0") is .None
+    assert clean_upnp_name("192.168.1.27 - Sonos One - RINCON_000E58", ip(192, 168, 1, 27)) == .Some("Sonos One")
+    assert trim_dashes(" - a - b--") == "a - b" && trim_dashes("---") == "" && trim_dashes("-") == ""
+}
+
+test "what a service says" {
+    assert said(b"HTTP/1.0 200 OK\r\nContent-Type: x\r\nSERVER:  nginx/1.2 \r\n\r\n", true) == .Some("nginx/1.2")
+    assert said(b"SSH-2.0-dropbear\r\nmore", false) == .Some("SSH-2.0-dropbear")
+    assert said(b"HTTP/1.0 200 OK\r\n\r\n", true) is .None && said([], false) is .None
+}
+
+test "DNS-SD instances belong to the owner of the address" {
+    let (tv, proxy) = (ip(10, 0, 0, 5), ip(10, 0, 0, 9))
+    let recs: Vec<proto.Record> = [
+        proto.Record { name: ["_airplay", "_tcp", "local"], data: .Ptr(["Den TV", "_airplay", "_tcp", "local"]) }
+        proto.Record { name: ["Den TV", "_airplay", "_tcp", "local"], data: .Srv { port: 7000, target: "Den-TV.local" } }
+        proto.Record { name: ["den tv", "_airplay", "_tcp", "local"], data: .Txt(["model=AppleTV11,1"]) }
+        proto.Record { name: ["Den-TV", "local"], data: .A(tv) }
+    ]
+    let seen: Vec<Seen> = []
+    collect_instances(recs, proxy, [tv, proxy], mut seen)
+    assert seen.len() == 1 && seen[0].ip == tv && seen[0].name == .Some("Den TV") && seen[0].host == .Some("Den-TV.local") && seen[0].model == .Some("AppleTV11,1")
+    // The owner isn't one of ours: credit the sender. A stranger's packet is ignored.
+    seen.clear()
+    collect_instances(recs, proxy, [proxy], mut seen)
+    assert seen.len() == 1 && seen[0].ip == proxy
+    seen.clear()
+    collect_instances(recs, proxy, [], mut seen)
+    assert seen.is_empty()
+}
+
+test "ports and services merge" {
+    let d = net.Device {}
+    merge_ports(mut d, [Open { port: 443 }, Open { port: 22, banner: .Some("SSH-2.0-x") }], [])
+    assert [p.port for p in d.ports] == [22u16, 443]
+    // A probe without a banner keeps the old one; a probed port that is closed now goes.
+    merge_ports(mut d, [Open { port: 22 }], [22, 443])
+    assert d.ports.len() == 1 && d.ports[0].banner == .Some("SSH-2.0-x") && d.ports[0].service == "ssh"
+    let s: Vec<str> = []
+    merge_services(mut s, ["urn:x:device:a:1", "_raop._tcp", "_RAOP._tcp", "_airplay._tcp"])
+    assert s == ["_airplay._tcp", "_raop._tcp", "urn:x:device:a:1"]
+}
+
+test "a wake-up packet" {
+    let p = magic_packet([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]) ?? []
+    assert p.len() == 102 && p[5] == 0xFF && p[6] == 0 && p[7] == 0x11 && p[101] == 0x55
+    assert magic_packet([0; 6]) is .None && magic_packet([1, 0, 0, 0, 0, 0]) is .None
+}
+
+test "asks the busy blocks first, each in address order" {
+    // The router is outside the subnet, so it comes first in the list of addresses.
+    let t = ScanTarget { iface_index: 1, iface_name: "Net", local_ip: ip(10, 1, 6, 9), local_mac: .None, network: ip(10, 1, 4, 0), prefix: 22,
+        gateway: .Some(ip(10, 1, 9, 1)), hosts: [ip(10, 1, 9, 1), ip(10, 1, 4, 1), ip(10, 1, 4, 2), ip(10, 1, 5, 1), ip(10, 1, 6, 1), ip(10, 1, 6, 9), ip(10, 1, 7, 1), ip(10, 1, 7, 2)], note: .None }
+    let state: Vec<Host> = [.Waiting, .Waiting, .Waiting, .Waiting, .Waiting, .Done, .Resolving, .Waiting]
+    // Busy: this PC's block (6), the router's (9), one with a device (4) and one still being resolved (7).
+    assert kick_order(t, [ip(10, 1, 4, 200)], [ip(10, 1, 7, 1)], state) == [1, 2, 4, 7, 0, 3]
+}
+
+test "a small sort keeps equal items in order" {
+    let v: Vec<(u64, u64)> = [(3, 0), (1, 1), (3, 2), (2, 3), (1, 4), (0, 5)]
+    tidy(mut v) { a, b => a.0 <= b.0 }
+    assert v == [(0, 5), (1, 1), (1, 4), (2, 3), (3, 0), (3, 2)]
+}
+
+test "a device can't fill its row with services" {
+    let s: Vec<str> = []
+    merge_services(mut s, ["_raop._tcp"])
+    for n in 0..100u64 { merge_services(mut s, ["_a$n._tcp", "_RAOP._tcp", "_b$n._tcp"]) }
+    assert s.len() == 64 && s.contains("_raop._tcp") && s.contains("_a0._tcp") && !s.contains("_a99._tcp")
+}
+
+test "a crew that was let go takes no further address" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let sink = net.idle_sink()
+        let cancel = os.Flag.new()
+        for task in [Task.Resolve(1), Task.Ping, Task.Name] {
+            let work = std.sync.Shared.new_mutex(Work { todo: [at(1), at(2), at(3)], hands: 1 })
+            let h = Hand { work: std.sync.Shared.share(work), task, sink, cancel }
+            assert next_ip(h) == .Some(at(1))
+            // The scan is stopped and goes, while this thread still waits for an answer.
+            cancel.set(true)
+            assert !part_with(Crew { work: move work, task })
+            // The next scan begins, with the same flag. Names are looked up to the end.
+            cancel.set(false)
+            let next = next_ip(h)
+            assert if task == Task.Name { next == .Some(at(2)) } else { next is .None }
+            drop_hand(move h)
+        }
+    } }
+}
+
+test "scan after scan uses the same threads" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let sink = net.idle_sink()
+        let cancel = os.Flag.new()
+        let event = os.Kernel.create_event(.None, 0, 0, .None)
+        // This PC's own addresses have no names worth asking for, so nobody is asked.
+        let ips = [std.sys.Ipv4Addr.from_bits(0x7F00_0001 + i.to_u32()) for i in 0..200u64]
+        for _round in 0..5u64 {
+            let c = start_crew(ips, .Name, 8, sink, cancel, event)
+            // Set when all are through.
+            let in_time = os.Kernel.wait(event, 20_000) == os.WAIT_OBJECT_0
+            let (replies, done, over) = collect(c)
+            assert part_with(move c) && in_time && replies.len() == 200 && done == 200 && over
+            os.sleep_ms(20)
+        }
+        assert sink.resting() <= 8
+        // Nobody to ask: over at once.
+        let c = start_crew([], .Ping, 1, sink, cancel, 0)
+        assert part_with(move c)
+        let _ = os.Kernel.close(event)
+    } }
+}

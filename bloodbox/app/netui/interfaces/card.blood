@@ -1,0 +1,205 @@
+/// One adapter as a glass card that opens to its details. Port of the middle of src/netui/interfaces.rs.
+namespace netui.interfaces
+
+/// What a card says.
+priv struct Card {
+    /// The driver's name without noise.
+    about: str = ""
+    /// With the prefix, and without it for the clipboard.
+    ip: str = ""
+    ip_copy: str = ""
+    mac: str = ""
+    speed: str = ""
+    /// Down and up.
+    rates: [str; 2] = ["", ""]
+    /// Made when the card opens.
+    details: Option<Details> = .None
+}
+
+/// The rows of an open card: some need its whole width, the short ones go into two columns if there is room.
+priv struct Details { wide: Vec<netui.overview.Kv> = [], short: Vec<netui.overview.Kv> = [] }
+
+/// How a card is shown in a frame.
+@derive(Copy)
+priv struct Look {
+    primary: bool
+    open: bool
+    /// How far it is open, 0 to 1.
+    t: f32
+    two_col: bool
+    /// This PC has Wi‑Fi.
+    wlan: bool
+}
+
+priv fn card_words(a: net.Adapter) -> Card {
+    let c = Card { about: netui.overview.clean_description(a.description), rates: [fmt.rate(sane(a.rx_ps)), fmt.rate(sane(a.tx_ps))] }
+    if a.first_ipv4() is .Some(x) { c.ip = "${x.0}/${x.1}"; c.ip_copy = x.0.text() }
+    if a.mac is .Some(m) { c.mac = net.mac_str(m) }
+    let speed = std.num.max(a.link_rx_bps, a.link_tx_bps)
+    if a.up && speed > 0 { c.speed = fmt.bits(speed) }
+    c
+}
+
+/// `list` as "a, b, c", as a row that is copied whole.
+priv fn joined(key: str, list: Vec<str>) -> netui.overview.Kv {
+    let all = std.text.join(list, ", ")
+    netui.overview.kv_copy(key, all.clone(), all.clone())
+}
+
+priv fn details(a: net.Adapter) -> Details needs { os.Host, desk.Pc } {
+    let d = Details {}
+    for x in a.ipv6 { d.wide.push(netui.overview.kv_copy(if net.addr.is_link_local6(x.0) { "IPv6 link-local" } else { "IPv6 address" }, "${x.0}/${x.1}", x.0.text())) }
+    if !a.dns.is_empty() { d.wide.push(joined("DNS servers", [s.text() for s in a.dns])) }
+    d.wide.push(netui.overview.kv("Driver", a.description.clone()))
+
+    for i in 1..std.num.max(a.ipv4.len(), 1) { d.short.push(netui.overview.kv_copy("Also IPv4", "${a.ipv4[i].0}/${a.ipv4[i].1}", a.ipv4[i].0.text())) }
+    if a.first_ipv4() is .Some(x) { d.short.push(netui.overview.kv("Subnet mask", netui.overview.mask(x.1).text())) }
+    let gateways: Vec<str> = []
+    for g in a.gateways { if !net.addr.is_unspecified(g) { gateways.push(g.text()) } }
+    if !gateways.is_empty() { d.short.push(joined("Gateway", gateways)) }
+    if a.up || !a.ipv4.is_empty() {
+        d.short.push(if !a.dhcp { netui.overview.kv("DHCP", "Off (static)") } else if a.dhcp_server is .Some(s) { netui.overview.kv_copy("DHCP server", s.text(), s.text()) } else { netui.overview.kv("DHCP", "On") })
+    }
+    if a.lease_expires is .Some(t) && a.dhcp && t > 0 { d.short.push(netui.overview.kv("Lease expires", netui.overview.when(t))) }
+    if !a.dns_suffix.is_empty() { d.short.push(netui.overview.kv("DNS suffix", a.dns_suffix.clone())) }
+    if a.mtu > 0 { d.short.push(netui.overview.kv("MTU", "${a.mtu} bytes")) }
+    if a.metric > 0 { d.short.push(netui.overview.kv("Route metric", "${a.metric}")) }
+    d.short.push(netui.overview.kv("Interface", "#${a.index}"))
+    d.short.push(netui.overview.kv("Received", fmt.bytes(a.rx_bytes)))
+    d.short.push(netui.overview.kv("Sent", fmt.bytes(a.tx_bytes)))
+    d
+}
+
+/// Half of `n`, rounded up.
+priv fn half_up(n: u64) -> u64 { n / 2 + n % 2 }
+
+priv fn details_h(d: Details, two_col: bool) -> f32 {
+    let short = if two_col { half_up(d.short.len()) } else { d.short.len() }
+    8.0 + (d.wide.len() + short).to_f32() * KV_H + 14.0
+}
+
+priv fn chip_w(mut ui: gui.Ui, text: str) -> f32 { ui.line_of(text, gui.font_sb(11.0), glass.TEXT).size().x + 16.0 }
+
+/// Paints a card. Returns whether it is clicked, and whether the user wants to see the networks around.
+priv fn adapter_card(mut ui: gui.Ui, r: gui.Rect, a: net.Adapter, c: Card, look: Look, rx: [f32], tx: [f32], mut copied: Option<netui.overview.Copied>) -> (bool, bool) {
+    let accent = netui.overview.link_color(a.kind)
+    let key = a.index.to_u64()
+    let resp = ui.interact(r, gui.id("net-if-card").with_n(key), .Click)
+    let base = gui.rect_at(r.min, r.width(), BASE_H)
+    let traffic = gui.ltrb(r.left() + PAD + 120.0, base.top() + 130.0, r.right() - PAD, base.top() + 164.0)
+    if look.open { glass.glow(mut ui, r, netui.widgets.RADIUS, glass.rgba(glass.BLUE, (34.0 * look.t).to_u8()), 26.0) }
+    if a.up {
+        let last: f32 = if rx.len() == 0 { 0.0 } else { rx[rx.len() - 1] }
+        let link = std.f32.max(std.num.max(a.link_rx_bps, 1).to_f32() / 8.0, 1.0)
+        let load = if look.primary { 0.3 + std.f32.min(last / link * 20.0, 0.5) } else { 0.1 + std.f32.min(last / link * 20.0, 0.3) }
+        glass.card_lit(mut ui, r, netui.widgets.RADIUS, accent, load, gui.pos2(traffic.center().x, traffic.bottom()))
+    } else { glass.card(mut ui, r, netui.widgets.RADIUS) }
+    if look.open { glass.rim_tinted(mut ui, r, netui.widgets.RADIUS, 1.1 * look.t, .Some((glass.BLUE, 0.6))) }
+    if resp.hovered { ui.set_cursor(.PointingHand) }
+    let ink = if a.up { glass.TEXT } else { glass.TEXT.faded(0.8) }
+    let x = r.left() + PAD
+    let right = r.right() - PAD
+
+    // Badge, name and driver at the left; chips and the state at the right.
+    let ball = gui.pos2(x + 20.0, r.top() + 18.0 + 20.0)
+    netui.overview.badge(mut ui, ball, 40.0, a.kind, a.up)
+    let kind = a.kind.label()
+    let kind_w = chip_w(mut ui, kind)
+    let chips = netui.widgets.chip(mut ui, gui.pos2(right - kind_w, r.top() + 30.0), kind, if a.up { accent } else { gui.rgb(130, 130, 146) }, false).left()
+    if look.primary {
+        let w = chip_w(mut ui, "Primary")
+        chips = netui.widgets.chip(mut ui, gui.pos2(chips - 6.0 - w, r.top() + 30.0), "Primary", glass.BLUE, true).left()
+    }
+    let state_y = r.top() + 54.0
+    glass.chevron(mut ui, gui.pos2(right - 4.0, state_y), 3.4, true, if resp.hovered || look.open { glass.TEXT } else { glass.text3() })
+    let g = ui.line_of(if a.up { "Connected" } else { "Disconnected" }, gui.font(12.0), glass.text2())
+    let state_x = right - 16.0 - g.size().x
+    ui.galley(gui.pos2(state_x, state_y - g.size().y / 2.0), g)
+    netui.widgets.status_dot(mut ui, gui.pos2(state_x - 9.0, state_y), if a.up { glass.GREEN } else { glass.ORANGE }, a.up)
+    let name_x = ball.x + 20.0 + 14.0
+    let g = glass.elided(mut ui, a.name, std.f32.max(chips - 12.0 - name_x, 40.0), gui.font_sb(15.0), ink)
+    ui.galley(gui.pos2(name_x, r.top() + 19.0), g)
+    let g = glass.elided(mut ui, c.about, std.f32.max(state_x - 22.0 - name_x, 40.0), gui.font(12.0), glass.text2())
+    ui.galley(gui.pos2(name_x, r.top() + 46.0), g)
+    ui.segment(gui.pos2(x, r.top() + 76.0), gui.pos2(right, r.top() + 76.0), gui.stroke(1.0, glass.white(14)))
+
+    // Addresses, and how fast the link is.
+    let inner = right - x
+    let y = r.top() + 88.0
+    let id = gui.id("net-if-v").with_n(key)
+    if value(mut ui, id.with_n(0), gui.pos2(x, y), inner * 0.37, "IPv4", c.ip, ink, true) { copied = .Some(netui.overview.Copied { text: c.ip_copy.clone(), toast: "IP copied" }) }
+    if value(mut ui, id.with_n(1), gui.pos2(x + inner * 0.37, y), inner * 0.38, "MAC address", c.mac, ink, true) { copied = .Some(netui.overview.Copied { text: c.mac.clone(), toast: "MAC address copied" }) }
+    let _ = value(mut ui, id.with_n(2), gui.pos2(x + inner * 0.75, y), inner * 0.25, "Link speed", c.speed, ink, false)
+
+    // Traffic: numbers at the left, a graph of both ways at the right.
+    let scan = false
+    let y = base.top() + 132.0
+    if a.up {
+        for k in 0..2u64 {
+            let at = y + k.to_f32() * 18.0
+            let _ = ui.text(gui.pos2(x, at), .LeftTop, if k == 0 { "↓" } else { "↑" }, gui.font_sb(13.0), glass.lerp_color(if k == 0 { glass.BLUE } else { glass.PURPLE }, gui.WHITE, 0.25))
+            let _ = ui.text(gui.pos2(x + 14.0, at), .LeftTop, c.rates[k], gui.font_sb(13.0), glass.TEXT)
+        }
+        let max: f32 = 16.0 * 1024.0
+        for v in rx { max = std.f32.max(max, v) }
+        for v in tx { max = std.f32.max(max, v) }
+        max *= 1.15
+        glass.sparkline(mut ui, traffic, tx, max, net.NET_HIST, glass.PURPLE)
+        glass.sparkline(mut ui, traffic, rx, max, net.NET_HIST, glass.BLUE)
+    } else {
+        let why = match a.kind {
+            .Ethernet => "No cable, or the adapter is disabled"
+            .WiFi => "Not connected to a network"
+            .Vpn => "VPN not connected"
+            _ => "Not connected"
+        }
+        let g = glass.elided(mut ui, why, r.width() - 2.0 * PAD - 150.0, gui.font(12.5), glass.text3())
+        ui.galley(gui.pos2(x, y + 9.0), g)
+        if a.kind == .WiFi && look.wlan {
+            let button = gui.rect_at(gui.pos2(right - 138.0, y + 2.0), 138.0, 28.0)
+            scan = glass.pill_button(mut ui, gui.id("net-if-nearby").with_n(key), button, "Nearby networks", .Glass, false).clicked
+        }
+    }
+    if look.t > 0.001 && c.details is .Some(d) { open_card(mut ui, r, base.bottom() - 6.0, d, look, mut copied) }
+    (resp.clicked, scan)
+}
+
+/// A label and its value, "—" if there is none. True when it can be copied and is clicked.
+priv fn value(mut ui: gui.Ui, id: gui.Id, at: gui.Pos2, w: f32, label: str, text: str, ink: gui.Color, copies: bool) -> bool {
+    let _ = glass.caps(mut ui, at, label, glass.text3())
+    let below = gui.pos2(at.x, at.y + 17.0)
+    if text.is_empty() {
+        let _ = ui.text(below, .LeftTop, "—", gui.font_sb(13.5), glass.text3())
+        return false
+    }
+    if copies { return netui.overview.copyable(mut ui, id, below, .LeftTop, text, gui.font_sb(13.5), ink, w - 12.0) }
+    let g = glass.elided(mut ui, text, w - 12.0, gui.font_sb(13.5), ink)
+    ui.galley(below, g)
+    false
+}
+
+/// The details below `top`, uncovered as the card grows.
+priv fn open_card(mut ui: gui.Ui, r: gui.Rect, top: f32, d: Details, look: Look, mut copied: Option<netui.overview.Copied>) {
+    let (x, right) = (r.left() + PAD, r.right() - PAD)
+    let shown = gui.rect(gui.pos2(r.left(), top), r.max)
+    let old = ui.clip
+    ui.clip = shown.intersect(old)
+    ui.segment(gui.pos2(x, top + 4.0), gui.pos2(right, top + 4.0), gui.stroke(1.0, glass.white(14)))
+    ui.clip = old
+    let full = gui.ltrb(x, top + 10.0, right, top + 10.0 + details_h(d, look.two_col))
+    ui.begin_scope(full)
+    ui.clip = ui.clip.intersect(shown)
+    ui.set_opacity(std.f32.clamp(look.t, 0.0, 1.0))
+    let wide_h = d.wide.len().to_f32() * KV_H
+    netui.overview.kv_column(mut ui, gui.rect_at(full.min, full.width(), wide_h), "", d.wide, mut copied)
+    let y = full.top() + wide_h
+    let n = d.short.len()
+    if look.two_col {
+        let half = half_up(n)
+        let w = (full.width() - 32.0) / 2.0
+        let h = half.to_f32() * KV_H
+        netui.overview.kv_column(mut ui, gui.rect_at(gui.pos2(full.left(), y), w, h), "", d.short[0..half], mut copied)
+        netui.overview.kv_column(mut ui, gui.rect_at(gui.pos2(full.left() + w + 32.0, y), w, h), "", d.short[half..n], mut copied)
+    } else { netui.overview.kv_column(mut ui, gui.rect_at(gui.pos2(full.left(), y), full.width(), n.to_f32() * KV_H), "", d.short, mut copied) }
+    let _ = ui.end_scope()
+}

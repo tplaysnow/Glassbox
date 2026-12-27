@@ -1,0 +1,653 @@
+/// The window procedure: what winit 0.30.13 does with Windows' messages, for this one window.
+///
+/// It runs on the window's own thread and only takes notes for the frame thread (`Inbox`). So the picture keeps
+/// moving while Windows is inside its own loop for moving and resizing, and a slow frame never makes the window
+/// "not responding".
+namespace gui.platform
+
+/// Asks the window's thread to do something: `DO` posted or sent, with one of the orders below and its argument.
+pub const DO: u32 = 0x8002
+pub const DO_SHOW: u64 = 1
+pub const DO_CURSOR: u64 = 2
+pub const DO_MINIMIZE: u64 = 3
+pub const DO_MAXIMIZE: u64 = 4
+pub const DO_RESTORE: u64 = 5
+/// The argument is the part of the frame to drag: `HTCAPTION`, `HTLEFT` ...
+pub const DO_DRAG: u64 = 6
+pub const DO_DESTROY: u64 = 7
+/// The argument is 1 if an input method may compose text now.
+pub const DO_IME: u64 = 8
+pub const DO_IME_PLACE: u64 = 9
+
+priv const HTCAPTION: u64 = 2
+priv const GWLP_USERDATA: i32 = -21
+/// How long a resize waits for the frame of the new size, at most.
+priv const PATIENCE_MS: u64 = 100
+
+priv fn low(v: u64) -> i32 { v.to_i16().to_i32() }
+priv fn high(v: u64) -> i32 { (v >> 16).to_i16().to_i32() }
+
+@c_fn("bloodbox_window_proc")
+pub fn window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { os.User, os.Kernel } {
+        // WM_NCCREATE: the first field of CREATESTRUCT is what we gave CreateWindowEx.
+        if id == 0x81 { let _ = os.User.set_long(hwnd, GWLP_USERDATA, os.load_i64(lparam.to_u64())) }
+        let at = os.User.get_long(hwnd, GWLP_USERDATA)
+        if at == 0 { return os.User.def_window_proc(hwnd, id, wparam, lparam) }
+        on_message(Inbox { at: at.to_u64() }, hwnd, id, wparam, lparam)
+    }
+}
+
+/// Collects the biggest screen, in points, for `biggest_screen`.
+@c_fn("bloodbox_monitor_proc")
+pub fn monitor_proc(monitor: u64, _dc: u64, _area: u64, param: i64) -> i32 {
+    provide { os.User, os.Kernel } {
+        let info = os.MonitorInfo {}
+        if os.User.monitor_info(monitor, mut info) != 0 {
+            let at = param.to_u64()
+            let (w, h) = ((info.monitor.right - info.monitor.left).to_u32(), (info.monitor.bottom - info.monitor.top).to_u32())
+            os.store_u32(at, std.num.max(os.load_u32(at), w))
+            os.store_u32(at + 4, std.num.max(os.load_u32(at + 4), h))
+        }
+    }
+    1
+}
+
+priv fn on_message(b: Inbox, hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { os.User, os.Kernel } {
+    let l = lparam.to_u64()
+    match id {
+        // WM_MOUSEMOVE
+        0x200 => { mouse_move(b, hwnd, low(l), high(l)); 0 }
+        // WM_MOUSELEAVE
+        0x2A3 => { b.put(INSIDE, 0); pointer_gone(b); 0 }
+        // WM_LBUTTONDOWN .. WM_MBUTTONUP
+        0x201 => { button(b, hwnd, 0, true); 0 }
+        0x202 => { button(b, hwnd, 0, false); 0 }
+        0x204 => { button(b, hwnd, 1, true); 0 }
+        0x205 => { button(b, hwnd, 1, false); 0 }
+        0x207 => { button(b, hwnd, 2, true); 0 }
+        0x208 => { button(b, hwnd, 2, false); 0 }
+        // WM_XBUTTONDOWN, WM_XBUTTONUP: 1 is back, 2 is forward
+        0x20B | 0x20C => { button(b, hwnd, 2 + ((wparam >> 16) & 0xFFFF).to_u32(), id == 0x20B); 0 }
+        // WM_CAPTURECHANGED
+        0x215 => { if l != hwnd { b.put(CAPTURES, 0) }; 0 }
+        // WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+        0x20A => { wheel(b, 0.0, high(wparam).to_f32() / 120.0); 0 }
+        0x20E => { wheel(b, -high(wparam).to_f32() / 120.0, 0.0); 0 }
+        // WM_SETCURSOR: over the inside it is the app's choice
+        0x20 => {
+            if (l & 0xFFFF) == 1 { let _ = os.User.set_cursor(b.get(CURSOR)); 0 } else { os.User.def_window_proc(hwnd, id, wparam, lparam) }
+        }
+
+        // WM_KEYDOWN, WM_SYSKEYDOWN. Alt+F4 is Windows' own.
+        0x100 => { key_down(b, hwnd, wparam, l); 0 }
+        0x104 => {
+            if wparam != 0x73 { key_down(b, hwnd, wparam, l) } else { b.put(MODS, mods_now(b).to_u64()); b.wake() }
+            os.User.def_window_proc(hwnd, id, wparam, lparam)
+        }
+        // WM_KEYUP, WM_SYSKEYUP: not passed on, or letting go of Alt would open a menu that isn't there
+        0x101 | 0x105 => { b.push(key_record(b, .KeyUp, wparam, l)); 0 }
+        // WM_CHAR, WM_SYSCHAR that belong to no key: an input method, or another program
+        0x102 | 0x106 => { lone_char(b, wparam.to_u16()); 0 }
+        // WM_DEADCHAR, WM_SYSDEADCHAR
+        0x103 | 0x107 => 0
+        // WM_MENUCHAR: no beep for Alt and a letter
+        0x120 => 1 << 16
+        // WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION. The text being composed stands in our own field,
+        // so the input method doesn't get to show it: the middle one isn't passed on.
+        0x10D => {
+            place_ime(b, hwnd)
+            if b.is(IME_ALLOWED) { b.put(IME_STATE, 1); ime_on(b) }
+            os.User.def_window_proc(hwnd, id, wparam, lparam)
+        }
+        0x10F => { composing(b, hwnd, l); 0 }
+        0x10E => { composed(b, hwnd); os.User.def_window_proc(hwnd, id, wparam, lparam) }
+        // WM_IME_SETCONTEXT without ISC_SHOWUICOMPOSITIONWINDOW
+        0x281 => os.User.def_window_proc(hwnd, id, wparam, (l & 0xFFFF_FFFF_7FFF_FFFF).to_i64())
+
+        // WM_NCACTIVATE, WM_SETFOCUS, WM_KILLFOCUS
+        0x86 => { focus(b, ACTIVE, wparam != 0); os.User.def_window_proc(hwnd, id, wparam, lparam) }
+        0x07 => { focus(b, KEYBOARD, true); b.wake(); 0 }
+        0x08 => { release_keys(b); focus(b, KEYBOARD, false); 0 }
+
+        // WM_NCCALCSIZE: the inside covers the whole window. Maximized, Windows makes a window with a frame bigger
+        // than the screen; ours has no frame, so it gets exactly the room beside the taskbar.
+        0x83 => {
+            if wparam == 0 { return os.User.def_window_proc(hwnd, id, wparam, lparam) }
+            if is_maximized(hwnd) { fill_work_area(l) }
+            0
+        }
+        // WM_GETMINMAXINFO: ptMinTrackSize
+        0x24 => { os.store_u32(l + 24, b.get(MIN_WIDTH).to_u32()); os.store_u32(l + 28, b.get(MIN_HEIGHT).to_u32()); 0 }
+        // WM_WINDOWPOSCHANGING, WM_SIZING
+        0x46 | 0x214 => 0
+        // WM_WINDOWPOSCHANGED: DefWindowProc sends WM_SIZE. A move needs a frame (SWP_NOMOVE is 2).
+        0x47 => {
+            if os.load_u32(l + 32) & 2 == 0 { b.wake() }
+            os.User.def_window_proc(hwnd, id, wparam, lparam)
+        }
+        // WM_SIZE
+        0x05 => { resized(b, wparam, l & 0xFFFF, (l >> 16) & 0xFFFF); 0 }
+        // WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE
+        0x231 => { b.put(MOVING, 1); 0 }
+        0x232 => {
+            // Windows' loop ate the button's release.
+            if b.is(DRAGGING) { b.put(DRAGGING, 0); let _ = os.User.post_message(hwnd, 0x202, 0, lparam) }
+            b.put(MOVING, 0)
+            0
+        }
+        // WM_NCLBUTTONDOWN on the caption: Windows waits half a second for a double click unless the mouse moves.
+        0xA1 => {
+            if wparam == HTCAPTION { let _ = os.User.post_message(hwnd, 0x200, 0, 0) }
+            os.User.def_window_proc(hwnd, id, wparam, lparam)
+        }
+        // WM_DPICHANGED
+        0x2E0 => { dpi_changed(b, hwnd, (wparam & 0xFFFF).to_u32(), l); 0 }
+        // WM_PAINT: DefWindowProc marks it as painted
+        0x0F => { b.wake(); os.User.def_window_proc(hwnd, id, wparam, lparam) }
+
+        // WM_TOUCH
+        0x240 => { touched(b, hwnd, wparam & 0xFFFF, lparam); 0 }
+        // WM_POINTERUPDATE, WM_POINTERDOWN, WM_POINTERUP: a pen, or touch where WM_TOUCH isn't sent
+        0x245 | 0x246 | 0x247 => { pointer_input(b, hwnd, (wparam & 0xFFFF).to_u32()); 0 }
+        // WM_DROPFILES: nothing to do with them, but they must be given back
+        0x233 => { os.User.drag_finish(wparam); b.wake(); 0 }
+
+        // WM_CLOSE
+        0x10 => { b.put(CLOSING, 1); b.wake(); 0 }
+        // WM_NCDESTROY
+        0x82 => {
+            let _ = os.User.set_long(hwnd, GWLP_USERDATA, 0)
+            b.put(CLOSING, 1)
+            b.wake()
+            os.User.post_quit(0)
+            0
+        }
+
+        os.WM_WAKE => { b.wake_for_worker(); 0 }
+        DO => { obey(b, hwnd, wparam, l); 0 }
+        _ => os.User.def_window_proc(hwnd, id, wparam, lparam)
+    }
+}
+
+// Mouse
+
+priv fn key_is_down(key: i32) -> bool needs { os.User } { os.User.key_state(key) < 0 }
+
+/// The modifier keys right now, noted for the next frame. With AltGr held, Windows says Ctrl and Alt are down;
+/// they aren't.
+priv fn mods_now(b: Inbox) -> u32 needs { os.User, os.Kernel } {
+    let m = gui.Mods { shift: key_is_down(0x10), ctrl: key_is_down(0x11), alt: key_is_down(0x12) }
+    if m.ctrl && m.alt && key_is_down(0xA5) && has_altgr(b) { m.ctrl = false; m.alt = false }
+    let bits = mods_bits(m)
+    b.put(MODS, bits.to_u64())
+    bits
+}
+
+priv fn point_at(b: Inbox, x: f64, y: f64) needs { os.Kernel } {
+    let ppp = b.scale()
+    let (px, py) = (x.to_f32() / ppp, y.to_f32() / ppp)
+    b.put(POINTER_X, std.f32.to_bits(px).to_u64())
+    b.put(POINTER_Y, std.f32.to_bits(py).to_u64())
+    b.put(POINTING, 1)
+    b.push(Record { kind: .Moved, x: px, y: py, mods: b.get(MODS).to_u32() })
+}
+
+priv fn pointer_gone(b: Inbox) needs { os.Kernel } {
+    b.put(POINTING, 0)
+    b.push(Record { kind: .Gone })
+}
+
+/// A press or release where the pointer is. Without a pointer there is nothing to press.
+priv fn press(b: Inbox, code: u32, down: bool) needs { os.Kernel } {
+    if !b.is(POINTING) { b.wake(); return }
+    b.push(Record {
+        kind: if down { .Pressed } else { .Released }
+        x: std.f32.from_bits(b.get(POINTER_X).to_u32()), y: std.f32.from_bits(b.get(POINTER_Y).to_u32())
+        mods: b.get(MODS).to_u32(), code
+    })
+}
+
+priv fn mouse_move(b: Inbox, hwnd: u64, x: i32, y: i32) needs { os.User, os.Kernel } {
+    let area = os.Box4 {}
+    if os.User.client_rect(hwnd, mut area) != 0 {
+        let inside = x >= area.left && x < area.right && y >= area.top && y < area.bottom
+        if inside && !b.is(INSIDE) {
+            b.put(INSIDE, 1)
+            let t = os.TrackMouse { flags: 2, hwnd, hover_ms: 0xFFFF_FFFF }
+            let _ = os.User.track_mouse(mut t)
+        } else if !inside && b.is(INSIDE) {
+            b.put(INSIDE, 0)
+            pointer_gone(b)
+        }
+    }
+    // Windows also sends this when windows change under a mouse that stands still.
+    let at = 1 + ((y.to_u64() & 0xFFFF) << 16 | (x.to_u64() & 0xFFFF))
+    if b.get(LAST_AT) == at { return }
+    b.put(LAST_AT, at)
+    let _ = mods_now(b)
+    point_at(b, x.to_f64(), y.to_f64())
+}
+
+priv fn button(b: Inbox, hwnd: u64, code: u32, down: bool) needs { os.User, os.Kernel } {
+    // The mouse stays ours while a button is held, so a drag may leave the window.
+    if down {
+        b.put(CAPTURES, b.get(CAPTURES) + 1)
+        let _ = os.User.set_capture(hwnd)
+    } else {
+        let n = b.get(CAPTURES).saturating_sub(1)
+        b.put(CAPTURES, n)
+        if n == 0 { let _ = os.User.release_capture() }
+    }
+    let _ = mods_now(b)
+    if code <= 4 { press(b, code, down) }
+}
+
+priv fn wheel(b: Inbox, x: f32, y: f32) needs { os.User, os.Kernel } {
+    let mods = mods_now(b)
+    b.push(Record { kind: .Wheel, x, y, mods })
+}
+
+// Touch and pen: the first finger is the pointer, as in egui-winit.
+
+priv fn finger(b: Inbox, id: u32, x: f64, y: f64, down: bool, up: bool) needs { os.Kernel } {
+    let me = id.to_u64() + 1
+    let first = b.get(TOUCH)
+    if first != 0 && first != me { b.wake(); return }
+    if down {
+        b.put(TOUCH, me)
+        point_at(b, x, y)
+        press(b, 0, true)
+    } else if up {
+        b.put(TOUCH, 0)
+        press(b, 0, false)
+        // Nothing stays hovered where the finger was.
+        pointer_gone(b)
+    } else {
+        point_at(b, x, y)
+    }
+}
+
+priv fn touched(b: Inbox, hwnd: u64, n: u64, handle: i64) needs { os.User, os.Kernel } {
+    let inputs: Vec<os.TouchInput> = Vec.filled(n, os.TouchInput {})
+    if n > 0 && os.User.touch_inputs(handle, n.to_u32(), mut inputs, std.mem.size_of<os.TouchInput>().to_i32()) != 0 {
+        for t in inputs {
+            let at = os.Point { x: t.x / 100, y: t.y / 100 }
+            if os.User.screen_to_client(hwnd, mut at) == 0 { continue }
+            // TOUCHEVENTF_MOVE 1, _DOWN 2, _UP 4
+            if t.flags & 7 == 0 { continue }
+            finger(b, t.id, at.x.to_f64() + (t.x % 100).to_f64() / 100.0, at.y.to_f64() + (t.y % 100).to_f64() / 100.0, t.flags & 2 != 0, t.flags & 4 != 0)
+        }
+    }
+    let _ = os.User.close_touch(handle)
+}
+
+priv fn pointer_input(b: Inbox, hwnd: u64, id: u32) needs { os.User, os.Kernel } {
+    let p = os.PointerInfo {}
+    let (himetric, pixels) = (os.Box4 {}, os.Box4 {})
+    if os.User.pointer_info(id, mut p) == 0 || os.User.pointer_device_rects(p.device, mut himetric, mut pixels) == 0 { return }
+    // The digitizer knows the place more exactly than whole pixels.
+    let x = pixels.left.to_f64() + p.at_himetric.x.to_f64() * ((pixels.right - pixels.left).to_f64() / (himetric.right - himetric.left).to_f64())
+    let y = pixels.top.to_f64() + p.at_himetric.y.to_f64() * ((pixels.bottom - pixels.top).to_f64() / (himetric.bottom - himetric.top).to_f64())
+    let at = os.Point { x: std.f64.floor(x).to_i32(), y: std.f64.floor(y).to_i32() }
+    if os.User.screen_to_client(hwnd, mut at) == 0 { return }
+    // POINTER_FLAG_DOWN, _UPDATE, _UP
+    if p.flags & 0x7_0000 == 0 { return }
+    finger(b, p.id, at.x.to_f64() + (x - std.f64.trunc(x)), at.y.to_f64() + (y - std.f64.trunc(y)), p.flags & 0x1_0000 != 0, p.flags & 0x4_0000 != 0)
+}
+
+// Keyboard
+
+/// The character `code` types with `state` held, without disturbing accents that wait for their letter; 0 for none.
+priv fn char_of(code: u32, scan: u32, state: [u8], layout: u64) -> u32 needs { os.User } {
+    let out: [u16; 8] = [0; 8]
+    if os.User.to_unicode(code, scan, state, mut out, 8, 4, layout) != 1 { 0 } else { out[0].to_u32() }
+}
+
+/// Does the layout have an AltGr key: does Ctrl+Alt make some key type something else?
+priv fn has_altgr(b: Inbox) -> bool needs { os.User, os.Kernel } {
+    let layout = os.User.keyboard_layout(0)
+    if b.get(LAYOUT) == layout { return b.is(ALTGR) }
+    let plain: [u8; 256] = [0; 256]
+    let both: [u8; 256] = [0; 256]
+    both[0x11] = 0x80
+    both[0x12] = 0x80
+    let found = false
+    for code in 0x30..0xE0u32 {
+        // MAPVK_VK_TO_VSC_EX
+        let scan = os.User.map_key(code, 4, layout)
+        if scan == 0 { continue }
+        let c = char_of(code, scan, both, layout)
+        if c >= 32 && c != char_of(code, scan, plain, layout) { found = true; break }
+    }
+    b.put(LAYOUT, layout)
+    b.set(ALTGR, found)
+    found
+}
+
+priv fn key_record(b: Inbox, kind: Kind, wparam: u64, l: u64) -> Record needs { os.User, os.Kernel } {
+    let mods = mods_now(b)
+    let code = wparam.to_u32()
+    let layout = os.User.keyboard_layout(0)
+    let scan = ((l >> 16) & 0xFF).to_u32()
+    if scan == 0 {
+        // Media keys often have none.
+        scan = os.User.map_key(code, 4, layout) & 0xFFFF
+    } else if l & 0x100_0000 != 0 {
+        scan |= 0xE000
+    }
+    // VK_PROCESSKEY: an input method took the key.
+    if code == 0xE5 { return Record { kind, mods } }
+    let state: [u8; 256] = [0; 256]
+    if key_is_down(0x10) { state[0x10] = 0x80 }
+    if key_is_down(0x12) { state[0x12] = 0x80 }
+    // Ctrl alone would turn letters into control characters.
+    if key_is_down(0x11) && key_is_down(0x12) { state[0x11] = 0x80 }
+    if os.User.key_state(0x14) & 1 != 0 { state[0x14] = 1 }
+    Record { kind, mods, code, scan, char: char_of(code, scan, state, layout) }
+}
+
+priv fn key_down(b: Inbox, hwnd: u64, wparam: u64, l: u64) needs { os.User, os.Kernel } {
+    let r = key_record(b, .KeyDown, wparam, l)
+    let rest: Vec<u16> = []
+    let dead = false
+    // TranslateMessage has already put what the key types at the head of the queue: one message per UTF-16 unit.
+    // WM_CHAR and WM_DEADCHAR, then WM_SYSCHAR and WM_SYSDEADCHAR.
+    let m = os.Message {}
+    for first in [0x102u32, 0x106] {
+        while os.User.peek_message(mut m, hwnd, first, first + 1, 1) != 0 {
+            if m.id != first { dead = true; continue }
+            if r.units < TEXT_UNITS.to_u32() {
+                r.text[r.units.to_u64()] = m.wparam.to_u16()
+                r.units += 1
+            } else {
+                rest.push(m.wparam.to_u16())
+            }
+        }
+    }
+    // An accent and this key together made another letter: that is the key now. (Not with Ctrl, which makes
+    // control characters.)
+    if r.char != 0 && r.mods & 2 == 0 {
+        if r.units == 1 { r.char = r.text[0].to_u32() } else if r.units == 0 || dead { r.char = 0 }
+    }
+    b.push(r)
+    push_text(b, rest)
+}
+
+/// Text that has no key, as many records as it takes.
+priv fn push_text(b: Inbox, units: [u16]) needs { os.Kernel } {
+    let i: u64 = 0
+    while i < units.len() {
+        let r = Record { kind: .Text }
+        while i < units.len() && r.units < TEXT_UNITS.to_u32() {
+            // A pair stays together.
+            if units[i] >= 0xD800 && units[i] < 0xDC00 && r.units == TEXT_UNITS.to_u32() - 1 { break }
+            r.text[r.units.to_u64()] = units[i]
+            r.units += 1
+            i += 1
+        }
+        b.push(r)
+    }
+}
+
+priv fn lone_char(b: Inbox, unit: u16) needs { os.Kernel } {
+    if unit >= 0xD800 && unit < 0xDC00 { b.put(HIGH_HALF, unit.to_u64()); return }
+    let half = b.get(HIGH_HALF).to_u16()
+    b.put(HIGH_HALF, 0)
+    if unit >= 0xDC00 && unit < 0xE000 { push_text(b, [half, unit]) } else { push_text(b, [unit]) }
+}
+
+/// The keyboard goes to another window: every key that is still down counts as let go.
+priv fn release_keys(b: Inbox) needs { os.User, os.Kernel } {
+    let down: [u8; 256] = [0; 256]
+    if os.User.keyboard_state(mut down) == 0 { return }
+    let layout = os.User.keyboard_layout(0)
+    for code in 8..256u64 {
+        if down[code] & 0x80 == 0 { continue }
+        // Shift, Ctrl, Alt and Caps Lock are no keys to the app.
+        if (code >= 0x10 && code <= 0x14) || (code >= 0xA0 && code <= 0xA5) { continue }
+        let scan = os.User.map_key(code.to_u32(), 4, layout)
+        if scan == 0 { continue }
+        let r = key_record(b, .KeyUp, code, 0)
+        r.scan = scan
+        b.push(r)
+    }
+}
+
+/// `part` of being in front (`ACTIVE`: the window is; `KEYBOARD`: typing goes to it) changed. Both make focus.
+priv fn focus(b: Inbox, part: u64, on: bool) needs { os.User, os.Kernel } {
+    b.set(part, on)
+    let focused = b.is(ACTIVE) && b.is(KEYBOARD)
+    if focused == b.is(FOCUSED) { return }
+    b.set(FOCUSED, focused)
+    if focused { let _ = mods_now(b) } else { b.put(MODS, 0) }
+    b.push(Record { kind: if focused { .Focused } else { .Unfocused }, mods: b.get(MODS).to_u32() })
+}
+
+priv fn ime_on(b: Inbox) needs { os.Kernel } {
+    if b.is(IME_TOLD) { b.wake(); return }
+    b.put(IME_TOLD, 1)
+    b.push(Record { kind: .ImeOn })
+}
+
+priv fn ime_off(b: Inbox) needs { os.Kernel } {
+    b.put(IME_TOLD, 0)
+    b.push(Record { kind: .ImeOff })
+}
+
+priv const GCS_COMPSTR: u32 = 8
+priv const GCS_CURSORPOS: u32 = 0x80
+priv const GCS_RESULTSTR: u32 = 0x800
+
+/// What the input method has: the text being composed, or the finished one. `.None` if it won't say.
+priv fn ime_units(hwnd: u64, what: u32) -> Option<Vec<u16>> needs { os.User, os.Kernel } {
+    let context = os.User.ime_context(hwnd)
+    if context == 0 { return .None }
+    let none: Vec<u16> = [0]
+    let bytes = os.User.ime_text(context, what, mut none, 0)
+    let out: Vec<u16> = Vec.filled(std.num.max(bytes, 0).to_u64() / 2, 0u16)
+    if bytes > 0 { bytes = os.User.ime_text(context, what, mut out, bytes.to_u32()) }
+    let _ = os.User.ime_release(hwnd, context)
+    if bytes < 0 { .None } else { .Some(out) }
+}
+
+/// Is there a cursor in the text being composed?
+priv fn ime_has_cursor(hwnd: u64) -> bool needs { os.User, os.Kernel } {
+    let context = os.User.ime_context(hwnd)
+    if context == 0 { return false }
+    let none: Vec<u16> = [0]
+    let at = os.User.ime_text(context, GCS_CURSORPOS, mut none, 0)
+    let _ = os.User.ime_release(hwnd, context)
+    at >= 0
+}
+
+/// The text goes to the app in pieces, and then what it is.
+pub fn push_ime(b: Inbox, kind: Kind, units: [u16]) needs { os.Kernel } {
+    let i: u64 = 0
+    while i < units.len() {
+        let r = Record { kind: .ImePart }
+        while i < units.len() && r.units < TEXT_UNITS.to_u32() {
+            r.text[r.units.to_u64()] = units[i]
+            r.units += 1
+            i += 1
+        }
+        b.push(r)
+    }
+    b.push(Record { kind })
+}
+
+/// WM_IME_COMPOSITION: `what` changed. The finished text comes first: some input methods send both at once.
+priv fn composing(b: Inbox, hwnd: u64, what: u64) needs { os.User, os.Kernel } {
+    if !b.is(IME_ALLOWED) || !b.is(IME_STATE) { return }
+    if what == 0 { ime_off(b) }
+    if what & GCS_RESULTSTR.to_u64() != 0 && ime_units(hwnd, GCS_RESULTSTR) is .Some(text) {
+        b.put(IME_STATE, 1)
+        ime_off(b)
+        push_ime(b, .ImeCommit, text)
+        ime_off(b)
+    }
+    if what & GCS_COMPSTR.to_u64() != 0 && ime_units(hwnd, GCS_COMPSTR) is .Some(text) {
+        b.put(IME_STATE, 2)
+        if ime_has_cursor(hwnd) { ime_on(b); push_ime(b, .ImePreedit, text) } else { ime_off(b) }
+    }
+}
+
+/// WM_IME_ENDCOMPOSITION. The Korean input method tells only now what was typed.
+priv fn composed(b: Inbox, hwnd: u64) needs { os.User, os.Kernel } {
+    if !b.is(IME_ALLOWED) && !b.is(IME_STATE) { return }
+    if b.get(IME_STATE) == 2 && ime_units(hwnd, GCS_RESULTSTR) is .Some(text) {
+        ime_off(b)
+        push_ime(b, .ImeCommit, text)
+        ime_off(b)
+    }
+    b.put(IME_STATE, 0)
+    ime_off(b)
+}
+
+/// The windows of an input method appear at the text cursor.
+priv fn place_ime(b: Inbox, hwnd: u64) needs { os.User, os.Kernel } {
+    let (x, y) = (b.get(IME_AREA).to_i32(), b.get(IME_AREA + 1).to_i32())
+    let (w, h) = (b.get(IME_AREA + 2).to_i32(), b.get(IME_AREA + 3).to_i32())
+    let context = os.User.ime_context(hwnd)
+    if context == 0 { return }
+    let area = os.Box4 { left: x, top: y, right: x + w, bottom: y + h }
+    // CFS_POINT, CFS_EXCLUDE
+    let _ = os.User.ime_place_text(context, os.CompositionForm { style: 2, at: os.Point { x, y: y + h }, area })
+    let _ = os.User.ime_place_choices(context, os.CandidateForm { style: 0x80, at: os.Point { x, y }, area })
+    let _ = os.User.ime_release(hwnd, context)
+}
+
+// Size and place
+
+priv fn is_maximized(hwnd: u64) -> bool needs { os.User } {
+    let p = os.Placement {}
+    os.User.placement(hwnd, mut p) != 0 && p.show == 3
+}
+
+/// Replaces the proposed window rectangle at `at` by the work area of the screen it is on.
+priv fn fill_work_area(at: u64) needs { os.User, os.Kernel } {
+    let info = os.MonitorInfo {}
+    if os.User.monitor_info(os.User.monitor_from_rect(load_box(at), 0), mut info) != 0 { store_box(at, info.work) }
+}
+
+priv fn load_box(at: u64) -> os.Box4 needs { os.Kernel } {
+    os.Box4 { left: os.load_i32(at), top: os.load_i32(at + 4), right: os.load_i32(at + 8), bottom: os.load_i32(at + 12) }
+}
+
+priv fn store_box(at: u64, r: os.Box4) needs { os.Kernel } {
+    let edges = [r.left, r.top, r.right, r.bottom]
+    for i in 0..4u64 { os.store_u32(at + i * 4, edges[i].to_u32()) }
+}
+
+priv fn resized(b: Inbox, how: u64, w: u64, h: u64) needs { os.User, os.Kernel } {
+    // SIZE_MINIMIZED 1, SIZE_MAXIMIZED 2
+    b.set(MINIMIZED, how == 1)
+    b.set(MAXIMIZED, how == 2)
+    if how == 1 || w == 0 || h == 0 { b.wake(); return }
+    b.put(WIDTH, w)
+    b.put(HEIGHT, h)
+    b.wake()
+    if b.is(SHOWN) { await_frame(b) }
+}
+
+priv fn is_drawn(b: Inbox) -> bool needs { os.Kernel } { b.get(DRAWN_W) == b.get(WIDTH) && b.get(DRAWN_H) == b.get(HEIGHT) }
+
+/// Waits until a frame of the new size is on the screen. Windows shows the new edges when we return, so nothing
+/// stretches or trails behind them. Calls from the frame thread are still answered meanwhile, or both would wait.
+priv fn await_frame(b: Inbox) needs { os.User, os.Kernel } {
+    let until = os.Kernel.tick() + PATIENCE_MS
+    b.put(AWAITED, 1)
+    while !is_drawn(b) && !b.is(CLOSING) {
+        let now = os.Kernel.tick()
+        if now >= until { break }
+        // QS_SENDMESSAGE
+        if os.User.wait_messages(1, [b.get(DRAWN)], (until - now).to_u32(), 0x40, 0) == 1 {
+            let m = os.Message {}
+            // PM_NOREMOVE | PM_QS_SENDMESSAGE: runs what was sent, takes nothing.
+            let _ = os.User.peek_message(mut m, 0, 0, 0, 0x40_0000)
+        }
+    }
+    b.put(AWAITED, 0)
+}
+
+/// The window came to a screen with another scale: it keeps its size in points.
+priv fn dpi_changed(b: Inbox, hwnd: u64, dpi: u32, suggested_at: u64) needs { os.User, os.Kernel } {
+    let old = b.get(DPI).to_u32()
+    if dpi == old || dpi == 0 { return }
+    b.put(DPI, dpi.to_u64())
+    b.wake()
+    let area = os.Box4 {}
+    let _ = os.User.client_rect(hwnd, mut area)
+    let (w, h) = (area.right - area.left, area.bottom - area.top)
+    if !b.is(MAXIMIZED) { w = rescaled(w, old, dpi); h = rescaled(h, old, dpi) }
+    let suggested = load_box(suggested_at)
+    let r = os.Box4 { left: suggested.left, top: suggested.top, right: suggested.left + w, bottom: suggested.top + h }
+    if b.is(MOVING) {
+        // The mouse keeps its place along the title bar.
+        let at = os.Point {}
+        let _ = os.User.cursor_pos(mut at)
+        let along = (at.x - suggested.left).to_f64() / (suggested.right - suggested.left).to_f64()
+        let left = at.x - (along * w.to_f64()).to_i32()
+        r.left = left
+        r.right = left + w
+    }
+    r = onto_monitor(r, os.User.monitor_from_window(hwnd, 0))
+    let _ = os.User.set_window_pos(hwnd, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, os.SWP_NOZORDER | os.SWP_NOACTIVATE)
+}
+
+/// A length in pixels, at another scale.
+pub fn rescaled(n: i32, from: u32, to: u32) -> i32 { std.f64.round(n.to_f64() / (from.to_f64() / 96.0) * (to.to_f64() / 96.0)).to_i32() }
+
+/// Moves `r` pixel by pixel until most of it is on `monitor`: elsewhere the scale would change straight back.
+priv fn onto_monitor(r: os.Box4, monitor: u64) -> os.Box4 needs { os.User } {
+    let now = os.User.monitor_from_rect(r, 0)
+    if now == monitor || monitor == 0 { return r }
+    let (wrong, right) = (os.MonitorInfo {}, os.MonitorInfo {})
+    let _ = os.User.monitor_info(now, mut wrong)
+    let _ = os.User.monitor_info(monitor, mut right)
+    let (a, c) = (wrong.monitor, right.monitor)
+    let dx: i32 = if a.left == c.right { -1 } else if a.right == c.left { 1 } else { 0 }
+    let dy: i32 = if a.bottom == c.top { 1 } else if a.top == c.bottom { -1 } else { 0 }
+    if dx == 0 && dy == 0 { return r }
+    let out = r
+    for _ in 0..(c.right - c.left + c.bottom - c.top) {
+        out = os.Box4 { left: out.left + dx, top: out.top + dy, right: out.right + dx, bottom: out.bottom + dy }
+        if os.User.monitor_from_rect(out, 0) == monitor { break }
+    }
+    out
+}
+
+priv fn obey(b: Inbox, hwnd: u64, order: u64, arg: u64) needs { os.User, os.Kernel } {
+    match order {
+        DO_SHOW => {
+            // SW_SHOW, or SW_SHOWNOACTIVATE for a window that must not take the keyboard
+            let _ = os.User.show_window(hwnd, if b.is(ACTIVATES) { 5 } else { 4 })
+            b.put(SHOWN, 1)
+        }
+        DO_CURSOR => { b.put(CURSOR, arg); let _ = os.User.set_cursor(arg) }
+        DO_MINIMIZE => { let _ = os.User.show_window(hwnd, 6) }
+        DO_MAXIMIZE => { let _ = os.User.show_window(hwnd, 3) }
+        DO_RESTORE => { let _ = os.User.show_window(hwnd, 9) }
+        DO_DRAG => drag(b, hwnd, arg)
+        DO_IME => {
+            b.put(IME_ALLOWED, arg)
+            // IACE_DEFAULT, IACE_CHILDREN
+            let _ = os.User.ime_associate(hwnd, 0, if arg != 0 { 0x10 } else { 1 })
+        }
+        DO_IME_PLACE => place_ime(b, hwnd)
+        DO_DESTROY => { let _ = os.User.destroy_window(hwnd) }
+        _ => {}
+    }
+}
+
+/// Hands the mouse to Windows as if it had pressed the title bar or an edge. Windows moves or sizes the window until
+/// the button is released, with snapping and everything else it does.
+priv fn drag(b: Inbox, hwnd: u64, part: u64) needs { os.User, os.Kernel } {
+    // Too late if the button is up again: Windows' loop would hold on to a mouse that nobody presses.
+    if b.is(DRAGGING) || !(key_is_down(1) || b.is(TOUCH)) { return }
+    b.put(DRAGGING, 1)
+    let at = os.Point {}
+    let _ = os.User.cursor_pos(mut at)
+    let _ = os.User.release_capture()
+    let _ = os.User.post_message(hwnd, 0xA1, part, ((at.y.to_u64() & 0xFFFF) << 16 | (at.x.to_u64() & 0xFFFF)).to_i64())
+}

@@ -1,0 +1,322 @@
+/// Storage: the Cleanup page. What can be cleaned, cleaning it with one click and a second one to be sure, and
+/// Windows' Storage Sense. Port of src/storui/cleanup.rs.
+///
+/// From 1100 points on the items are on the left (about 60 %) and the summary with Storage Sense in a column on the
+/// right, which scrolls if the window is low; below that everything is one scrolling column. All work on the disk
+/// happens on `StorHub`'s threads: this page shows what they say and starts things.
+///
+/// Test hooks, for what is shown only (they never arm or run anything): GLASSBOX_CLEANUP_SELECT=<id>,
+/// GLASSBOX_CLEANUP_EXPAND=<id,id…>.
+namespace storui.cleanup
+
+priv const CONFIRM_SECS: f32 = 4.0
+/// How long a change of Storage Sense may take to show up in the hub before the page stops predicting it.
+priv const SENSE_WAIT: f32 = 2.5
+/// Storage Sense is read right after the page opens; "not available" is only believed after this.
+priv const SENSE_LOAD: f64 = 2.0
+/// What "Clean safe items" is called among the things that ask twice.
+priv const ALL: str = "\u{1}all"
+priv const WIDE: f32 = 1100.0
+priv const GAP: f32 = 12.0
+priv const PAD: f32 = 18.0
+priv const HERO_H: f32 = 246.0
+/// The summary grows (a bigger ring, more rows below it) when the right column has room to spare.
+priv const HERO_MAX: f32 = 340.0
+/// About how high the Storage Sense card is: the summary's height must not depend on that card's animation.
+priv const SENSE_EST: f32 = 404.0
+/// Time between frames while something shimmers or turns.
+priv const FRAME: f64 = 0.033
+priv const SECTIONS: [storage.Safety; 3] = [.Safe, .Review, .System]
+priv const GOOD: gui.Color = gui.rgb(150, 235, 170)
+priv const BAD: gui.Color = gui.rgb(255, 176, 168)
+
+/// What a click to confirm stands for: bytes that go, and how many of them are in the Recycle Bin.
+@derive(Copy, Eq, Show)
+priv struct Stake { bytes: u64, bin: u64 }
+
+/// A click that waits for a second one: an item's id or `ALL`, when it was, and what its label said. It is
+/// forgotten as soon as that changes.
+priv struct Armed { key: str, at: f64, was: Stake }
+
+/// A change of Storage Sense on its way: what is wanted, what was before, and when it was sent.
+priv struct Change { want: storage.StorageSense, base: storage.StorageSense, at: f64 }
+
+pub struct State {
+    priv confirm: Option<Armed> = .None
+    priv expanded: Vec<str> = []
+    /// The item chosen with a click or the keyboard.
+    priv selected: Option<str> = .None
+    /// Scroll to it (after a key).
+    priv scroll_sel: bool = false
+    /// Items that "Clean safe items" started and that still run.
+    priv batch: Vec<str> = []
+    /// The order of the rows, largest first. It stays as it is after a scan, so rows don't jump while they are cleaned.
+    priv order: Vec<str> = []
+    priv order_for: Option<os.Instant> = .None
+    priv sense_pending: Option<Change> = .None
+    /// The change to send after that one.
+    priv sense_queued: Option<storage.StorageSense> = .None
+    priv seen: bool = false
+    /// Heights of what is in the cards, from the last frame.
+    priv list_h: f32 = 0.0
+    priv sense_h: f32 = 0.0
+    /// Where the list was in the last frame: rows aren't sorted again while the pointer is over it.
+    priv list_rect: Option<gui.Rect> = .None
+
+    // Lists and text that are made again in every frame, in the same memory.
+    priv nav: Vec<u64> = []
+    priv ranks: Vec<u64> = []
+    priv slots: Vec<Slot> = []
+    priv segs: Vec<Seg> = []
+    priv looks: Vec<Look> = []
+    priv line: str = ""
+    priv centered: gui.Job = gui.Job {}
+}
+
+pub fn State.new() -> State needs { os.Host } {
+    let st = State {}
+    if hook("GLASSBOX_CLEANUP_SELECT") is .Some(v) { st.selected = .Some(v.clone()) }
+    if hook("GLASSBOX_CLEANUP_EXPAND") is .Some(v) { for id in v.split(",") { st.expanded.push(id.trim().clone()) } }
+    st
+}
+
+priv fn hook(name: str) -> Option<str> needs { os.Host } {
+    let v = (os.env(name) ?? "").trim().clone()
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Takes `id` out of `ids`. False if it wasn't there.
+priv fn drop_id(mut ids: Vec<str>, id: str) -> bool {
+    let n = ids.len()
+    ids.retain { x => x != id }
+    ids.len() < n
+}
+
+priv fn toggle(mut ids: Vec<str>, id: str) { if !drop_id(mut ids, id) { ids.push(id.clone()) } }
+
+priv fn item_of(c: storage.CleanupState, id: str) -> Option<u64> {
+    for i in 0..c.items.len() { if c.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Nanoseconds since `at`.
+priv fn since(ui: gui.Ui, at: f64) -> u64 { (std.f64.round(ui.time * 1.0e9) - std.f64.round(at * 1.0e9)).to_u64() }
+/// The same in seconds, to the last bit as `Duration::as_secs_f32`.
+priv fn secs_since(ui: gui.Ui, at: f64) -> f32 {
+    let ns = since(ui, at)
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1.0e9
+}
+
+/// Bytes of the items that `counts` picks.
+priv fn total(c: storage.CleanupState, counts: storage.CleanItem -> bool) -> u64 {
+    let n: u64 = 0
+    for i in c.items { if counts(i) { n = n.saturating_add(i.size ?? 0) } }
+    n
+}
+
+/// Something is being measured, or nothing ever was.
+priv fn scanning(c: storage.CleanupState) -> bool { c.scanning || c.updated is .None }
+
+/// Brings what is remembered in line with the items as they are now.
+priv fn refresh(mut st: State, mut ui: gui.Ui, c: storage.CleanupState, admin: bool) {
+    if !st.seen {
+        st.seen = true
+        ui.request_repaint_after(SENSE_LOAD + 0.05)
+    }
+    let keep = true
+    if st.confirm is .Some(a) {
+        let left = CONFIRM_SECS - secs_since(ui, a.at)
+        // A size changed under the label (such as the Recycle Bin's, which is measured again after Space put something
+        // in it): the next click must ask again with the new numbers, never confirm the old ones.
+        keep = !(left <= 0.0) && stake(c, a.key, admin) == .Some(a.was)
+        if keep { ui.request_repaint_after((left + 0.05).to_f64()) }
+    }
+    if !keep { st.confirm = .None }
+    // `run_cleanup` marks items busy at once, so what isn't busy any more is done.
+    st.batch.retain { id => c.items.any { i => i.id == id && i.busy } }
+    if c.items.len() > 0 {
+        st.expanded.retain { id => item_of(c, id) is .Some(_) }
+        let gone = if st.selected is .Some(s) { item_of(c, s) is .None } else { false }
+        if gone { st.selected = .None }
+    }
+    update_looks(mut st.looks, c.items)
+}
+
+// ------------------------------------------------------------------ asking twice
+
+/// What a deliberate click on something that asks twice does.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// It hasn't been clicked, or too long ago: ask.
+    Arm
+    /// It was clicked just now: this click doesn't count, and doesn't start the time again.
+    Wait
+    /// Do it.
+    Go
+}
+
+/// A click confirms only this long after the first one, so that a double click (the user's own double-click time,
+/// 0.45 to 1 s) never does both at once.
+priv fn confirm_min() -> f64 needs { desk.Pc } { std.f32.clamp(desk.Pc.double_click_secs(), 0.45, 1.0).to_f64() }
+
+/// `armed`: seconds since the first click, if it still counts.
+priv fn confirm_step(armed: Option<f64>, least: f64) -> Step {
+    match armed { .None => .Arm, .Some(age) if age < least => .Wait, .Some(_) => .Go }
+}
+
+/// Seconds since the first click on `key`, while it counts.
+priv fn armed_for(st: State, ui: gui.Ui, key: str) -> Option<f64> {
+    if st.confirm is .Some(a) && a.key == key && secs_since(ui, a.at) < CONFIRM_SECS { .Some(since(ui, a.at).to_f64() / 1.0e9) } else { .None }
+}
+
+priv fn confirming(st: State, ui: gui.Ui, key: str) -> bool { armed_for(st, ui, key) is .Some(_) }
+
+/// A `deliberate` click on `key`: asks (about `now`, which its label shows), is ignored because it came too soon, or
+/// returns true: do it.
+priv fn confirm_click(mut st: State, ui: gui.Ui, key: str, now: Option<Stake>) -> bool needs { desk.Pc } {
+    match confirm_step(armed_for(st, ui, key), confirm_min()) {
+        .Arm => {
+            st.confirm = if now is .Some(was) { .Some(Armed { key: key.clone(), at: ui.time, was }) } else { .None }
+            false
+        }
+        .Wait => false
+        .Go => {
+            st.confirm = .None
+            true
+        }
+    }
+}
+
+/// A click that may ask or confirm: one with the mouse, or a fresh Space or Enter. The other clicks of a double or
+/// triple click never count (each release is one to egui), nor does a key that is held down.
+priv fn deliberate(ui: gui.Ui, resp: gui.Response) -> bool {
+    if !resp.clicked { return false }
+    if resp.clicked_by_mouse { return !(resp.double_clicked || resp.triple_clicked) }
+    for e in ui.events { if e is .Key { key: .Space | .Enter, pressed: true, repeat: true, .. } { return false } }
+    true
+}
+
+/// "Clean safe items" would clean this.
+priv fn is_target(i: storage.CleanItem, admin: bool) -> bool {
+    i.safety is .Safe && destructive(i.action) && (i.size ?? 0) > 0 && !i.busy && !(i.needs_admin && !admin)
+}
+
+priv fn in_bin(i: storage.CleanItem) -> u64 { if i.action is .EmptyRecycleBin { i.size ?? 0 } else { 0 } }
+
+/// What confirming `key` would delete now. None when that can't be: there is nothing, or a size isn't known.
+priv fn stake(c: storage.CleanupState, key: str, admin: bool) -> Option<Stake> {
+    if key == ALL {
+        if stale(c) || !c.items.any({ i => is_target(i, admin) }) { return .None }
+        let s = Stake { bytes: 0, bin: 0 }
+        for i in c.items {
+            if !is_target(i, admin) { continue }
+            s.bytes = s.bytes.saturating_add(i.size ?? 0)
+            s.bin = s.bin.saturating_add(in_bin(i))
+        }
+        return .Some(s)
+    }
+    let .Some(k) = item_of(c, key) else { return .None }
+    let bytes = c.items[k].size ?? 0
+    if bytes > 0 { .Some(Stake { bytes, bin: in_bin(c.items[k]) }) } else { .None }
+}
+
+/// The size of something safe isn't known now: it is being measured, or the Recycle Bin is measured again after Space
+/// moved something into it. "Clean safe items" waits, so that it asks about what will really go.
+priv fn stale(c: storage.CleanupState) -> bool { c.items.any { i => i.safety is .Safe && destructive(i.action) && i.size is .None } }
+
+// ------------------------------------------------------------------ the toolbar
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let c = v.cleanup
+    let bw: f32 = 104.0
+    let button = gui.rect_at(gui.pos2(rect.right() - bw, rect.top() + 2.0), bw, rect.height() - 4.0)
+    let pending = scanning(c)
+    if pending { pill_off(mut ui, button, "Scanning…", true) } else if glass.pill_button(mut ui, gui.id("cl-rescan"), button, "Rescan", .Glass, false).clicked {
+        st.confirm = .None
+        desk.Stor.scan_cleanup()
+    }
+    let n = c.items.len()
+    st.line.clear()
+    if pending {
+        if n == 0 { st.line.push("Looking for things to clean…") } else {
+            let measured: u64 = 0
+            for i in c.items { if i.size is .Some(_) { measured += 1 } }
+            st.line.push("Measuring ")
+            st.line.push("$measured of $n")
+            st.line.push(" items…")
+        }
+    } else if n == 0 { st.line.push("Nothing to clean up") } else {
+        st.line.push("$n item${util.s(n)} · ")
+        st.line.push(fmt.bytes(total(c) { _ => true }))
+        st.line.push(" found")
+    }
+    let avail = button.left() - 14.0 - rect.left()
+    if avail > 60.0 {
+        let g = glass.elided(mut ui, st.line, avail, gui.font(12.5), glass.text2())
+        ui.galley(gui.pos2(button.left() - 14.0 - g.size().x, rect.center().y - g.size().y / 2.0), g)
+    }
+}
+
+// ------------------------------------------------------------------ the page
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let c = v.cleanup
+    refresh(mut st, mut ui, c, cx.is_admin)
+    sort_items(mut st, ui, c)
+    let nav = std.mem.take(mut st.nav)
+    keys(ui, mut st, c, nav)
+
+    if rect.width() >= WIDE {
+        let right_w = std.f32.clamp(rect.width() * 0.4, 430.0, 540.0)
+        let list = gui.rect(rect.min, gui.pos2(rect.right() - right_w - GAP, rect.bottom()))
+        let column = gui.rect(gui.pos2(list.right() + GAP, rect.top()), rect.max)
+        list_panel(mut ui, list, mut st, c, nav, mut cx)
+        ui.begin_scope(column)
+        ui.begin_scroll(ui.id().with("cl-col"))
+        ui.spacing = gui.vec2(0.0, 0.0)
+        let w = ui.available_width()
+        let hero_h = std.f32.clamp(column.height() - GAP - SENSE_EST, HERO_H, HERO_MAX)
+        let (r, _) = ui.allocate(w, hero_h, .Hover)
+        hero(mut ui, r, mut st, c, cx.is_admin)
+        ui.add_space(GAP)
+        sense_card(mut ui, w, std.f32.max(column.height() - hero_h - GAP, 0.0), mut st, c)
+    } else {
+        ui.begin_scope(rect)
+        ui.begin_scroll(ui.id().with("cl-one"))
+        ui.spacing = gui.vec2(0.0, 0.0)
+        let w = ui.available_width()
+        let (r, _) = ui.allocate(w, HERO_H, .Hover)
+        hero(mut ui, r, mut st, c, cx.is_admin)
+        ui.add_space(GAP)
+        list_card(mut ui, w, mut st, c, nav, mut cx)
+        ui.add_space(GAP)
+        sense_card(mut ui, w, 0.0, mut st, c)
+    }
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.nav = move nav
+}
+
+/// Arrows choose an item, Enter opens it, Escape takes back the last step.
+priv fn keys(ui: gui.Ui, mut st: State, c: storage.CleanupState, nav: [u64]) {
+    if ui.wants_keyboard() { return }
+    let (up, down) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown))
+    if (up || down) && nav.len() > 0 {
+        let at: Option<u64> = .None
+        if st.selected is .Some(s) { for k in 0..nav.len() { if at is .None && c.items[nav[k]].id == s { at = .Some(k) } } }
+        let last = nav.len() - 1
+        let next = match at {
+            .None => if up { last } else { 0 }
+            .Some(k) => if up { k.saturating_sub(1) } else { std.num.min(k + 1, last) }
+        }
+        st.selected = .Some(c.items[nav[next]].id.clone())
+        st.scroll_sel = true
+    }
+    if ui.key_pressed(.Enter) && st.selected is .Some(s) { toggle(mut st.expanded, s) }
+    if ui.key_pressed(.Escape) {
+        if st.confirm is .Some(_) { st.confirm = .None } else {
+            let closed = if st.selected is .Some(s) { drop_id(mut st.expanded, s) } else { true }
+            if !closed { st.selected = .None }
+        }
+    }
+}

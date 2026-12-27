@@ -1,0 +1,307 @@
+/// Storage Sense, Windows' own automatic cleanup: its switch and its settings. Port of the Storage Sense card in
+/// src/storui/cleanup.rs.
+namespace storui.cleanup
+
+priv const SB_TOP: f32 = 10.0
+priv const SB_GROUP: f32 = 58.0
+priv const SB_TOGGLE: f32 = 44.0
+priv const SB_H: f32 = SB_TOP + SB_GROUP + SB_TOGGLE + SB_GROUP * 2.0 + 46.0
+
+priv const CADENCES: [u32; 4] = [1, 7, 30, 0]
+priv const CADENCE_NAMES: [str; 4] = ["Every day", "Every week", "Every month", "When space is low"]
+priv const CADENCE_SHORT: [str; 4] = ["Daily", "Weekly", "Monthly", "Low space"]
+priv const DAYS: [u32; 5] = [0, 1, 14, 30, 60]
+priv const DAY_NAMES: [str; 5] = ["Never", "1 day", "14 days", "30 days", "60 days"]
+priv const DAY_SHORT: [str; 5] = ["Never", "1 d", "14 d", "30 d", "60 d"]
+priv const AGES: [str; 3] = ["Recycle Bin: delete files older than", "Downloads: delete files not opened for", "OneDrive: make unused files online-only after"]
+
+priv const FEATURES: [(Sign, str); 4] = [
+    (.Clock, "Deletes temporary files apps aren't using")
+    (.Bin, "Empties files that sat in the Recycle Bin for a while")
+    (.Download, "Can clean up Downloads you haven't opened")
+    (.Cloud, "Can make unused OneDrive files online-only")
+]
+
+/// The settings to show when they aren't `live`: a change that is still being written.
+priv fn State.sense_shown(mut st: State, mut ui: gui.Ui, live: storage.StorageSense) -> Option<storage.StorageSense> needs { desk.Stor } {
+    let left: f32 = 0.0
+    if st.sense_pending is .Some(p) { if live == p.base { left = SENSE_WAIT - secs_since(ui, p.at) } } else { return .None }
+    if left > 0.0 {
+        ui.request_repaint_after((left + 0.05).to_f64())
+        if st.sense_queued is .Some(q) { return .Some(q.clone()) }
+        return if st.sense_pending is .Some(p) { .Some(p.want.clone()) } else { .None }
+    }
+    st.sense_pending = .None
+    let .Some(q) = std.mem.take(mut st.sense_queued) else { return .None }
+    if q == live { return .None }
+    desk.Stor.set_sense(q)
+    st.sense_pending = .Some(Change { want: q.clone(), base: live.clone(), at: ui.time })
+    ui.request_repaint_after((SENSE_WAIT + 0.05).to_f64())
+    .Some(move q)
+}
+
+/// Changes are written one at a time, so that a quick second click can't overtake the first.
+priv fn State.send_sense(mut st: State, mut ui: gui.Ui, move new: storage.StorageSense, live: storage.StorageSense) needs { desk.Stor } {
+    if st.sense_pending is .Some(_) { st.sense_queued = .Some(move new) } else {
+        desk.Stor.set_sense(new)
+        st.sense_pending = .Some(Change { want: move new, base: live.clone(), at: ui.time })
+    }
+    ui.request_repaint()
+}
+
+priv fn sense_card(mut ui: gui.Ui, w: f32, min_h: f32, mut st: State, c: storage.CleanupState) needs { os.Host, desk.All } {
+    let guess = st.sense_shown(mut ui, c.sense)
+    let (r, _) = ui.allocate(w, std.f32.max(std.f32.max(st.sense_h, min_h), 150.0), .Hover)
+    let (used, change) = if guess is .Some(s) { sense_inside(mut ui, r, s, c.sense_loaded) } else { sense_inside(mut ui, r, c.sense, c.sense_loaded) }
+    if change is .Some(new) { st.send_sense(mut ui, new.clone(), c.sense) }
+
+    // The way to Windows' own page is always there, at the bottom.
+    let inner = r.shrink2(PAD, 16.0)
+    let fy = r.bottom() - 16.0 - 24.0
+    ui.segment(gui.pos2(inner.left(), fy - 9.0), gui.pos2(inner.right(), fy - 9.0), gui.stroke(1.0, glass.white(16)))
+    if link(mut ui, gui.pos2(inner.left(), fy + 12.0), "Open Storage Sense settings") { desk.Pc.storage_settings() }
+    let need = 16.0 + used + 64.0
+    if std.f32.abs(need - st.sense_h) > 0.5 {
+        st.sense_h = need
+        ui.request_repaint()
+    }
+}
+
+/// The card with everything but its last line: how high that is, and what the user changed.
+priv fn sense_inside(mut ui: gui.Ui, r: gui.Rect, s: storage.StorageSense, loaded: bool) -> (f32, Option<storage.StorageSense>) {
+    let lit = ui.animate_bool(gui.id("cl-ss-lit"), usable(s) && s.enabled, 0.3)
+    if lit > 0.01 { glass.card_lit(mut ui, r, netui.widgets.RADIUS, glass.GREEN, 0.16 * lit, gui.pos2(r.left() + PAD + 18.0, r.top() + 34.0)) } else { netui.widgets.panel(mut ui, r) }
+    let inner = r.shrink2(PAD, 16.0)
+    let top = begin_measured(mut ui, inner)
+    let change = sense_content(mut ui, inner.width(), s, loaded)
+    (end_measured(mut ui, top), move change)
+}
+
+priv fn usable(s: storage.StorageSense) -> bool { s.available && s.error is .None }
+
+priv fn cadence_text(days: u32) -> str {
+    match days { 0 => "runs when space is low", 1 => "runs every day", 7 => "runs every week", 30 => "runs every month", n => "runs every $n days" }
+}
+
+/// Title, notes and settings. Returns the settings the user asks for, if something was changed.
+priv fn sense_content(mut ui: gui.Ui, w: f32, s: storage.StorageSense, loaded: bool) -> Option<storage.StorageSense> {
+    let out = sense_title(mut ui, w, s, loaded)
+    if !loaded {
+        ui.add_space(16.0)
+        let (r, _) = ui.allocate(w, 40.0, .Hover)
+        shimmer(mut ui, gui.rect_at(r.min, w * 0.7, 11.0), 5.5)
+        shimmer(mut ui, gui.rect_at(r.min.add(0.0, 20.0), w * 0.45, 11.0), 5.5)
+        return move out
+    }
+    if !usable(s) {
+        ui.add_space(14.0)
+        if s.error is .Some(e) { banner(mut ui, w, "Storage Sense settings are unavailable", e, glass.ORANGE, .Report) } else {
+            banner(mut ui, w, "Storage Sense isn't available", "This edition of Windows or this account doesn't offer Storage Sense. You can still free up space with the items on this page.", glass.ORANGE, .Report)
+        }
+        return move out
+    }
+    if s.managed {
+        ui.add_space(14.0)
+        banner(mut ui, w, "Managed by your organization", "Your administrator sets Storage Sense on this PC, so these settings are read-only.", glass.BLUE, .Lock)
+    }
+    let open = smooth(ui.animate_bool(gui.id("cl-ss-open"), s.enabled, 0.26))
+    if open > 0.001 {
+        let (block, _) = ui.allocate(w, SB_H * open, .Hover)
+        begin_part(mut ui, block)
+        fold(mut ui, block, open)
+        if s.managed { ui.disable() }
+        let changed = sense_settings(mut ui, gui.rect_at(block.min, w, SB_H), s)
+        let _ = ui.end_scope()
+        if changed is .Some(_) { out = move changed }
+    }
+    if open < 0.999 {
+        let on = sense_off(mut ui, w, s, 1.0 - open)
+        if on is .Some(_) { out = move on }
+    }
+    out
+}
+
+/// A part that is `open` 0..1 is cut off at the end of `block` and fades.
+priv fn fold(mut ui: gui.Ui, block: gui.Rect, open: f32) {
+    if !(open < 0.999) { return }
+    ui.clip = block.expand2(10.0, 0.0).intersect(ui.clip)
+    ui.multiply_opacity(open)
+}
+
+/// Tile, title, what it does now, and the switch.
+priv fn sense_title(mut ui: gui.Ui, w: f32, s: storage.StorageSense, loaded: bool) -> Option<storage.StorageSense> {
+    let (r, _) = ui.allocate(w, 44.0, .Hover)
+    let tile_r = gui.rect_at(r.min.add(0.0, 4.0), 36.0, 36.0)
+    tile(mut ui, tile_r, .Sparkle, glass.GREEN)
+    let sw = gui.rect_at(gui.pos2(r.right() - 51.0, tile_r.center().y - 15.5), 51.0, 31.0)
+    let tx = tile_r.right() + 12.0
+    let tw = std.f32.max(sw.left() - 12.0 - tx, 40.0)
+    let g = glass.elided(mut ui, "Storage Sense", tw, gui.font_sb(15.5), glass.TEXT)
+    ui.galley(gui.pos2(tx, tile_r.top() - 1.0), g)
+    let on = usable(s) && s.enabled
+    let at = gui.pos2(tx, tile_r.top() + 20.0)
+    if loaded && on {
+        let g = glass.elided(mut ui, "On · ${cadence_text(s.cadence_days)}", tw, gui.font(12.0), GOOD)
+        ui.galley(at, g)
+    } else {
+        let g = glass.elided(mut ui, if !loaded { "Reading settings…" } else if usable(s) { "Off" } else { "Not available" }, tw, gui.font(12.0), glass.text3())
+        ui.galley(at, g)
+    }
+    begin_part(mut ui, r)
+    if !usable(s) || s.managed { ui.disable() }
+    let flipped = switch(mut ui, gui.id("cl-ss-on"), sw, on)
+    let _ = ui.end_scope()
+    if flipped { .Some(storage.StorageSense { enabled: !s.enabled, ..s.clone() }) } else { .None }
+}
+
+/// What Storage Sense would do, and a button to turn it on, while it is off. `k` folds it up.
+priv fn sense_off(mut ui: gui.Ui, w: f32, s: storage.StorageSense, k: f32) -> Option<storage.StorageSense> {
+    let intro = glass.wrapped(mut ui, "When it's on, Windows frees up space for you automatically:", w, gui.font(12.5), glass.text2(), 3)
+    let ih = intro.size().y
+    let button = !s.managed
+    let full_h = 14.0 + ih + 10.0 + FEATURES.len().to_f32() * 26.0 + (if button { 14.0 + 32.0 } else { 0.0 })
+    let (block, _) = ui.allocate(w, full_h * k, .Hover)
+    begin_part(mut ui, block)
+    fold(mut ui, block, k)
+    let y = block.top() + 14.0
+    ui.galley(gui.pos2(block.left(), y), intro)
+    y += ih + 10.0
+    for f in FEATURES {
+        let cy = y + 13.0
+        draw_sign(mut ui, gui.pos2(block.left() + 9.0, cy), 15.0, f.0, glass.rgba(glass.lerp_color(glass.GREEN, gui.WHITE, 0.45), 230))
+        let g = glass.elided(mut ui, f.1, w - 28.0, gui.font(12.5), glass.TEXT)
+        ui.galley(gui.pos2(block.left() + 28.0, cy - g.size().y / 2.0), g)
+        y += 26.0
+    }
+    let clicked = false
+    if button {
+        let br = gui.rect_at(gui.pos2(block.left(), y + 14.0), std.f32.min(w, 230.0), 32.0)
+        if k > 0.98 { clicked = glass.pill_button(mut ui, gui.id("cl-ss-turn-on"), br, "Turn on Storage Sense", .Accent, true).clicked } else {
+            glass.capsule(mut ui, br, 0.0, .Some((glass.BLUE, 0.62)))
+            let _ = ui.text(br.center(), .Center, "Turn on Storage Sense", gui.font_sb(13.0), glass.TEXT)
+        }
+    }
+    let _ = ui.end_scope()
+    if clicked { .Some(storage.StorageSense { enabled: true, ..s.clone() }) } else { .None }
+}
+
+/// The words fit into equal parts of `w`.
+priv fn fits(mut ui: gui.Ui, w: f32, names: [str]) -> bool {
+    let widest: f32 = 0.0
+    for n in names { widest = std.f32.max(widest, text_w(mut ui, n, gui.font_sb(12.5))) }
+    widest + 16.0 <= w / std.num.max(names.len(), 1).to_f32()
+}
+
+/// Which of `vals` is closest to `v`; the first one if there are several.
+priv fn nearest(vals: [u32], v: u32) -> u64 {
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..vals.len() {
+        let away = (if vals[i] > v { vals[i] - v } else { v - vals[i] }).to_u64()
+        if away < least { least = away; best = i }
+    }
+    best
+}
+
+priv fn caption(mut ui: gui.Ui, at: gui.Pos2, w: f32, text: str) {
+    let g = glass.elided(mut ui, text, w, gui.font(12.5), glass.text2())
+    ui.galley(at, g)
+}
+
+priv fn sense_settings(mut ui: gui.Ui, r: gui.Rect, s: storage.StorageSense) -> Option<storage.StorageSense> {
+    let w = r.width()
+    let x = r.left()
+    let y = r.top() + SB_TOP
+    let out: Option<storage.StorageSense> = .None
+
+    caption(mut ui, gui.pos2(x, y), w, "Run Storage Sense")
+    let i = nearest(CADENCES, s.cadence_days)
+    let names = if fits(mut ui, w, CADENCE_NAMES) { CADENCE_NAMES } else { CADENCE_SHORT }
+    if glass.segmented(mut ui, gui.id("cl-ss-cadence"), gui.rect_at(gui.pos2(x, y + 19.0), w, 28.0), names, mut i) {
+        out = .Some(storage.StorageSense { cadence_days: CADENCES[i], ..s.clone() })
+    }
+    y += SB_GROUP
+
+    let mid = gui.rect_at(gui.pos2(x, y), w, 32.0).center().y
+    let sw = gui.rect_at(gui.pos2(x + w - 44.0, mid - 13.0), 44.0, 26.0)
+    let g = glass.elided(mut ui, "Delete temporary files apps aren't using", sw.left() - 12.0 - x, gui.font(13.0), glass.TEXT)
+    ui.galley(gui.pos2(x, mid - g.size().y / 2.0), g)
+    if switch(mut ui, gui.id("cl-ss-temp"), sw, s.delete_temp_files) { out = .Some(storage.StorageSense { delete_temp_files: !s.delete_temp_files, ..s.clone() }) }
+    y += SB_TOGGLE
+
+    let names = if fits(mut ui, w, DAY_NAMES) { DAY_NAMES } else { DAY_SHORT }
+    let now = [s.recycle_bin_days, s.downloads_days, s.cloud_days]
+    for k in 0..3u64 {
+        caption(mut ui, gui.pos2(x, y), w, AGES[k])
+        let i = nearest(DAYS, now[k])
+        if glass.segmented(mut ui, gui.id("cl-ss-days").with_n(k), gui.rect_at(gui.pos2(x, y + 19.0), w, 28.0), names, mut i) {
+            let n = s.clone()
+            match k { 0 => { n.recycle_bin_days = DAYS[i] }, 1 => { n.downloads_days = DAYS[i] }, _ => { n.cloud_days = DAYS[i] } }
+            out = .Some(move n)
+        }
+        y += SB_GROUP
+    }
+    out
+}
+
+/// A tinted note with a sign, a title and an explanation. It takes the height it needs.
+priv fn banner(mut ui: gui.Ui, w: f32, title: str, detail: str, accent: gui.Color, sign: Sign) {
+    let text = glass.wrapped(mut ui, detail, w - 54.0, gui.font(11.5), glass.text2(), 4)
+    let (r, _) = ui.allocate(w, 12.0 + 18.0 + text.size().y + 12.0, .Hover)
+    glass.material(mut ui, r, 14.0, glass.Mat {
+        fill: (14, 6), tint: .Some((accent, 0.10)), edge_tint: .Some((accent, 0.35)), band: 6.0, band_strength: 0.8, rim: 0.85, shadow: .None, spot: 14
+    })
+    let c = gui.pos2(r.left() + 22.0, r.top() + 21.0)
+    glass.glow(mut ui, gui.rect_around(c, 18.0, 18.0), 9.0, glass.rgba(accent, 50), 12.0)
+    draw_sign(mut ui, c, 17.0, sign, glass.lerp_color(accent, gui.WHITE, 0.45))
+    let g = glass.elided(mut ui, title, w - 54.0, gui.font_sb(12.5), glass.TEXT)
+    ui.galley(gui.pos2(r.left() + 42.0, r.top() + 12.0), g)
+    ui.galley(gui.pos2(r.left() + 42.0, r.top() + 31.0), text)
+}
+
+/// Blue text with a small arrow that says "opens elsewhere". It is underlined under the pointer.
+priv fn link(mut ui: gui.Ui, left_center: gui.Pos2, label: str) -> bool {
+    // The words keep their colour under the pointer: it is laid out with them, in Rust too.
+    let g = ui.line_of(label, gui.font_sb(12.5), netui.widgets.LINK)
+    let size = g.size()
+    let r = gui.rect_at(gui.pos2(left_center.x, left_center.y - size.y / 2.0), size.x + 16.0, size.y)
+    let resp = ui.interact(r.expand2(4.0, 3.0), gui.id("cl-ss-link"), .Click)
+    ui.galley(r.min, g)
+    let color = if resp.hovered { gui.rgb(160, 210, 255) } else { netui.widgets.LINK }
+    let a = gui.pos2(r.left() + size.x + 9.0, r.center().y)
+    let ink = gui.stroke(1.4, color)
+    ui.segment(a.add(-3.0, 3.0), a.add(3.0, -3.0), ink)
+    ui.line([a.add(-1.5, -3.0), a.add(3.0, -3.0), a.add(3.0, 1.5)], ink)
+    if resp.hovered {
+        ui.segment(gui.pos2(r.left(), r.bottom() + 1.0), gui.pos2(r.left() + size.x, r.bottom() + 1.0), gui.stroke(1.0, color))
+        ui.set_cursor(.PointingHand)
+    }
+    resp.clicked
+}
+
+/// iOS's switch: a track that fills with green and glows when it is on, and a white knob that springs across and
+/// stretches while it is pressed. True if it is clicked.
+priv fn switch(mut ui: gui.Ui, id: gui.Id, r: gui.Rect, on: bool) -> bool {
+    let resp = ui.interact(r.expand(3.0), id, .Click)
+    let (t, _) = glass.spring(mut ui, id.with("t"), if on { 1.0 } else { 0.0 })
+    let (press, _) = glass.spring(mut ui, id.with("press"), if resp.down { 1.0 } else { 0.0 })
+    let rad = r.height() / 2.0
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    let green = glass.GREEN
+    if k > 0.01 { glass.glow(mut ui, r, rad, glass.rgba(green, (100.0 * k).to_u8()), 16.0) }
+    glass.gradient_rrect(mut ui, r, rad, gui.black(70), gui.black(36))
+    glass.gradient_rrect(mut ui, r, rad, glass.white(22), glass.white(10))
+    if k > 0.01 { glass.gradient_rrect(mut ui, r, rad, glass.rgba(glass.lerp_color(green, gui.WHITE, 0.18), (255.0 * k).to_u8()), glass.rgba(green, (232.0 * k).to_u8())) }
+    glass.lens_band(mut ui, r, rad, 5.0, 0.8 + 0.4 * k, .Some((green, 0.4 * k)))
+    glass.rim_tinted(mut ui, r, rad, 0.9, if k > 0.01 { .Some((green, 0.45 * k)) } else { .None })
+    let d = r.height() - 4.0
+    let kw = d + 7.0 * std.f32.clamp(press, 0.0, 1.2)
+    let travel = r.width() - 4.0 - kw
+    let kx = std.f32.clamp(r.left() + 2.0 + travel * t, r.left() + 1.0, r.right() - 1.0 - kw)
+    let knob = gui.rect_at(gui.pos2(kx, r.top() + 2.0), kw, d)
+    glass.shadow(mut ui, knob, d / 2.0, 8, 2, 80)
+    glass.gradient_rrect(mut ui, knob, d / 2.0, gui.WHITE, gui.rgb(230, 230, 236))
+    glass.rim(mut ui, knob, d / 2.0, 0.45)
+    if resp.hovered && ui.is_enabled() { ui.set_cursor(.PointingHand) }
+    resp.clicked
+}

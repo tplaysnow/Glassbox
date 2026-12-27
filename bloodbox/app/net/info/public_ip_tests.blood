@@ -1,0 +1,36 @@
+namespace net.info
+
+fn answer(s: str) -> Option<str> {
+    let b: Vec<u8> = []
+    b.push_str(s)
+    if parse_ip_response(b) is .Some(ip) { .Some(ip.text()) } else { .None }
+}
+
+test "public address: plain and chunked answers" {
+    assert answer("HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n203.0.113.250") == .Some("203.0.113.250")
+    assert answer("HTTP/1.1 200 OK\r\n\r\n 2001:db8::7\n") == .Some("2001:db8::7")
+    assert answer("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4;x=1\r\n203.\r\n7\r\n0.113.9\r\n0\r\n\r\n") == .Some("203.0.113.9")
+    assert answer("HTTP/1.1 302 Found\r\n\r\n203.0.113.250") is .None
+    assert answer("HTTP/1.1 200 OK\r\n\r\n<html>") is .None
+    assert answer("HTTP/1.1 200 OK\r\n203.0.113.250") is .None
+    assert answer("") is .None
+}
+
+fn whole(s: str) -> Option<u64> {
+    let b: Vec<u8> = []
+    b.push_str(s)
+    if dechunk(b) is .Some(v) { .Some(v.len()) } else { .None }
+}
+
+test "public address: damaged chunks" {
+    assert whole("0\r\n") == .Some(0) && whole("3\r\nabc0\r\n") == .Some(3) && whole("A\r\n0123456789\r\n0\r\n") == .Some(10)
+    assert whole("5\r\nabc") is .None && whole("zz\r\nabc") is .None && whole("") is .None && whole("3\r\nabc\r\n") is .None
+}
+
+test "names: this PC finds itself" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let own = host_addresses("localhost")
+        assert !own.is_empty()
+        for a in own { assert a.port == 80u16.swap_bytes() }
+    } }
+}

@@ -1,0 +1,152 @@
+/// What a key press means: egui-winit's translation of Windows keys into egui events, without Windows.
+namespace gui.platform
+
+/// What the program gets to see of a key.
+@derive(Copy, Eq, Show)
+pub enum Active {
+    Is(gui.Key)
+    /// egui has a name for it, but no part of this app listens to it.
+    Other
+    None
+}
+
+priv const LETTER_A: u32 = 65
+
+/// `n` as the byte of `gui.Key.Char`.
+priv fn char_key(n: u32) -> Active { .Is(.Char(n.to_u8())) }
+
+/// The key by what it stands for in the user's layout: a virtual key code with a fixed meaning, or the character
+/// `char` it types without Ctrl.
+pub fn logical(code: u32, char: u32) -> Active {
+    match code {
+        8 => .Is(.Backspace)
+        9 => .Is(.Tab)
+        13 => .Is(.Enter)
+        27 => .Is(.Escape)
+        32 => .Is(.Space)
+        33 => .Is(.PageUp)
+        34 => .Is(.PageDown)
+        35 => .Is(.End)
+        36 => .Is(.Home)
+        37 => .Is(.ArrowLeft)
+        38 => .Is(.ArrowUp)
+        39 => .Is(.ArrowRight)
+        40 => .Is(.ArrowDown)
+        45 => .Is(.Insert)
+        46 => .Is(.Delete)
+        // VK_BROWSER_BACK
+        0xA6 => .Other
+        _ => {
+            if code >= 0x70 && code <= 0x87 { return .Is(.F((code - 0x6F).to_u8())) }
+            named(char)
+        }
+    }
+}
+
+/// `egui::Key::from_name` for one character.
+priv fn named(char: u32) -> Active {
+    if char >= 97 && char <= 122 { return char_key(char - 32) }
+    if (char >= LETTER_A && char <= 90) || (char >= 48 && char <= 57) { return char_key(char) }
+    if char == 32 { return .Is(.Space) }
+    // + - = zoom the whole window together with Ctrl. The minus sign is a minus too.
+    if char == 43 || char == 45 || char == 61 { return char_key(char) }
+    if char == 0x2212 { return char_key(45) }
+    // , . / : ; ? ! ' [ \ ] ` { | }
+    let known: [u32; 15] = [44, 46, 47, 58, 59, 63, 33, 39, 91, 92, 93, 96, 123, 124, 125]
+    for k in known { if k == char { return .Other } }
+    .None
+}
+
+/// Letters and digits by scan code, on an American keyboard: 2 to 11, 16 to 25, 30 to 38, 44 to 50.
+priv const ROWS: str = "1234567890\0\0\0\0QWERTYUIOP\0\0\0\0ASDFGHJKL\0\0\0\0\0ZXCVBNM"
+
+/// The key by where it is on the keyboard. For layouts without Latin letters, so that shortcuts still work.
+pub fn physical(scan: u32) -> Active {
+    match scan {
+        0x01 => .Is(.Escape)
+        0x0E => .Is(.Backspace)
+        0x0F => .Is(.Tab)
+        0x1C | 0xE01C => .Is(.Enter)
+        0x39 => .Is(.Space)
+        0xE047 => .Is(.Home)
+        0xE048 => .Is(.ArrowUp)
+        0xE049 => .Is(.PageUp)
+        0xE04B => .Is(.ArrowLeft)
+        0xE04D => .Is(.ArrowRight)
+        0xE04F => .Is(.End)
+        0xE050 => .Is(.ArrowDown)
+        0xE051 => .Is(.PageDown)
+        0xE052 => .Is(.Insert)
+        0xE053 => .Is(.Delete)
+        // The number pad
+        0x47 | 0x48 | 0x49 => char_key(scan - 0x47 + 55)
+        0x4B | 0x4C | 0x4D => char_key(scan - 0x4B + 52)
+        0x4F | 0x50 | 0x51 => char_key(scan - 0x4F + 49)
+        0x52 => char_key(48)
+        0x0C | 0x4A => char_key(45)
+        0x0D => char_key(61)
+        0x4E => char_key(43)
+        // [ ] ; ' ` \ , . / and / of the number pad
+        0x1A | 0x1B | 0x27 | 0x28 | 0x29 | 0x2B | 0x33 | 0x34 | 0x35 | 0xE035 => .Other
+        0x57 => .Is(.F(11))
+        0x58 => .Is(.F(12))
+        0x76 => .Is(.F(24))
+        _ => {
+            if scan >= 0x3B && scan <= 0x44 { return .Is(.F((scan - 0x3A).to_u8())) }
+            if scan >= 0x64 && scan <= 0x6E { return .Is(.F((scan - 0x64 + 13).to_u8())) }
+            if scan >= 2 && scan < 2 + ROWS.len().to_u32() {
+                let b = ROWS.byte((scan - 2).to_u64())
+                if b != 0 { return .Is(.Char(b)) }
+            }
+            .None
+        }
+    }
+}
+
+/// egui-winit's `is_printable_char`.
+priv fn printable(c: u32) -> bool {
+    let private_use = (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF_0000 && c <= 0xF_FFFD) || (c >= 0x10_0000 && c <= 0x10_FFFD)
+    !private_use && c >= 32 && c != 127
+}
+
+/// The text of a record, or `.None` if it isn't something to type: a control character, or half a character.
+pub fn typed(r: Record) -> Option<str> {
+    let n = r.units.to_u64()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    while i < n {
+        let u = r.text[i].to_u32()
+        if u >= 0xD800 && u < 0xE000 {
+            // A pair: high half, then low half. (Private planes 15 and 16 have high halves from DB80.)
+            if u >= 0xDC00 || i + 1 >= n || r.text[i + 1] < 0xDC00 || r.text[i + 1] > 0xDFFF { return .None }
+            if !printable(0x1_0000 + ((u - 0xD800) << 10) + (r.text[i + 1].to_u32() - 0xDC00)) { return .None }
+            i += 2
+        } else {
+            if !printable(u) { return .None }
+            i += 1
+        }
+    }
+    let units = r.text
+    .Some(std.utf16.utf16_to_utf8_lossy(units[0..n]))
+}
+
+/// Adds the events of a key record to `out`. True if it asks to paste: the caller has the clipboard.
+pub fn key_events(r: Record, mut out: Vec<gui.Event>) -> bool {
+    let pressed = r.kind == .KeyDown
+    let mods = mods_of(r.mods)
+    let active = match logical(r.code, r.char) {
+        .None => physical(r.scan)
+        known => known
+    }
+    if active is .Is(key) {
+        if pressed {
+            if (mods.ctrl && key == .Char(88)) || (mods.shift && key == .Delete) { out.push(.Cut); return false }
+            if (mods.ctrl && key == .Char(67)) || (mods.ctrl && key == .Insert) { out.push(.Copy); return false }
+            if (mods.ctrl && key == .Char(86)) || (mods.shift && key == .Insert) { return true }
+        }
+        out.push(.Key { key, pressed, repeat: false, mods })
+    }
+    // Text that comes with a command (Ctrl+S) isn't typing.
+    if pressed && !mods.ctrl && typed(r) is .Some(s) { out.push(.Text(s)) }
+    false
+}

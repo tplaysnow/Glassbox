@@ -1,0 +1,280 @@
+/// Network: the table of the Connections page. Port of the table part of src/netui/conns.rs.
+namespace netui.conns
+
+/// Column spans (x0, x1). Local, then Protocol, drop out as the table narrows; the state label shrinks to a dot.
+@derive(Copy)
+priv struct Cols {
+    app: (f32, f32)
+    proto: Option<(f32, f32)> = .None
+    local: Option<(f32, f32)> = .None
+    remote: (f32, f32)
+    state: (f32, f32)
+    dot_state: bool
+}
+
+/// `grouped`: By-app view, where app names live in the group headers and the first column only holds the tree.
+priv fn columns(r: gui.Rect, grouped: bool) -> Cols {
+    let w = r.width()
+    let right = r.right() - 18.0
+    let dot_state = w < 520.0
+    let app_w = if grouped { if w >= 520.0 { 112.0 } else { 96.0 } } else if w >= 900.0 { std.f32.clamp(w * 0.25, 220.0, 360.0) } else if w >= 520.0 { std.f32.clamp(w * 0.28, 170.0, 240.0) } else { std.f32.clamp(w * 0.38, 120.0, 170.0) }
+    let x = r.left() + 12.0
+    let c = Cols { app: (x, x + app_w), remote: (x, x), state: (right - (if dot_state { 12.0f32 } else { 100.0 }), right), dot_state }
+    x += app_w + 14.0
+    if w >= 600.0 {
+        c.proto = .Some((x, x + 48.0))
+        x += 48.0 + 14.0
+    }
+    if w >= 900.0 || (grouped && w >= 720.0) {
+        let lw = std.f32.clamp(w * 0.16, 150.0, 250.0)
+        c.local = .Some((x, x + lw))
+        x += lw + 16.0
+    }
+    c.remote = (x, c.state.0 - 16.0)
+    c
+}
+
+/// A column's title: a click sorts by it, or turns the order around.
+priv fn header(mut ui: gui.Ui, mut st: State, key: SortKey, label: str, span: (f32, f32), row: gui.Rect) {
+    let active = st.sort == key
+    if !netui.widgets.header_cell(mut ui, gui.id("conn-hdr").with(label), gui.ltrb(span.0, row.top(), span.1, row.bottom()), label, false, active, st.desc) { return }
+    if active { st.desc = !st.desc } else {
+        st.sort = key
+        st.desc = false
+    }
+    st.dirty = true
+    st.reveal = true
+}
+
+priv fn nothing_listed(mut ui: gui.Ui, r: gui.Rect, mut st: State) {
+    let q = trimmed(st.search)
+    if !q.is_empty() {
+        st.texts.line.clear()
+        st.texts.line.push("No connections match “")
+        st.texts.line.push(q)
+        st.texts.line.push("”")
+        netui.widgets.empty_state(mut ui, r, st.texts.line, "Try an app name, an address, a port or a service like https.")
+        return
+    }
+    let (title, detail) = match st.filter {
+        .Active => ("No active connections", "Nothing is exchanging data right now.")
+        .Listening => ("Nothing is listening", "No app on this PC is accepting TCP connections.")
+        .Udp => ("No UDP endpoints", "")
+        .All => ("No connections", "")
+    }
+    netui.widgets.empty_state(mut ui, r, title, detail)
+}
+
+priv fn table(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, cx: pages.Cx) {
+    if v.conns.updated is .None { netui.widgets.empty_state(mut ui, rect, "Reading connections…", ""); return }
+    if v.conns.conns.is_empty() {
+        if v.conns.error is .Some(e) { netui.widgets.empty_state(mut ui, rect, "Couldn't read connections", e) } else { netui.widgets.empty_state(mut ui, rect, "No connections", "Nothing on this PC is using the network right now.") }
+        return
+    }
+
+    let cols = columns(rect, st.mode == .ByApp)
+    let head = gui.rect_at(rect.min.add(0.0, 6.0), rect.width(), 28.0)
+    header(mut ui, mut st, .App, "App", cols.app, head)
+    if cols.proto is .Some(c) { header(mut ui, mut st, .Proto, "Protocol", c, head) }
+    if cols.local is .Some(c) { header(mut ui, mut st, .Local, "Local", c, head) }
+    header(mut ui, mut st, .Remote, "Remote", cols.remote, head)
+    if !cols.dot_state { header(mut ui, mut st, .State, "State", cols.state, head) }
+    netui.widgets.hline(mut ui, rect.left() + 12.0, rect.right() - 12.0, head.bottom() + 3.0)
+    if ensure_built(mut st, v, cx) { sync_shown(mut st, v.conns.conns) }
+    let body = gui.ltrb(rect.left(), head.bottom() + 6.0, rect.right(), rect.bottom() - 6.0)
+    if st.built.items.is_empty() { nothing_listed(mut ui, body, mut st); return }
+
+    let conns = v.conns.conns.view_of()
+    let sel: Option<u64> = if st.selected is .Some(k) { item_index(st.built, conns, k) } else { .None }
+    let spring_id = gui.id("conn-sel-spring")
+    let offset: Option<f32> = .None
+    // New data moved the selected row (rows came or went above it): scroll by the same amount so it stays put.
+    if std.mem.take(mut st.refreshed) && sel is .Some(si) && st.anchor is .Some(a) {
+        if st.selected == .Some(a.0) && si != a.1 && st.scroll_to is .None && !st.reveal {
+            offset = .Some(std.f32.max(st.scroll_top + (si.to_f32() - a.1.to_f32()) * ROW_H, 0.0))
+            glass.forget_spring(mut ui, spring_id)
+        }
+    }
+    st.anchor = .None
+    if st.selected is .Some(k) && sel is .Some(si) { st.anchor = .Some((k, si)) }
+    if std.mem.take(mut st.reveal) && st.scroll_to is .None { st.scroll_to = sel }
+    if std.mem.take(mut st.scroll_to) is .Some(target) {
+        let (at, view_h) = (st.scroll_top, st.scroll_h)
+        let top = target.to_f32() * ROW_H
+        if top < at { offset = .Some(top) } else if view_h > ROW_H && top + ROW_H > at + view_h { offset = .Some(top + ROW_H - view_h) }
+    }
+    if sel is .None { glass.forget_spring(mut ui, spring_id) }
+
+    let clicked: Option<u64> = .None
+    let toggled: Option<u64> = .None
+    ui.begin_scope(body)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    let (from, to) = ui.begin_scroll_rows(gui.id("conn-rows").with_n(if st.mode == .ByApp { 1 } else { 0 }), ROW_H, st.built.items.len(), offset: offset)
+    let content_top = ui.cursor_rect().top() - from.to_f32() * ROW_H
+    let full_w = ui.available_width()
+    let left = ui.max_rect().left()
+    if sel is .Some(si) {
+        let (y, vel) = glass.spring(mut ui, spring_id, si.to_f32())
+        let stretch = std.f32.min(std.f32.abs(vel) * 0.9, 10.0)
+        netui.widgets.selection_pill(mut ui, left, full_w, content_top + y * ROW_H, ROW_H, stretch)
+    }
+    for i in from..to {
+        let (r, resp) = ui.allocate(full_w, ROW_H, .Click)
+        match st.built.items[i] {
+            .Group(g) => {
+                paint_group(mut ui, r, resp, cols, st.built.groups[g], cx)
+                if resp.clicked { toggled = .Some(g) }
+            }
+            .Conn(k) => {
+                let info = st.built.infos[k]
+                let last = i + 1 >= st.built.items.len() || !(st.built.items[i + 1] is .Conn(_))
+                let tree: Option<(bool, bool)> = if st.mode == .ByApp { .Some((st.built.groups[info.group].pids > 1, last)) } else { .None }
+                paint_conn(mut ui, r, resp, cols, info, st.built.names[info.who].name, conns[k], cx, tree, sel == .Some(i), mut st.texts)
+                if resp.clicked { clicked = .Some(k) }
+            }
+        }
+    }
+    let out = ui.end_scroll()
+    let _ = ui.end_scope()
+    st.scroll_top = out.offset
+    st.scroll_h = out.inside.height()
+    if clicked is .Some(k) { pick(mut st, conns, .Some(key_of(conns[k]))) }
+    if toggled is .Some(g) {
+        let key = st.built.groups[g].key.clone()
+        if !st.collapsed.remove(key) { let _ = st.collapsed.insert(move key) }
+        st.dirty = true
+    }
+}
+
+/// Paints `g` in the middle of the row at `x` and returns where it ends.
+priv fn place(mut ui: gui.Ui, g: gui.Galley, x: f32, cy: f32) -> f32 {
+    let size = g.size()
+    ui.galley(gui.pos2(x, cy - size.y / 2.0), g)
+    x + size.x
+}
+
+priv fn paint_group(mut ui: gui.Ui, r: gui.Rect, resp: gui.Response, cols: Cols, g: Group, cx: pages.Cx) {
+    glass.material(mut ui, r.shrink2(4.0, 3.0), 11.0, glass.Mat { fill: (9, 4), band: 4.0, band_strength: 0.45, rim: 0.3, shadow: .None, spot: 0 })
+    let hot = resp.hovered
+    if hot {
+        netui.widgets.row_hover(mut ui, r)
+        ui.set_cursor(.PointingHand)
+    }
+    let cy = r.center().y
+    let x0 = cols.app.0
+    glass.chevron(mut ui, gui.pos2(x0 + 5.0, cy), 3.6, !g.collapsed, if hot { glass.TEXT } else { glass.text2() })
+    pages.proc_icon(mut ui, cx, gui.rect_around(gui.pos2(x0 + 27.0, cy), 20.0, 20.0), g.pid)
+    let nx = x0 + 44.0
+    // Narrow tables: the name takes the whole row and the peers summary is dropped.
+    let roomy = cols.remote.0 - 16.0 - nx >= 170.0
+    let limit = if roomy { cols.remote.0 - 16.0 } else { cols.state.1 }
+    let name = glass.elided(mut ui, g.name, std.f32.max(limit - nx, 40.0), gui.font_sb(13.5), glass.TEXT)
+    let name_end = place(mut ui, name, nx, cy)
+    if limit - name_end > 60.0 {
+        let s = glass.elided(mut ui, g.sub, limit - name_end - 10.0, gui.font(12.0), glass.text2())
+        ui.galley(gui.pos2(name_end + 10.0, cy - s.size().y / 2.0 + 0.5), s)
+    }
+    if roomy && !g.peers.is_empty() {
+        let s = glass.elided(mut ui, g.peers, cols.state.1 - cols.remote.0, gui.font(12.5), glass.text2())
+        let _ = place(mut ui, s, cols.remote.0, cy)
+    }
+}
+
+/// `tree`: (app has several PIDs, last row of its group) when drawn inside a By-app group.
+priv fn paint_conn(mut ui: gui.Ui, r: gui.Rect, resp: gui.Response, cols: Cols, inf: Info, name: str, c: net.Conn, cx: pages.Cx, tree: Option<(bool, bool)>, selected: bool, mut texts: Texts) {
+    if resp.hovered && !selected { netui.widgets.row_hover(mut ui, r) }
+    let cy = r.center().y
+    let dim = inf.rank >= 7
+    let main = if dim { glass.text2() } else { glass.TEXT }
+    let sub = if dim { glass.text3() } else { glass.text2() }
+    let small = gui.font(12.5)
+
+    // App
+    let (a0, a1) = cols.app
+    if tree is .Some(t) {
+        // Tree line hanging from the group's icon.
+        let tx = a0 + 27.0
+        let ink = gui.stroke(1.0, glass.white(34))
+        ui.segment(gui.pos2(tx, r.top()), gui.pos2(tx, if t.1 { cy } else { r.bottom() }), ink)
+        ui.segment(gui.pos2(tx, cy), gui.pos2(tx + 9.0, cy), ink)
+        if t.0 {
+            let g = glass.elided(mut ui, "PID ${c.pid}", a1 - a0 - 44.0, gui.font(12.0), glass.text3())
+            let _ = place(mut ui, g, a0 + 44.0, cy)
+        }
+    } else {
+        pages.proc_icon(mut ui, cx, gui.rect_around(gui.pos2(a0 + 10.0, cy), 20.0, 20.0), c.pid)
+        let x = a0 + 30.0
+        let pid = ui.line_of("${c.pid}", gui.font(11.5), glass.text3())
+        let room = a1 - x
+        let with_pid = room >= 110.0
+        let g = glass.elided(mut ui, name, if with_pid { room - pid.size().x - 8.0 } else { room }, gui.font(13.5), main)
+        let end = place(mut ui, g, x, cy)
+        if with_pid { let _ = place(mut ui, pid, end + 7.0, cy) }
+    }
+
+    // Protocol
+    if cols.proto is .Some(span) {
+        let g = ui.line_of(c.proto.label(), small, sub)
+        let end = place(mut ui, g, span.0, cy)
+        if c.local.is_v6() {
+            let v6 = ui.line_of("v6", gui.font(10.5), glass.text3())
+            let _ = place(mut ui, v6, end + 2.0, cy)
+        }
+    }
+
+    // Local: listening endpoints emphasize the port.
+    if cols.local is .Some(span) {
+        let waiting = c.remote is .None
+        let pg = ui.line_of(":${c.local.port()}", if waiting { gui.font_sb(12.5) } else { small }, if waiting { main } else { sub })
+        texts.line.clear()
+        push_host(mut texts.line, c.local)
+        let ig = glass.elided(mut ui, texts.line, span.1 - span.0 - pg.size().x, small, if waiting { glass.text3() } else { sub })
+        let end = place(mut ui, ig, span.0, cy)
+        let _ = place(mut ui, pg, end, cy)
+    }
+
+    // Remote: name (or address), port, service, scope.
+    let (r0, r1) = cols.remote
+    texts.line.clear()
+    if c.remote is .Some(ra) {
+        let scope = remote_scope(c)
+        // Scope badges form their own column at the end of Remote (pulled in on very wide tables).
+        let chips = r1 - r0 >= 250.0
+        let chip_x = r0 + std.f32.min(r1 - r0, 500.0) - CHIP_W
+        let x = r0
+        if !chips {
+            ui.disc(gui.pos2(x + 3.0, cy), 3.0, glass.rgba(scope_tint(scope), if dim { 120 } else { 230 }))
+            x += 12.0
+        }
+        let budget = (if chips { chip_x - 12.0 } else { r1 }) - x
+        let pg = ui.line_of(":${ra.port()}", small, sub)
+        let sg: Option<gui.Galley> = if service(ra.port()) is .Some(s) { .Some(ui.line_of(s, gui.font(11.5), glass.text3())) } else { .None }
+        let svc_w = if sg is .Some(g) { g.size().x + 7.0 } else { 0.0 }
+        let show_svc = budget - pg.size().x - svc_w >= 110.0
+        let name_w = budget - pg.size().x - (if show_svc { svc_w } else { 0.0 })
+        let ng = if c.remote_host is .Some(h) { elide_left(mut ui, mut texts.tail, h, name_w, gui.font(13.0), main) } else {
+            push_ip(mut texts.line, ra.ip())
+            glass.elided(mut ui, texts.line, name_w, gui.font(13.0), main)
+        }
+        let end = place(mut ui, ng, x, cy)
+        end = place(mut ui, pg, end, cy)
+        if sg is .Some(g) && show_svc { let _ = place(mut ui, g, end + 7.0, cy) }
+        if chips { scope_chip(mut ui, chip_x, cy, scope, dim) }
+    } else {
+        push_reach(mut texts.line, c.local)
+        if cols.local is .None {
+            texts.line.push(" · port ")
+            push_port(mut texts.line, c.local.port())
+        }
+        let g = glass.elided(mut ui, texts.line, r1 - r0, small, glass.text3())
+        let _ = place(mut ui, g, r0, cy)
+    }
+
+    // State
+    let (label, color, lit) = state_look(c)
+    let s0 = cols.state.0
+    if cols.dot_state { netui.widgets.status_dot(mut ui, gui.pos2(s0 + 6.0, cy), color, lit); return }
+    netui.widgets.status_dot(mut ui, gui.pos2(s0 + 5.0, cy), color, lit)
+    let tc = if dim { glass.text3() } else if c.state is .Some(s) && s is .Established | .Listen { glass.TEXT } else { glass.text2() }
+    let _ = ui.text(gui.pos2(s0 + 16.0, cy), .LeftCenter, label, small, tc)
+}

@@ -1,0 +1,80 @@
+/// Windows' folder picker, on a thread of its own so the window keeps painting. Port of `mod native` in
+/// src/storui/space.rs.
+namespace storage
+
+@derive(Eq, Show)
+pub enum PickState { Closed, Open, Cancelled, Folder(str) }
+
+@derive(Copy)
+pub struct Picker { priv state: os.Global, priv waker: os.Waker }
+
+priv const TITLE: str = "Choose a folder to analyze"
+/// `SHBrowseForFolderW` assumes room for this many units in `BrowseInfo.name`.
+priv const MAX_PATH: u64 = 260
+/// `SHGetPathFromIDListEx` can give long paths.
+priv const LONG_PATH: u64 = 32_768
+
+pub fn Picker.new(waker: os.Waker) -> Picker needs { os.Host } { Picker { state: os.Global.new<PickState>(.Closed), waker } }
+
+/// Shows the picker on top of the window `hwnd`, with the folder `start` selected. False if it is open already or
+/// couldn't be opened.
+pub fn Picker.open(p: Picker, hwnd: u64, start: Option<str>) -> bool needs { os.Host } {
+    let free = p.state.with<PickState, bool> { mut s =>
+        if s == .Open { false } else { s = .Open; true }
+    }
+    if !free { return false }
+    let job = PickJob { p, hwnd, start: start.clone() }
+    if os.launched(std.sys.Thread.spawn(move job, os.named("${brand.ID}-pick-folder")) { move j => pick(j) }) { return true }
+    p.state.with<PickState, ()> { mut s => s = .Closed }
+    false
+}
+
+/// The answer, once: after it, `Closed`.
+pub fn Picker.take(p: Picker) -> PickState needs { os.Host } {
+    p.state.with<PickState, PickState> { mut s => if s == .Open { .Open } else { std.mem.replace(mut s, .Closed) } }
+}
+
+priv struct PickJob { p: Picker, hwnd: u64, start: Option<str> }
+
+priv fn pick(j: PickJob) needs { os.Host } {
+    let answer = browse(j.hwnd, j.start)
+    j.p.state.with<PickState, ()> { mut s => s = if answer is .Some(path) { .Folder(path.clone()) } else { .Cancelled } }
+    j.p.waker.wake()
+}
+
+/// Shows the picker and waits. `.None` when the user cancels.
+priv fn browse(hwnd: u64, start: Option<str>) -> Option<str> needs { os.Host } {
+    // The dialog wants a thread with windows of its own (COINIT_APARTMENTTHREADED) and no DDE.
+    let com = os.Shell.co_init(.None, 2 | 4) >= 0
+    let name = os.alloc(MAX_PATH * 2)
+    let title = os.pin_wide(TITLE)
+    let from: u64 = if start is .Some(s) { os.pin_wide(s) } else { 0 }
+    let ids = os.Browse.for_folder(os.BrowseInfo {
+        hwnd, name, title, flags: os.BIF_RETURNONLYFSDIRS | os.BIF_NEWDIALOGSTYLE | os.BIF_NONEWFOLDERBUTTON
+        each: os.Browse.on_browse(), param: from.to_i64()
+    })
+    let path = ""
+    if ids != 0 {
+        let units: Vec<u16> = Vec.filled(LONG_PATH, 0u16)
+        if os.Browse.path_of(ids, mut units, LONG_PATH.to_u32(), 0) != 0 { path = os.from_wide(units) }
+        os.Shell.co_free(ids)
+    }
+    if com { os.Shell.co_uninit() }
+    os.free(from)
+    os.free(title)
+    os.free(name)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Windows calls this while the dialog is open. When it appears, the folder at address `start` is selected and
+/// scrolled to.
+@c_fn("bloodbox_on_browse")
+pub fn on_browse(hwnd: u64, message: u32, _detail: i64, start: i64) -> i32 {
+    provide { os.User } {
+        if message == os.BFFM_INITIALIZED && start != 0 {
+            let _ = os.User.send_message(hwnd, os.BFFM_SETSELECTIONW, 1, start)
+            let _ = os.User.send_message(hwnd, os.BFFM_SETEXPANDED, 1, start)
+        }
+    }
+    0
+}

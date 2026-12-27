@@ -1,0 +1,35 @@
+/// Port of the tests in src/mcp/who.rs.
+namespace mcp.who
+
+test "finds both ends of a connection" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Ok(d) = os.Door.open(0) else { assert false; return }
+        let at: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: d.port }
+        let .Some(c) = os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), d.port, 0), 5.0) else { assert false; return }
+        let .Guest(s, peer) = d.accept() else { assert false; return }
+        assert peer == c.local()
+        let me = os.Kernel.current_process_id()
+        let path = collector.program_of(me) ?? ""
+        assert program(peer, at) == .Some(mcp.file_name(path))
+        assert listener(d.port) == .Some(me)
+        d.close()
+        assert program(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 1 }, at) is .None
+        c.close()
+        s.close()
+    } }
+}
+
+test "sessions" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert os.same_session(os.Kernel.current_process_id())
+        // System lives in session 0; nobody signs in there.
+        assert !os.same_session(4) && !os.same_session(0xFFFF_FFFF)
+    } }
+}
+
+test "knows itself" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert is_ours("C:\\Apps\\Bloodbox.exe") && is_ours("D:\\x\\bloodbox-new.exe") && is_ours(os.exe_path())
+        assert !is_ours("C:\\Bloodbox\\other.exe") && !is_ours("C:\\Apps\\Glassbox.exe")
+    } }
+}

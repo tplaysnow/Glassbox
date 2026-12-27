@@ -1,0 +1,382 @@
+/// The Cleanup page: when a click counts, what a second click may confirm, and odd data. How it looks is compared
+/// with the Rust app in the lab. Nothing on this PC is cleaned or changed.
+namespace storui.cleanup
+
+priv const GB: u64 = 1073741824
+priv const MB: u64 = 1048576
+
+/// A window without a screen: `at` seconds have gone by.
+struct Bench { ui: gui.Ui, input: gui.Input = gui.Input { screen: gui.ltrb(0.0, 0.0, 800.0, 600.0), time: 1.0 }, frame: gui.Frame = gui.Frame {}, out: gui.Output = gui.Output {}, cover: Option<gui.Rect> = .None }
+
+fn bench() -> Bench needs { os.Host } { Bench { ui: gui.Ui.new() } }
+fn Bench.begin(mut b: Bench, secs: f64) { b.input.time += secs; b.ui.begin_frame(mut b.input) }
+/// Ends the frame, with a popover over `cover`.
+fn Bench.end(mut b: Bench) {
+    if b.cover is .Some(r) {
+        b.ui.begin_area(gui.id("test-cover"), .Foreground, r.min)
+        let _ = b.ui.allocate(r.width(), r.height(), .Hover)
+        let _ = b.ui.end_area()
+    }
+    b.ui.end_frame(mut b.frame, mut b.out)
+}
+fn Bench.button(mut b: Bench, at: gui.Pos2, pressed: bool) { b.input.events.push(.PointerButton { pos: at, button: .Primary, pressed, mods: gui.Mods {} }) }
+fn Bench.key(mut b: Bench, key: gui.Key, pressed: bool) { b.input.events.push(.Key { key, pressed, repeat: false, mods: gui.Mods {} }) }
+
+priv const BTN: gui.Rect = gui.Rect { min: gui.pos2(50.0, 50.0), max: gui.pos2(250.0, 84.0) }
+
+fn item(id: str, action: storage.CleanAction, safety: storage.Safety, size: Option<u64>) -> storage.CleanItem {
+    storage.CleanItem { id: id.clone(), title: id.clone(), action, safety, size }
+}
+
+fn bin_of(bin: Option<u64>) -> storage.CleanupState {
+    storage.CleanupState {
+        items: [
+            item("recycle-bin", .EmptyRecycleBin, .Safe, bin), item("temp", .DeleteOld, .Safe, .Some(GB)), item("downloads", .Open, .Review, .Some(5 * GB))
+        ]
+        updated: .Some(os.Instant { ns: 5 })
+    }
+}
+
+/// As if the first click was `ago` seconds ago.
+fn age(ui: gui.Ui, mut st: State, ago: f64) { if st.confirm is .Some(a) { st.confirm = .Some(Armed { key: a.key.clone(), at: ui.time - ago, was: a.was }) } }
+fn armed_at(st: State) -> Option<f64> { if st.confirm is .Some(a) { .Some(a.at) } else { .None } }
+
+/// One frame with a button that asks twice. True if it was confirmed.
+fn press(mut b: Bench, mut st: State, now: Option<Stake>, secs: f64) -> bool needs { desk.Pc } {
+    b.begin(secs)
+    let resp = b.ui.interact(BTN, gui.id("cl-clean-all"), .Click)
+    let go = deliberate(b.ui, resp) && confirm_click(mut st, b.ui, ALL, now)
+    b.end()
+    go
+}
+
+/// Presses the mouse `secs` after the last frame and lets go 50 ms later.
+fn click(mut b: Bench, mut st: State, now: Option<Stake>, secs: f64) -> bool needs { desk.Pc } {
+    let at = BTN.center()
+    b.input.events.push(.PointerMoved(at))
+    b.button(at, true)
+    let first = press(mut b, mut st, now, secs)
+    b.button(at, false)
+    press(mut b, mut st, now, 0.05) || first
+}
+
+/// A PC with this double click time, where nothing opens.
+priv layer ClickPc(secs: f32): desk.Pc {
+    fn is_admin() -> bool { false }
+    fn double_click_secs() -> f32 { secs }
+    fn format_start(unix: u64) -> str { "" }
+    fn relaunch_as_admin() -> bool { false }
+    fn set_backdrop(hwnd: u64, frosted: bool) {}
+    fn bring_up(hwnd: u64) {}
+    fn open(what: str) {}
+    fn open_folder(path: str) {}
+    fn reveal(path: str) {}
+    fn properties(hwnd: u64, path: str) {}
+    fn optimize_drives() {}
+    fn disk_management() {}
+    fn storage_settings() {}
+    fn location_settings() {}
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { false }
+    fn picked() -> desk.Picked { .Nothing }
+}
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-6 }
+
+test "a second click counts only after a while" {
+    assert confirm_step(.None, 0.5) == .Arm
+    assert confirm_step(.Some(0.0), 0.5) == .Wait && confirm_step(.Some(0.2), 0.5) == .Wait && confirm_step(.Some(0.499), 0.5) == .Wait
+    assert confirm_step(.Some(0.5), 0.5) == .Go && confirm_step(.Some(3.9), 0.5) == .Go
+    // Windows' double click time, but never under 0.45 s or over 1 s.
+    provide { ClickPc(0.2) } { assert close(confirm_min(), 0.45) }
+    provide { ClickPc(0.5) } { assert close(confirm_min(), 0.5) }
+    provide { ClickPc(5.0) } { assert close(confirm_min(), 1.0) }
+}
+
+test "cleaning safe items needs two separate clicks" { provide { std.Unsafe } { provide { os.Host } { provide { ClickPc(0.5) } {
+    let b = bench()
+    let st = State {}
+    let now = stake(bin_of(.Some(300 * MB)), ALL, false)
+    assert !press(mut b, mut st, now, 0.0)
+
+    // A double click: the first click asks, the second is ignored.
+    assert !click(mut b, mut st, now, 1.0)
+    let first = armed_at(st)
+    assert first is .Some(_)
+    assert !click(mut b, mut st, now, 0.1) && armed_at(st) == first
+
+    // However long ago the first click was: one that is part of a double or triple click never confirms.
+    age(b.ui, mut st, 0.9)
+    let second = armed_at(st)
+    assert !click(mut b, mut st, now, 0.1) && armed_at(st) == second
+
+    // A single click too soon is ignored, and the time doesn't start again.
+    age(b.ui, mut st, -0.85)
+    let third = armed_at(st)
+    assert !click(mut b, mut st, now, 1.0) && armed_at(st) == third
+
+    // A single click later confirms, once.
+    age(b.ui, mut st, 0.6)
+    assert click(mut b, mut st, now, 1.0) && st.confirm is .None
+} } } }
+
+test "a held Enter never confirms" { provide { std.Unsafe } { provide { os.Host } { provide { ClickPc(0.5) } {
+    let b = bench()
+    let st = State {}
+    let now = stake(bin_of(.Some(300 * MB)), ALL, false)
+    let _ = press(mut b, mut st, now, 0.0)
+    b.ui.request_focus(gui.id("cl-clean-all"))
+    let _ = press(mut b, mut st, now, 0.0)
+    b.key(.Enter, true)
+    assert !press(mut b, mut st, now, 0.1) && confirming(st, b.ui, ALL)
+    // It stays down: Windows repeats it every 33 ms.
+    for _ in 0..60 {
+        age(b.ui, mut st, 0.9)
+        b.key(.Enter, true)
+        assert !press(mut b, mut st, now, 0.033)
+    }
+    b.key(.Enter, false)
+    assert !press(mut b, mut st, now, 0.1)
+    b.key(.Enter, true)
+    assert press(mut b, mut st, now, 0.5)
+} } } }
+
+/// The Recycle Bin is measured again after Space moved something into it: until then nothing can be confirmed, and a
+/// first click made with the old size is forgotten.
+test "a bin of unknown size asks for nothing" { provide { std.Unsafe } { provide { os.Host } { provide { ClickPc(0.5) } {
+    let b = bench()
+    let c = bin_of(.Some(300 * MB))
+    assert stake(c, ALL, false) == .Some(Stake { bytes: GB + 300 * MB, bin: 300 * MB })
+    assert stake(c, "recycle-bin", false) == .Some(Stake { bytes: 300 * MB, bin: 300 * MB })
+    assert stake(c, "temp", false) == .Some(Stake { bytes: GB, bin: 0 })
+
+    let st = State {}
+    assert !confirm_click(mut st, b.ui, ALL, stake(c, ALL, false))
+    refresh(mut st, mut b.ui, c, false)
+    assert confirming(st, b.ui, ALL)
+
+    // Space moved 25 GB into the bin.
+    let measuring = bin_of(.None)
+    assert stale(measuring) && stake(measuring, ALL, false) is .None && stake(measuring, "recycle-bin", false) is .None
+    refresh(mut st, mut b.ui, measuring, false)
+    assert st.confirm is .None
+    assert !confirm_click(mut st, b.ui, ALL, stake(measuring, ALL, false)) && st.confirm is .None
+    let label = ""
+    assert pill_state(mut label, measuring.items[0], false, false) == .Off(true) && label == "Measuring…"
+
+    // Asked about the old size, then the new one arrives: the next click only asks again.
+    let _ = confirm_click(mut st, b.ui, ALL, stake(c, ALL, false))
+    age(b.ui, mut st, 0.9)
+    let grown = bin_of(.Some(25 * GB + 300 * MB))
+    refresh(mut st, mut b.ui, grown, false)
+    assert st.confirm is .None && !confirm_click(mut st, b.ui, ALL, stake(grown, ALL, false))
+    let was: Option<Stake> = if st.confirm is .Some(a) { .Some(a.was) } else { .None }
+    assert was == .Some(Stake { bytes: 26 * GB + 300 * MB, bin: 25 * GB + 300 * MB })
+
+    // The same for one item.
+    let st = State {}
+    let _ = confirm_click(mut st, b.ui, "recycle-bin", stake(c, "recycle-bin", false))
+    refresh(mut st, mut b.ui, grown, false)
+    assert st.confirm is .None
+} } } }
+
+/// What the button says when there is room for `most` wordings to be skipped.
+fn wording(s: Stake, skip: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    while !clean_all_label(mut out, s, k) && k < skip { k += 1 }
+    out
+}
+
+test "a button that asks says what goes and how much" {
+    let bin = item("recycle-bin", .EmptyRecycleBin, .Safe, .Some(25 * GB))
+    let label = ""
+    assert pill_state(mut label, bin, false, true) == .Go(.Danger, true) && label == "Click again to empty ${fmt.bytes(25 * GB)}"
+    assert pill_state(mut label, bin, false, false) == .Go(.Glass, false) && label == "Empty"
+
+    let (b, rest) = (fmt.bytes(25 * GB), fmt.bytes(GB + 400 * MB))
+    let both = Stake { bytes: 26 * GB + 400 * MB, bin: 25 * GB }
+    assert wording(both, 0) == "Click again to empty the Recycle Bin ($b) and clean $rest"
+    // However narrow the button is, the Recycle Bin and both amounts stay in it.
+    assert wording(both, 9) == "Empty bin ($b) + clean $rest"
+    assert wording(Stake { bytes: 25 * GB, bin: 25 * GB }, 9) == "Empty Recycle Bin ($b)"
+    assert wording(Stake { bytes: GB, bin: 0 }, 9) == "Click again to clean ${fmt.bytes(GB)}"
+}
+
+/// A popover above the ring hides it from the pointer.
+test "the ring is hovered only where it is on top" { provide { std.Unsafe } { provide { os.Host } {
+    let items = [item("temp", .DeleteOld, .Safe, .Some(GB))]
+    let segs = [Seg { item: 0, size: GB, color: glass.GREEN }]
+    let c = gui.pos2(300.0, 200.0)
+    let b = bench()
+    let found: Option<u64> = .None
+    for i in 0..30 {
+        if i == 26 { b.cover = .Some(gui.rect_around(c, 200.0, 200.0)) }
+        b.input.events.push(.PointerMoved(c.add(if i % 2 == 0 { 0.5 } else { 0.0 }, -54.0)))
+        b.begin(0.1)
+        found = ring(mut b.ui, c, 60.0, 12.0, mut segs, items, .None, false)
+        b.end()
+        // The ring grows to its full circle first.
+        if i == 25 { assert found == .Some(0) }
+    }
+    assert found is .None
+} } }
+
+test "rows are sorted once, and not under the pointer" { provide { std.Unsafe } { provide { os.Host } {
+    let b = bench()
+    let st = State {}
+    let c = bin_of(.Some(300 * MB))
+    c.items.push(item("npm", .DeleteOld, .Safe, .Some(9 * GB)))
+    b.input.events.push(.PointerMoved(gui.pos2(10.0, 10.0)))
+    b.begin(0.1)
+    st.list_rect = .Some(gui.ltrb(0.0, 0.0, 50.0, 50.0))
+    sort_items(mut st, b.ui, c)
+    assert st.nav == [0, 1, 3, 2]
+    st.list_rect = .None
+    sort_items(mut st, b.ui, c)
+    assert st.nav == [3, 1, 0, 2]
+    // Cleaned: it stays where it is until the next scan.
+    c.items[3].size = .Some(0)
+    sort_items(mut st, b.ui, c)
+    assert st.nav == [3, 1, 0, 2]
+    c.updated = .Some(os.Instant { ns: 6 })
+    sort_items(mut st, b.ui, c)
+    assert st.nav == [1, 0, 3, 2]
+    b.end()
+} } }
+
+test "the closest choice" {
+    assert nearest(DAYS, 0) == 0 && nearest(DAYS, 7) == 1 && nearest(DAYS, 45) == 3 && nearest(DAYS, std.u32.MAX) == 4 && nearest(CADENCES, 5) == 1
+    assert cadence_text(0) == "runs when space is low" && cadence_text(90) == "runs every 90 days"
+}
+
+fn sign_of(id: str, action: storage.CleanAction) -> Sign { look(item(id, action, .Safe, .None)).0 }
+
+test "signs follow from what an item is" {
+    assert sign_of("recycle-bin", .EmptyRecycleBin) == .Bin && sign_of("WINSXS", .DeleteOld) == .Windows && sign_of("ai-models", .Open) == .Sparkle
+    assert sign_of("Edge", .DeleteOld) == .Globe && sign_of("pip-cache", .DeleteOld) == .Code && sign_of("something", .Open) == .Folder && sign_of("something", .DeleteOld) == .Package
+    assert look(item("windows-temp", .DeleteOld, .Safe, .None)).1 == gui.rgb(255, 214, 10) && look(item("temp", .DeleteOld, .Safe, .None)).1 == glass.ORANGE
+}
+
+/// A frame of the whole page, with the made-up PC behind it.
+fn page(mut b: Bench, mut st: State, v: storage.StorView, admin: bool) needs { os.Host, desk.All } {
+    b.begin(0.016666666666666666)
+    let cx = pages.Cx { is_admin: admin }
+    let at = pages.places(b.ui.screen.shrink(14.0), 320.0)
+    toolbar(mut b.ui, at.right, mut st, v, mut cx)
+    body(mut b.ui, at.body, mut st, v, mut cx)
+    b.end()
+}
+
+fn full_view() -> storage.StorView { demo.StorSim.new(demo.Words {}).view_at(3.0, os.Instant { ns: 900_000_000_000_000 }) }
+
+fn rests() needs { os.Host, desk.All } {
+    for width in [1200.0f32, 780.0] {
+        let b = bench()
+        b.input.screen = gui.ltrb(0.0, 0.0, width, 780.0)
+        let st = State.new()
+        let v = full_view()
+        st.expanded.push("temp")
+        st.selected = .Some("npm-cache")
+        for _ in 0..240 { page(mut b, mut st, v, false) }
+        assert b.out.repaint_after == std.f64.INFINITY
+        let before = std.perf.heap_allocs()
+        for _ in 0..20 { page(mut b, mut st, v, false) }
+        assert std.perf.heap_allocs() == before
+        assert b.ui.unbalanced == 0
+    }
+}
+
+test "a page at rest draws nothing new and allocates nothing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let world = demo.World.new("")
+        provide {
+            demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false)
+        } { rests() }
+    } }
+}
+
+/// Moves the pointer down at `x` until it looks like `cursor`. How far down that is.
+fn seek(mut b: Bench, mut st: State, v: storage.StorView, x: f32, cursor: gui.Cursor) -> f32 needs { os.Host, desk.All } {
+    let y: f32 = 60.0
+    while y < 700.0 {
+        b.input.events.push(.PointerMoved(gui.pos2(x, y)))
+        page(mut b, mut st, v, false)
+        page(mut b, mut st, v, false)
+        if b.out.cursor == cursor { return y }
+        y += 4.0
+    }
+    0.0
+}
+
+fn copies() needs { os.Host, desk.All } {
+    let b = bench()
+    b.input.screen = gui.ltrb(0.0, 0.0, 1200.0, 780.0)
+    let st = State.new()
+    let v = full_view()
+    let row = seek(mut b, mut st, v, 300.0, .PointingHand)
+    assert row > 0.0
+    b.button(gui.pos2(300.0, row), true)
+    page(mut b, mut st, v, false)
+    b.button(gui.pos2(300.0, row), false)
+    for _ in 0..60 { page(mut b, mut st, v, false) }
+    let first = v.cleanup.items[st.nav[0]].id.clone()
+    assert st.expanded == [first.clone()] && st.selected == .Some(first)
+    let line = seek(mut b, mut st, v, 300.0, .Copy)
+    assert line > row
+    b.button(gui.pos2(300.0, line), true)
+    page(mut b, mut st, v, false)
+    b.button(gui.pos2(300.0, line), false)
+    page(mut b, mut st, v, false)
+    assert b.out.copied == .Some(v.cleanup.items[st.nav[0]].paths[0].clone())
+}
+
+test "a click opens an item, a click on a folder copies its path" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let world = demo.World.new("")
+        provide {
+            demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false)
+        } { copies() }
+    } }
+}
+
+fn odd_data() needs { os.Host, desk.All } {
+    let huge = item("", .DeleteOld, .Safe, .Some(std.u64.MAX))
+    huge.files = std.u64.MAX
+    huge.busy = true
+    let twin = item("twin", .Recycle, .Review, .Some(std.u64.MAX))
+    twin.result = .Some("")
+    for k in 0..300u64 { twin.paths.push("C:\\$k\u{202e}\\ünïcode…") }
+    let odd = storage.CleanupState {
+        items: [huge.clone(), item("a", .EmptyRecycleBin, .Safe, .Some(std.u64.MAX)), twin.clone(), twin.clone(), item("b", .Open, .System, .None), item("c", .DiskCleanup, .System, .Some(0))]
+        freed: std.u64.MAX, sense_loaded: true, updated: .Some(os.Instant { ns: 0 })
+        sense: storage.StorageSense { available: true, managed: true, enabled: true, cadence_days: std.u32.MAX, cloud_days: std.u32.MAX }
+    }
+    let v = storage.StorView { cleanup: move odd }
+    for size in [(0.0f32, 0.0f32), (60.0, 40.0), (300.0, 200.0), (780.0, 520.0), (1200.0, 780.0), (4000.0, 3000.0)] {
+        let b = bench()
+        b.input.screen = gui.ltrb(0.0, 0.0, size.0, size.1)
+        let st = State.new()
+        st.expanded = ["twin", ""]
+        for i in 0..80u64 {
+            let k = i.to_f32() / 80.0
+            b.input.events.push(.PointerMoved(gui.pos2(size.0 * k, size.1 * (1.0 - k))))
+            if i % 9 == 4 { b.key([gui.Key.ArrowDown, .ArrowUp, .ArrowDown][i % 3], true) }
+            if i == 40 { v.cleanup.items[1].size = .None }
+            if i == 50 { let _ = try v.cleanup.items.pop() }
+            if i == 60 { v.cleanup.sense = storage.StorageSense { error: .Some("") } }
+            if i == 70 { v.cleanup.items.clear() }
+            page(mut b, mut st, v, i % 2 == 0)
+        }
+        assert b.ui.unbalanced == 0
+        v.cleanup.items = [huge.clone(), twin.clone()]
+    }
+}
+
+test "odd data ends in no trap" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let world = demo.World.new("")
+        provide {
+            demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false)
+        } { odd_data() }
+    } }
+}

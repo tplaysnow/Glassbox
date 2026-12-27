@@ -1,0 +1,136 @@
+/// GPU ▸ Overview: the hero. Port of the part "hero" of src/gpuui/overview.rs.
+namespace gpuui.overview
+
+/// The glass orb at the heart of the hero, lit from inside by the GPU's load (None = not measured).
+priv fn orb(mut ui: gui.Ui, c: gui.Pos2, d: f32, kind: gpu.GpuKind, util: Option<f32>) {
+    let r = gui.rect_around(c, d, d)
+    let lit = util is .Some(_)
+    let load = std.f32.clamp((util ?? 0.0) / 100.0, 0.0, 1.0)
+    let col = if lit { gpuui.ACCENT } else { NEUTRAL }
+    if lit { glass.glow(mut ui, r.shrink(d * 0.08), d / 2.0, glass.rgba(col, (50.0 + 60.0 * load).to_u8()), 38.0) }
+    glass.material(mut ui, r, d / 2.0, glass.Mat {
+        fill: (30, 8)
+        tint: .Some((col, if lit { 0.18 + 0.14 * load } else { 0.06 }))
+        edge_tint: .Some((col, if lit { 0.5 } else { 0.15 }))
+        band: d * 0.14, band_strength: 1.5, rim: 1.35, shadow: .Some((26, 10, 64)), spot: 26
+        spill: .Some((c.add(0.0, d * 0.22), glass.rgba(col, if lit { (60.0 + 80.0 * load).to_u8() } else { 22 }), d * 0.75))
+    })
+    glass.blob(mut ui, c.add(-d * 0.13, -d * 0.2), d * 0.2, glass.white(if lit { 30 } else { 14 }))
+    gpuui.glyphs.card(mut ui, c, d * 0.5, kind, if lit { glass.white(245) } else { glass.text2() })
+}
+
+/// "In use · 3D" / "Idle" / "Measuring…" in `s`, with its dot color and whether the dot is lit.
+priv fn activity(g: gpu.Gpu, mut s: str) -> (gui.Color, bool) {
+    s.clear()
+    if !std.f32.is_finite(g.util) { s.push("Measuring…"); return (NEUTRAL, false) }
+    if !(g.util >= 2.0) { s.push("Idle"); return (glass.GREEN, true) }
+    s.push("In use")
+    if gpuui.busiest(g) is .Some(e) && e.util >= 1.0 { s.push(" · "); s.push(e.name) }
+    (gpuui.ACCENT, true)
+}
+
+/// A percentage as a big number; a dash when it wasn't measured.
+priv fn percent_parts(v: f32) -> fmt.Parts { if std.f32.is_finite(v) { fmt.Parts { value: fmt.f0(std.f32.clamp(v, 0.0, 100.0)), unit: "%" } } else { dash() } }
+priv fn dash() -> fmt.Parts { fmt.Parts { value: "—", unit: "" } }
+
+/// `s` is for the texts that are put together here.
+priv fn hero(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu, mut s: str) {
+    let util: Option<f32> = if std.f32.is_finite(g.util) { .Some(std.f32.clamp(g.util, 0.0, 100.0)) } else { .None }
+    let orb_d = std.f32.min(r.height() - 44.0, 108.0)
+    let orb_c = gui.pos2(r.min.x + 24.0 + orb_d / 2.0, r.center().y)
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, gpuui.ACCENT, 0.25 + 0.5 * (util ?? 0.0) / 100.0, orb_c)
+    orb(mut ui, orb_c, orb_d, g.kind, util)
+    let x0 = orb_c.x + orb_d / 2.0 + 24.0
+
+    // Live utilization on the right, when the name column keeps at least 260 px: the full block (numbers beside
+    // a big graph), or a compact one (numbers over a small graph) in narrow windows.
+    let full_w = std.f32.clamp(r.width() * 0.44, 250.0, 620.0)
+    let compact_w = std.f32.clamp(r.width() * 0.27, 170.0, 220.0)
+    let compact = !(r.max.x - PAD - full_w - 44.0 - x0 >= 260.0)
+    let graph_w = if compact { compact_w } else { full_w }
+    let graph = r.max.x - PAD - graph_w - 44.0 - x0 >= 260.0
+    let gl = r.max.x - PAD - (if graph { graph_w } else { 0.0 })
+    let tw = if graph { gl - 44.0 - x0 } else { r.max.x - PAD - x0 }
+
+    let (tint, lit) = activity(g, mut s)
+    let sy = r.min.y + 30.0
+    netui.widgets.status_dot(mut ui, gui.pos2(x0 + 4.0, sy), tint, lit)
+    let status = glass.elided(mut ui, s, tw - 14.0, gui.font_sb(12.5), if lit { glass.lerp_color(tint, gui.WHITE, 0.35) } else { glass.text2() })
+    ui.galley(gui.pos2(x0 + 14.0, sy - status.size().y / 2.0), status)
+
+    // The name shrinks a little before it is shortened, keeping its line's center. (Rust means to show the full name when the
+    // pointer is on a shortened one, but asks the galley for the text it was made from, so that never happens.)
+    let name = ui.line_of(g.name, gui.font_sb(26.0), glass.TEXT)
+    let mid = r.min.y + 42.0 + name.size().y / 2.0
+    if name.size().x > tw { name = ui.line_of(g.name, gui.font_sb(24.0), glass.TEXT) }
+    if name.size().x > tw { name = ui.line_of(g.name, gui.font_sb(22.0), glass.TEXT) }
+    if name.size().x > tw { name = glass.elided(mut ui, g.name, tw, gui.font_sb(22.0), glass.TEXT) }
+    ui.galley(gui.pos2(x0 - 1.0, mid - name.size().y / 2.0), name)
+
+    let (_, total) = g.main_memory()
+    s.clear()
+    s.push(g.vendor.label())
+    if total is .Some(t) {
+        if !gpuui.is_shared(g) { s.push("  ·  "); s.push(gpuui.size(t)); s.push(" VRAM") } else if t > 0 { s.push("  ·  up to "); s.push(gpuui.size(t)); s.push(" shared") }
+    }
+    if g.sensors.pcie is .Some(_) || g.sensors.pcie_max is .Some(_) { s.push("  ·  "); gpuui.add_pcie_line(mut s, g.sensors.pcie, g.sensors.pcie_max) }
+    let line = glass.elided(mut ui, s, tw, gui.font(13.0), glass.text2())
+    ui.galley(gui.pos2(x0, r.min.y + 80.0), line)
+
+    let x = x0
+    for i in 0..3u64 {
+        s.clear()
+        if i == 0 { s.push(g.kind.label()) } else if i == 1 {
+            if g.vendor_driver is .Some(d) { s.push("Driver "); s.push(d) } else if g.driver_version is .Some(d) { s.push("Driver "); s.push(d) } else { continue }
+        } else if g.wddm is .Some(w) { s.push(w) } else { continue }
+        if x + (ui.line_of(s, gui.font_sb(11.0), glass.TEXT).size().x + 16.0) > x0 + tw { break }
+        let tint = if i > 0 { NEUTRAL } else if g.kind == .Integrated { glass.TEAL } else { gpuui.ACCENT }
+        x = netui.widgets.chip(mut ui, gui.pos2(x, r.min.y + 117.0), s, tint, i == 0).max.x + 6.0
+    }
+
+    if !graph { return }
+    ui.segment(gui.pos2(gl - 22.0, r.min.y + 26.0), gui.pos2(gl - 22.0, r.max.y - 26.0), gui.stroke(1.0, glass.white(16)))
+    let at = gui.ltrb(gl, r.min.y + 18.0, r.max.x - PAD, r.max.y - 18.0)
+    if compact { util_compact(mut ui, at, g) } else { util_graph(mut ui, at, g, mut s) }
+}
+
+/// The highest value that was measured, NaN if none was.
+priv fn peak(hist: [f32]) -> f32 {
+    let top = std.f32.NAN
+    for v in hist { if std.f32.is_finite(v) { top = std.f32.max(top, v) } }
+    top
+}
+
+/// The narrow hero's utilization: caps and peak on one line, the value, and a small graph under them.
+priv fn util_compact(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu) {
+    let caps = glass.caps(mut ui, gui.pos2(r.min.x, r.min.y + 4.0), "Utilization", glass.text2())
+    let now = percent_parts(g.util)
+    let _ = glass.big_value(mut ui, gui.pos2(r.min.x - 1.0, r.min.y + 20.0), now.value, now.unit, 24.0)
+    let top = peak(g.util_hist)
+    if std.f32.is_finite(top) { let _ = ui.text(gui.pos2(r.max.x, caps.center().y), .RightCenter, "Peak ${gpuui.pct(top)}", gui.font(11.5), glass.text3()) }
+    let well = gui.ltrb(r.min.x, r.min.y + 56.0, r.max.x, r.max.y)
+    gpuui.graph_well(mut ui, well, 10.0)
+    gpuui.spark(mut ui, well.shrink2(6.0, 6.0), g.util_hist, 100.0, gpuui.ACCENT)
+}
+
+/// The hero's right side: utilization now (with its peak over the graph) and a big live graph.
+priv fn util_graph(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu, mut s: str) {
+    let vals_w: f32 = 112.0
+    let _ = glass.caps(mut ui, gui.pos2(r.min.x, r.min.y + 4.0), "Utilization", glass.text2())
+    let now = percent_parts(g.util)
+    let _ = glass.big_value(mut ui, gui.pos2(r.min.x - 1.0, r.min.y + 22.0), now.value, now.unit, 30.0)
+    let top = peak(g.util_hist)
+    if std.f32.is_finite(top) { let _ = ui.text(gui.pos2(r.min.x, r.min.y + 68.0), .LeftTop, "Peak ${gpuui.pct(top)}", gui.font(12.5), glass.text2()) }
+    if gpuui.busiest(g) is .Some(e) && e.util >= 1.0 {
+        s.clear()
+        s.push("Busiest: ")
+        s.push(e.name)
+        let busy = glass.elided(mut ui, s, vals_w, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(r.min.x, r.min.y + 86.0), busy)
+    }
+    let well = gui.ltrb(r.min.x + vals_w + 12.0, r.min.y, r.max.x, r.max.y)
+    if well.width() < 60.0 { return }
+    gpuui.graph_well(mut ui, well, 12.0)
+    gpuui.spark(mut ui, well.shrink2(8.0, 8.0), g.util_hist, 100.0, gpuui.ACCENT)
+    let _ = ui.text(gui.pos2(well.max.x - 8.0, well.min.y + 6.0), .RightTop, "100%", gui.font(10.0), glass.text3())
+}

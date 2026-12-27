@@ -1,0 +1,176 @@
+/// Space analyzer: walks a folder tree in parallel and builds a size tree (what's using my space?). Port of
+/// `src/storage/analyzer.rs`.
+///
+/// - **Walk** (`walk.blood`). A stack of folders shared by a few worker threads (how many depends on the drive:
+///   spinning disks get fewer, see `pick_threads`). Each folder is read with a single listing over a `\\?\` long
+///   path, so deep trees past MAX_PATH work. "Insert disk" boxes are suppressed on every thread that touches the
+///   drive.
+/// - **Links.** Name-surrogate reparse points (junctions, directory symlinks, volume mount points, WSL/WCI links)
+///   are never followed; they're counted in `skipped_links`. Other reparse folders (OneDrive and other cloud-file
+///   folders, ProjFS, dedup) hold real data and are walked. Cloud placeholders that aren't on this PC count as 0
+///   bytes; virtual cloud folders that haven't been downloaded at all are not opened (that would make the sync app
+///   fetch them).
+/// - **Tree** (`tree.blood`). Folders are nodes; files >= 1 MiB are `File` nodes; a folder's remaining files become
+///   one `SmallFiles` node.
+/// - **Sizes** are logical sizes (Explorer's "Size"): hard-linked files (WinSxS) count once per link, compressed and
+///   sparse files count their full length. Folders that can't be read are flagged `denied`.
+/// - **Categories** (`kinds.blood`) are exact at scan time. To keep them exact after `remove`, the per-category split
+///   of every `SmallFiles` node of the latest scan is kept in a compact side table (16 bytes per category per
+///   folder); for any other tree the small files' share is an estimate (see `spread_unknown`).
+namespace storage.analyzer
+
+priv const PROGRESS_EVERY: f64 = 0.150
+/// How often the scanning thread wakes to check `cancel` (and the progress clock).
+priv const TICK: f64 = 0.040
+/// After a cancel, how long to wait for workers to wind down before returning anyway.
+priv const CANCEL_GRACE: f64 = 0.200
+/// Entries in the live preview (`SpaceProgress.top`).
+priv const TOP_PREVIEW: u64 = 100
+
+/// Scans `root` (a drive root like "C:\\" or any folder). Blocking; honours `cancel` (returns Err("Cancelled")).
+/// Calls `progress` every ~150 ms with a live preview. `expected` is the volume's used space (0 if unknown).
+pub fn scan(root: str, expected: u64, progress: (move storage.SpaceProgress) -> (), cancel: os.Flag) -> Result<storage.SpaceTree, str> needs { os.Host } {
+    let start = os.now()
+    let mode = os.quiet_errors()
+    defer os.loud_errors(mode)
+    let asked = match normalize_root(root) { .Ok(r) => r, .Err(e) => { return .Err(e) } }
+    let r = match resolve_root(asked) { .Ok(r) => r, .Err(e) => { return .Err(e) } }
+    let modified = match root_modified(r) { .Ok(m) => m, .Err(e) => { return .Err(e) } }
+
+    let threads = pick_threads(r.display)
+    let s = Scan.new(threads)
+    s.tree.with { mut b => add_node(mut b, storage.Node { name: root_name(r.display), kind: .Dir, modified }) }
+    if read_root(mut s, r, cancel) is .Some(e) {
+        discard(move s)
+        return .Err(e)
+    }
+    let shared = Shared.new(move s)
+    let workers = start_workers(shared, threads)
+    let done = watch(shared, expected, progress, cancel)
+    if !done { shared.with { s => halt(s) } }
+    // Let the workers wind down (they check the flag per folder and every 1024 entries), but never wait long: one
+    // stuck on a slow network folder simply finishes in the background and frees its share then.
+    let gone = done || shared.with({ s => s.running.wait_timeout(seconds(CANCEL_GRACE)) })
+    for t in move workers { if gone { std.sys.Thread.join(move t) } else { os.detach(move t) } }
+    if !done || cancel.is_set() {
+        Shared.release_with(move shared) { move s => discard(move s) }
+        return .Err("Cancelled")
+    }
+    match move Shared.try_unwrap(move shared) {
+        .Ok(s) => {
+            let (denied, links) = (s.denied.load(.Relaxed), s.links.load(.Relaxed))
+            finish(take_tree(move s), r.display, denied, links, start, cancel)
+        }
+        // Can't happen: every worker has ended, and with it its share.
+        .Err(back) => {
+            Shared.release_with(move back) { move s => discard(move s) }
+            .Err("Cancelled")
+        }
+    }
+}
+
+priv fn seconds(s: f64) -> std.time.Duration { std.time.Duration { ns: (s * 1.0e9).to_i64() } }
+
+/// The root is read here, so the live preview knows the top-level entries before the workers start. Returns what
+/// went wrong, if anything did. A root with a huge listing honours the caller's cancel directly.
+priv fn read_root(mut s: Scan, r: Root, cancel: os.Flag) -> Option<str> needs { os.Host } {
+    let w = Walker {}
+    let units = os.wide(r.long)
+    set_path(mut w, units[0..units.len() - 1], [])
+    let found = match move read_folder(s, Job { node: storage.ROOT, top: NO_TOP }, mut w, .Some(cancel)) {
+        .Ok(b) => b
+        .Err(code) => { return .Some(open_error(code, r.display, true)) }
+    }
+    if cancel.is_set() { return .Some("Cancelled") }
+    let names: Vec<str> = []
+    let sizes: Vec<std.sync.Atomic<u64>> = []
+    s.tree.with { mut b =>
+        count_all(mut b.totals, w.totals)
+        for i in 1..b.len {
+            let n = b.chunks[i >> CHUNK_BITS.to_u64()][i % CHUNK]
+            names.push(n.name.clone())
+            sizes.push(std.sync.Atomic.new<u64>(n.size))
+        }
+    }
+    s.top_names = names
+    s.top = sizes
+    s.current.with { mut c => c = r.display.clone() }
+    s.queue.with { mut q =>
+        if move found is .Some(b) {
+            q.waiting = b.left.to_u64()
+            q.stack.push(b)
+        }
+    }
+    .None
+}
+
+priv fn start_workers(shared: Shared<Scan>, threads: u64) -> Vec<std.sys.Thread<()>> needs { os.Host } {
+    let out: Vec<std.sys.Thread<()>> = []
+    for i in 0..threads {
+        let options = std.sys.Thread.Options { name: .Some("${brand.ID}-space-$i"), stack_bytes: .Some(256 * 1024) }
+        match move (std.sys.Thread.spawn(shared.share(), options) { move s => run_worker(move s) }) {
+            .Ok(t) => out.push(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                end_worker(move arg)
+            }
+        }
+    }
+    if out.is_empty() {
+        // Couldn't start any thread (out of resources): walk on this one, without live progress.
+        shared.with { s => work(s) }
+    }
+    out
+}
+
+priv fn run_worker(move s: Shared<Scan>) needs { os.Host } {
+    s.with { s => work(s) }
+    end_worker(move s)
+}
+
+priv fn end_worker(move s: Shared<Scan>) {
+    s.with { s => s.running.count_down() }
+    Shared.release_with(move s) { move s => discard(move s) }
+}
+
+priv fn discard(move s: Scan) { let _ = take_tree(move s) }
+
+priv fn take_tree(move s: Scan) -> Builder {
+    let Scan { queue, tree, current, .. } = move s
+    let _ = Mutex.into_inner<Queue>(move queue)
+    let _ = Mutex.into_inner<str>(move current)
+    Mutex.into_inner<Builder>(move tree)
+}
+
+/// Progress every ~150 ms and a look at `cancel` every ~40 ms, until every worker has ended. False if cancelled.
+priv fn watch(shared: Shared<Scan>, expected: u64, progress: (move storage.SpaceProgress) -> (), cancel: os.Flag) -> bool needs { os.Host } {
+    progress(shared.with { s => preview(s, expected) })
+    let last = os.now()
+    loop {
+        let wait = std.f64.clamp(PROGRESS_EVERY - last.elapsed(), 0.001, TICK)
+        if shared.with({ s => s.running.wait_timeout(seconds(wait)) }) { return true }
+        if cancel.is_set() { return false }
+        if last.elapsed() >= PROGRESS_EVERY {
+            last = last.plus(PROGRESS_EVERY)
+            // Fell behind (slow callback): don't burst.
+            if last.elapsed() >= PROGRESS_EVERY { last = os.now() }
+            progress(shared.with { s => preview(s, expected) })
+        }
+    }
+}
+
+/// How far the scan is, and the root's biggest entries so far.
+priv fn preview(s: Scan, expected: u64) -> storage.SpaceProgress {
+    s.want_current.store(true, .Relaxed)
+    let order: Vec<(u64, u32)> = Vec.with_capacity<(u64, u32)>(TOP_PREVIEW)
+    let sizes: [std.sync.Atomic<u64>] = s.top.view_of()
+    for i in 0..sizes.len() {
+        let n: u64 = sizes[i].load(.Relaxed)
+        order.insert_top_k((n, i.to_u32()), TOP_PREVIEW) { a, b => a.0 > b.0 }
+    }
+    storage.SpaceProgress {
+        files: s.files.load(.Relaxed), dirs: s.dirs.load(.Relaxed), bytes: s.bytes.load(.Relaxed)
+        current: s.current.with { mut c => c.clone() }, expected_bytes: expected
+        top: [(s.top_names[o.1.to_u64()].clone(), o.0) for o in order]
+    }
+}

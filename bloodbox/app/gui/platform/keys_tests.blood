@@ -1,0 +1,101 @@
+namespace gui.platform
+
+priv fn pressed_key(code: u32, scan: u32, char: u32, mods: gui.Mods) -> Record {
+    let r = Record { kind: .KeyDown, code, scan, char, mods: mods_bits(mods) }
+    if char != 0 && char < 0x1_0000 { r.units = 1; r.text[0] = char.to_u16() }
+    r
+}
+
+priv fn events_of(r: Record) -> Vec<gui.Event> {
+    let out: Vec<gui.Event> = []
+    let _ = key_events(r, mut out)
+    out
+}
+
+test "a letter is a key and text" {
+    let none = gui.Mods {}
+    assert events_of(pressed_key(65, 0x1E, 97, none)) == [gui.Event.Key { key: .Char(65), pressed: true, repeat: false, mods: none }, gui.Event.Text("a")]
+    let up = pressed_key(65, 0x1E, 97, none)
+    up.kind = .KeyUp
+    assert events_of(up) == [gui.Event.Key { key: .Char(65), pressed: false, repeat: false, mods: none }]
+}
+
+test "clipboard shortcuts replace the key" {
+    let ctrl = gui.Mods { ctrl: true }
+    let shift = gui.Mods { shift: true }
+    assert events_of(pressed_key(67, 0x2E, 99, ctrl)) == [gui.Event.Copy]
+    assert events_of(pressed_key(88, 0x2D, 120, ctrl)) == [gui.Event.Cut]
+    assert events_of(pressed_key(45, 0xE052, 0, ctrl)) == [gui.Event.Copy]
+    assert events_of(pressed_key(46, 0xE053, 0, shift)) == [gui.Event.Cut]
+    let out: Vec<gui.Event> = []
+    assert key_events(pressed_key(86, 0x2F, 118, ctrl), mut out)
+    assert key_events(pressed_key(45, 0xE052, 0, shift), mut out)
+    assert out.is_empty()
+}
+
+test "commands type nothing" {
+    let ctrl = gui.Mods { ctrl: true }
+    assert events_of(pressed_key(70, 0x21, 102, ctrl)) == [gui.Event.Key { key: .Char(70), pressed: true, repeat: false, mods: ctrl }]
+    // Backspace and Enter send control characters.
+    assert events_of(pressed_key(8, 0x0E, 8, gui.Mods {})).len() == 1
+    assert events_of(pressed_key(13, 0x1C, 13, gui.Mods {})).len() == 1
+}
+
+test "a layout without Latin letters falls back on the place of the key" {
+    // Cyrillic: the key right of Tab types U+0439.
+    assert events_of(pressed_key(81, 0x10, 0x439, gui.Mods { ctrl: true })) == [gui.Event.Key { key: .Char(81), pressed: true, repeat: false, mods: gui.Mods { ctrl: true } }]
+    assert physical(0x2F) == .Is(.Char(86))
+    assert physical(0x0B) == .Is(.Char(48))
+    assert physical(0x02) == .Is(.Char(49))
+    assert physical(0x26) == .Is(.Char(76))
+    assert physical(0x32) == .Is(.Char(77))
+    assert physical(0x1D) == .None
+    assert physical(0x2A) == .None
+    assert physical(0x48) == .Is(.Char(56))
+    assert physical(0x3B) == .Is(.F(1))
+    assert physical(0x44) == .Is(.F(10))
+}
+
+test "a sign egui knows is not mistaken for the digit under it" {
+    let shift = gui.Mods { shift: true }
+    assert events_of(pressed_key(49, 2, 33, shift)) == [gui.Event.Text("!")]
+    // egui has no name for @, so it is the 2 key.
+    assert events_of(pressed_key(50, 3, 64, shift)) == [gui.Event.Key { key: .Char(50), pressed: true, repeat: false, mods: shift }, gui.Event.Text("@")]
+}
+
+test "surrogate pairs, halves and private characters" {
+    let r = Record { kind: .Text, units: 2 }
+    r.text[0] = 0xD83D
+    r.text[1] = 0xDE00
+    assert typed(r) == .Some("😀")
+    r.units = 1
+    assert typed(r) == .None
+    r.text[0] = 0xDE00
+    assert typed(r) == .None
+    r.text[0] = 0xF728
+    assert typed(r) == .None
+    r.text[0] = 127
+    assert typed(r) == .None
+    r.text[0] = 0xE9
+    assert typed(r) == .Some("é")
+    // U+100000, for private use
+    r.units = 2
+    r.text[0] = 0xDBC0
+    r.text[1] = 0xDC00
+    assert typed(r) == .None
+}
+
+test "function keys" {
+    assert logical(0x70, 0) == .Is(.F(1))
+    assert logical(0x74, 0) == .Is(.F(5))
+    assert logical(0x87, 0) == .Is(.F(24))
+    assert logical(0x10, 0) == .None
+}
+
+test "plus, minus and equals are keys: they zoom" {
+    let ctrl = gui.Mods { ctrl: true }
+    for k in [(0xBBu32, 0x0Du32, 61u32, 61u8), (0xBD, 0x0C, 45, 45), (0x6B, 0x4E, 43, 43), (0x6D, 0x4A, 45, 45)] {
+        assert events_of(pressed_key(k.0, k.1, k.2, ctrl)) == [gui.Event.Key { key: .Char(k.3), pressed: true, repeat: false, mods: ctrl }]
+        assert physical(k.1) == Active.Is(.Char(k.3))
+    }
+}

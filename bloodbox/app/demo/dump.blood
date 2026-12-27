@@ -1,0 +1,260 @@
+/// Every made-up value at a few moments as text, one thing per line, to compare with the reference's
+/// (`GLASSBOX_LAB_DUMP`, `src/lab/dump.rs`). Fractions are written as their bits, so nothing is rounded away.
+namespace demo
+
+priv struct Out { b: std.text.Builder, zero: os.Instant }
+
+priv fn Out.add(mut o: Out, cells: Vec<str>) {
+    for c in cells {
+        o.b.push_str(c)
+        o.b.push_str("\t")
+    }
+}
+
+priv fn Out.end(mut o: Out) { o.b.push_str("\n") }
+
+priv fn Out.row(mut o: Out, cells: Vec<str>) {
+    o.add(cells)
+    o.end()
+}
+
+priv fn Out.hist(mut o: Out, v: Vec<f32>) { for x in v { o.add([f(x)]) } }
+
+priv fn hex(x: u64, width: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(x, width, .Lower)
+    b.to_str()
+}
+
+priv fn f(x: f32) -> str { if std.f32.is_nan(x) { "nan" } else { hex(x.to_bits().to_u64(), 8) } }
+priv fn d(x: f64) -> str { hex(x.to_bits(), 16) }
+priv fn u(x: u64) -> str { "$x" }
+priv fn w(x: u32) -> str { "$x" }
+priv fn yes(x: bool) -> str { if x { "1" } else { "0" } }
+priv fn os_(x: Option<str>) -> str { if x is .Some(v) { v.clone() } else { "-" } }
+priv fn ou(x: Option<u64>) -> str { if x is .Some(v) { "$v" } else { "-" } }
+priv fn ou8(x: Option<u8>) -> str { if x is .Some(v) { "$v" } else { "-" } }
+priv fn ou32(x: Option<u32>) -> str { if x is .Some(v) { "$v" } else { "-" } }
+priv fn of(x: Option<f32>) -> str { if x is .Some(v) { f(v) } else { "-" } }
+priv fn letter(x: Option<u8>) -> str { if x is .Some(v) { storage.letter_text(v) } else { "-" } }
+priv fn mac(x: Option<[u8; 6]>) -> str { if x is .Some(m) { net.mac_str(m) } else { "-" } }
+
+/// The name of a value of a plain enum.
+priv fn e<T: std.Show + ?Discard>(x: T) -> str {
+    let s = "$x"
+    let start: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == 46 { start = i + 1 } }
+    s[start..s.len()].clone()
+}
+
+/// Nanoseconds from the lab's second 0.
+priv fn Out.t(o: Out, x: Option<os.Instant>) -> str {
+    let .Some(v) = x else { return "-" }
+    if v.ns < o.zero.ns { "-${o.zero.ns - v.ns}" } else { "${v.ns - o.zero.ns}" }
+}
+
+@overflow(wrap)
+priv fn fnv(b: Vec<u8>) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b { h = (h ^ x.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+priv fn Out.snapshot(mut o: Out, t: f64) {
+    let s = snapshot(t)
+    o.add(["snapshot", d(t), f(s.cpu_total), u(s.logical), u(s.physical ?? 0), s.cpu_brand.clone(), u(s.mem_used), u(s.mem_total)])
+    o.add([d(s.net_rx_ps), d(s.net_tx_ps), d(s.io_read_ps), d(s.io_write_ps), u(s.uptime)])
+    o.hist(s.per_core)
+    o.end()
+    for p in s.procs {
+        o.add(["proc", w(p.pid), ou32(p.ppid), p.name.clone(), os_(p.exe), p.cmd.clone(), os_(p.user), f(p.cpu), f(p.cores), u(p.mem)])
+        o.row([d(p.read_ps), d(p.write_ps), u(p.start_time), u(p.create.to_u64()), u(p.cpu_time_ms)])
+    }
+}
+
+priv fn Out.overview(mut o: Out, name: str, v: net.Overview) {
+    o.add(["overview", name.clone(), v.hostname.clone(), u(v.primary ?? 99), mac(v.gateway_mac), os_(v.gateway_vendor), o.t(v.pinged), u(v.ping_run)])
+    o.add([of(v.gateway_ms), of(v.dns_ms), of(v.internet_ms), o.t(v.updated), os_(v.error)])
+    o.row([match v.public_ip { .Known(ip) => ip.text(), .Failed(why) => why.clone(), .Unknown => "Unknown", .Loading => "Loading" }])
+    o.add(["latency"])
+    o.hist(v.gateway_hist)
+    o.add(["|"])
+    o.hist(v.internet_hist)
+    o.end()
+    o.add(["traffic"])
+    o.hist(v.rx_hist)
+    o.add(["|"])
+    o.hist(v.tx_hist)
+    o.end()
+    for a in v.adapters {
+        o.add(["adapter", w(a.index), u(a.luid), a.name.clone(), a.description.clone(), a.kind.label(), yes(a.up), yes(a.hardware), mac(a.mac)])
+        for x in a.ipv4 { o.add([x.0.text(), u(x.1.to_u64())]) }
+        for x in a.ipv6 { o.add([x.0.text(), u(x.1.to_u64())]) }
+        for x in a.gateways { o.add([x.text()]) }
+        for x in a.dns { o.add([x.text()]) }
+        o.add([a.dns_suffix.clone(), yes(a.dhcp), if a.dhcp_server is .Some(x) { x.text() } else { "-" }, ou(a.lease_obtained), ou(a.lease_expires)])
+        o.row([w(a.mtu), u(a.link_rx_bps), u(a.link_tx_bps), u(a.rx_bytes), u(a.tx_bytes), d(a.rx_ps), d(a.tx_ps), w(a.metric)])
+    }
+    if v.wifi is .Some(i) {
+        o.add(["wifi", i.interface.clone(), yes(i.connected), os_(i.ssid), mac(i.bssid), u(i.signal.to_u64()), if i.rssi is .Some(r) { "$r" } else { "-" }, ou32(i.channel), of(i.band_ghz)])
+        o.row([i.phy.clone(), i.security.clone(), of(i.rx_mbps), of(i.tx_mbps), os_(i.note)])
+    }
+}
+
+priv fn Out.device(mut o: Out, x: net.Device) {
+    o.add(["device", x.key.clone(), x.ip.text(), mac(x.mac), os_(x.vendor), yes(x.randomized_mac), os_(x.hostname), os_(x.mdns), os_(x.netbios)])
+    if x.upnp is .Some(p) { o.add([os_(p.friendly_name), os_(p.manufacturer), os_(p.model), os_(p.device_type)]) }
+    o.add(x.services)
+    o.add([os_(x.custom_name), os_(x.remembered), x.kind.label(), yes(x.is_gateway), yes(x.is_self), yes(x.online), of(x.rtt_ms), ou8(x.ttl), os_(x.os_hint)])
+    o.add([u(x.first_seen), u(x.last_seen), yes(x.is_new)])
+    for p in x.ports { o.add([u(p.port.to_u64()), p.service.clone(), os_(p.banner)]) }
+    match x.port_scan {
+        .NotScanned => o.add(["-"])
+        .Running { done, total } => o.add(["$done", "$total"])
+        .Done { at } => o.add([u(at)])
+    }
+    o.hist(x.ping_hist)
+    o.row([x.display_name()])
+}
+
+priv fn Out.network(mut o: Out, name: str, v: net.NetView) {
+    o.overview(name, v.overview)
+    let t = v.devices
+    o.add(["devices", if t.subnet is .Some(s) { "${s.0.text()}/${s.1}" } else { "-" }, os_(t.interface), e(t.phase), f(t.progress), w(t.hosts_total), o.t(t.started), ou(t.finished)])
+    o.row([os_(t.note), os_(t.error)])
+    for x in t.devices { o.device(x) }
+    o.row(["conns", u(v.conns.conns.len()), o.t(v.conns.updated), os_(v.conns.error)])
+    for x in v.conns.conns {
+        o.add(["conn", x.proto.label(), x.local.text(), if x.remote is .Some(r) { r.text() } else { "-" }, if x.state is .Some(s) { e(s) } else { "-" }])
+        o.row([w(x.pid), x.scope.label(), os_(x.remote_host)])
+    }
+    o.row(["nearby", yes(v.wifi.scanning), os_(v.wifi.error), o.t(v.wifi.at)])
+    for x in v.wifi.networks { o.row(["net", x.ssid.clone(), net.mac_str(x.bssid), "${x.rssi}", u(x.signal.to_u64()), w(x.channel), f(x.band_ghz), x.security.clone(), yes(x.connected)]) }
+}
+
+priv fn Out.drives(mut o: Out, name: str, v: storage.Drives) {
+    o.add(["drives", name.clone(), o.t(v.updated), o.t(v.disks_updated), o.t(v.rates_updated), os_(v.error)])
+    o.hist(v.read_hist)
+    o.add(["|"])
+    o.hist(v.write_hist)
+    o.end()
+    for x in v.volumes {
+        o.add(["volume", letter(x.letter), x.root.clone(), x.guid_path.clone(), x.label.clone(), x.fs.clone(), x.kind.label(), u(x.total), u(x.free), w(x.cluster), w(x.serial)])
+        o.add([yes(x.read_only), yes(x.compressed), yes(x.is_system), yes(x.has_pagefile)])
+        for n in x.disks { o.add([w(n)]) }
+        o.row([d(x.read_ps), d(x.write_ps), f(x.active)])
+    }
+    for x in v.disks {
+        o.add(["disk", w(x.number), x.model.clone(), x.serial.clone(), x.firmware.clone(), x.bus.label(), e(x.media), u(x.size), yes(x.removable), if x.trim is .Some(b) { yes(b) } else { "-" }, e(x.style)])
+        o.row([of(x.temperature_c), of(x.temperature_warn_c), f(x.active), d(x.read_ps), d(x.write_ps), f(x.queue), f(x.latency_ms)])
+        let h = x.health
+        o.add(["health", e(h.status), ou8(h.wear_percent), ou8(h.available_spare), ou(h.power_on_hours), ou(h.power_cycles), ou(h.unsafe_shutdowns), ou(h.media_errors), ou(h.data_read), ou(h.data_written)])
+        o.row([yes(h.needs_admin), yes(h.unread), os_(h.note)])
+        for p in x.partitions { o.row(["part", w(p.number), u(p.offset), u(p.length), if p.kind is .Other(n) { n.clone() } else { e(p.kind) }, letter(p.letter), p.label.clone()]) }
+        o.add(["activity"])
+        o.hist(x.active_hist)
+        o.add(["|"])
+        o.hist(x.read_hist)
+        o.add(["|"])
+        o.hist(x.write_hist)
+        o.end()
+    }
+}
+
+priv fn Out.tree(mut o: Out, t: storage.SpaceTree) {
+    o.add(["tree", t.root_path.clone(), u(t.nodes.len()), w(t.denied_dirs), w(t.skipped_links), u((t.elapsed * 1.0e9).to_u64()), u(t.scanned_at)])
+    for c in t.categories { o.add([c.category.label(), u(c.bytes), u(c.files)]) }
+    for id in t.largest { o.add([w(id)]) }
+    o.end()
+    for n in t.nodes {
+        o.add(["node", n.name.clone(), e(n.kind), u(n.size), w(n.files), w(n.dirs), w(n.parent), u(n.modified), yes(n.denied), yes(n.removed)])
+        for c in n.children { o.add([w(c)]) }
+        o.end()
+    }
+}
+
+priv fn Out.storage(mut o: Out, name: str, sim: StorSim, t: f64) {
+    let v = sim.view_at(t, o.zero)
+    o.drives(name, v.drives)
+    let s = v.space
+    o.add(["space", yes(s.scanning), os_(s.target), o.t(s.started), os_(s.error), u(s.progress.files), u(s.progress.dirs), u(s.progress.bytes), s.progress.current.clone(), u(s.progress.expected_bytes)])
+    for x in s.progress.top { o.add([x.0.clone(), u(x.1)]) }
+    o.end()
+    if s.tree is .Some(_) && sim.tree is .Some(tree) { o.tree(tree) }
+    let c = v.cleanup
+    let q = c.sense
+    o.add(["cleanup", yes(c.scanning), yes(c.sense_loaded), u(c.freed), o.t(c.updated), yes(q.available), yes(q.managed), yes(q.enabled), w(q.cadence_days)])
+    o.row([yes(q.delete_temp_files), w(q.recycle_bin_days), w(q.downloads_days), w(q.cloud_days), os_(q.error)])
+    for i in c.items {
+        o.add(["item", i.id.clone(), i.title.clone(), i.detail.clone()])
+        o.add(i.paths)
+        o.row([ou(i.size), u(i.files), e(i.action), e(i.safety), yes(i.needs_admin), yes(i.busy), os_(i.result), yes(i.result_ok)])
+    }
+}
+
+priv fn Out.graphics(mut o: Out, t: f32) needs { os.Host } {
+    let v = gpu.demo_view(t, "", os.now())
+    for g in v.gpus {
+        o.add(["gpu", f(t), u(g.key), g.name.clone(), f(g.util), ou(g.dedicated_used), ou(g.dedicated_total), ou(g.shared_used), ou(g.shared_total)])
+        o.row([of(g.sensors.temp_c), of(g.sensors.power_w)])
+        o.add(["gpu-hist"])
+        o.hist(g.util_hist)
+        o.add(["|"])
+        o.hist(g.mem_hist)
+        o.add(["|"])
+        o.hist(g.temp_hist)
+        o.add(["|"])
+        o.hist(g.power_hist)
+        o.end()
+        for x in g.engines {
+            o.add(["engine", x.name.clone(), f(x.util)])
+            o.hist(x.hist)
+            o.end()
+        }
+    }
+    for p in v.procs { o.row(["gpu-proc", w(p.pid), u(p.gpu), f(p.util), p.engine.clone(), u(p.dedicated), u(p.shared)]) }
+}
+
+/// All of it, for a PC as `words` say.
+pub fn dump(words: Words) -> str needs { os.Host } {
+    let o = Out { b: std.text.Builder.new(), zero: os.Instant { ns: 30 * 86_400 * 1_000_000_000 } }
+    for i in 0..256u64 { o.add([d(wave(i.to_f64() * 0.0371 - 3.3)), d(noise(i, i.to_i64() * 7 - 900))]) }
+    o.end()
+    if !(words.fresh || words.empty || words.error) {
+        for t in [-89.0f64, 0.0f64, 1.0f64, 2.5f64, 7.300000000000001f64, 33.0f64, 61.7f64, 3599.0f64] { o.snapshot(t) }
+        for i in icons() { o.row(["icon", i.path.clone(), u(fnv(i.picture.rgba))]) }
+        for t in [0.0f32, 0.016666668f32, 1.5f32, 33.3f32, 600.0f32] { o.graphics(t) }
+    }
+    let tv = devices()[7].key.clone()
+    let ip = v4(192, 168, 1, 40)
+    let zero = o.zero
+    let idle = NetSim { words }
+    for t in [0.0f64, 1.0f64, 7.3f64, 200.0f64] { o.network("idle", idle.view_at(t, zero)) }
+    let scan = NetSim { words, scan: .Some(ScanRun { start: 2.0 }) }
+    for t in [2.0f64, 2.9f64, 4.5f64, 6.2f64, 7.9f64, 8.0f64, 30.0f64] { o.network("scan", scan.view_at(t, zero)) }
+    let stopped = NetSim { words, scan: .Some(ScanRun { start: 2.0, stopped: .Some(3.7) }) }
+    o.network("stopped", stopped.view_at(4.0, zero))
+    let asked = NetSim {
+        words, ports: [PortRun { ip, start: 1.5 }], watched: .Some(Watched { key: tv.clone(), since: 2.2 }), public: .Some(1.0), wifi: .Some(1.0)
+        names: [Named { key: tv.clone(), name: .Some("Big screen") }]
+    }
+    for t in [1.5f64, 2.6f64, 3.9f64, 9.0f64, 130.0f64] { o.network("asked", asked.view_at(t, zero)) }
+
+    let seen = StorSim { words, shown: .Some(Shown { root: "C:\\", done: -1500.0 }), tree: .Some(tree("C:\\", -1500.0)) }
+    for t in [0.0f64, 1.0f64, 7.3f64, 200.0f64] { o.storage("idle", seen, t) }
+    o.storage("first", StorSim { words }, 0.0)
+    let analyze = StorSim { words, space: .Some(SpaceRun { root: "G:\\", start: 2.0 }) }
+    for t in [2.0f64, 2.5f64, 4.4f64, 5.9f64, 6.1f64] { o.storage("analyze", analyze, t) }
+    seen.space = .Some(SpaceRun { root: "C:\\Users\\alex", start: 2.0, stopped: .Some(3.0) })
+    o.storage("cancelled", seen, 4.0)
+    let measure = StorSim { words, scan: .Some(1.0), refresh: .Some(1.0) }
+    for t in [1.0f64, 1.2f64, 2.3f64, 3.0f64, 4.0f64] { o.storage("measure", measure, t) }
+    let sense = sense_now()
+    sense.enabled = false
+    let clean = StorSim {
+        words, cleaned: [Cleaned { id: "temp", start: 1.0 }, Cleaned { id: "node-modules", start: 1.6 }], sense: .Some(move sense)
+        labels: [Labelled { root: "S:\\", label: "Bench" }]
+    }
+    for t in [1.2f64, 2.6f64, 3.4f64] { o.storage("clean", clean, t) }
+    o.b.to_str()
+}

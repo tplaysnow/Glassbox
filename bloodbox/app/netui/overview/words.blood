@@ -1,0 +1,289 @@
+/// What the Overview page says at the moment. Making these texts takes memory and time, and most frames show the same
+/// ones as the frame before: so they are made again only when the network's data changed or a second has passed (some
+/// say how long ago something was). Port of the parts of src/netui/overview.rs that make text.
+namespace netui.overview
+
+/// What texts were made from. While `gens` are 0 nobody counts the changes, so everything counts as new.
+@derive(Copy, Eq)
+pub struct Fresh { gens: [u64; 4] = [0; 4], second: u64 = 0 }
+
+/// True if texts that were made for `was` may be out of date by now.
+pub fn Fresh.stale(mut was: Fresh, v: net.NetView) -> bool needs { std.sys.Clock } {
+    let now = Fresh { gens: v.gens, second: os.unix_now() }
+    let same = now == was && now.gens != [0; 4]
+    was = now
+    !same
+}
+
+/// A row that says what something is; a click copies `copy`, if there is one.
+@derive(Eq, Show)
+pub struct Kv { pub key: str, pub value: str, pub copy: Option<str> = .None }
+
+pub fn kv(key: str, move value: str) -> Kv { Kv { key: key.clone(), value: move value } }
+pub fn kv_copy(key: str, move value: str, move copy: str) -> Kv { Kv { key: key.clone(), value: move value, copy: .Some(move copy) } }
+
+/// A value at the right of the hero with a quiet line below it.
+priv struct Cell { value: str = "", copy: Option<str> = .None, sub: str = "" }
+priv struct Chip { text: str, tint: gui.Color, glow: bool = false }
+/// Download or upload: the graph, and what stands beside it.
+priv struct Flow { values: Vec<f32> = [], peak: f32 = 0.0, rate: fmt.Parts = fmt.Parts { value: "", unit: "" }, sub: str = "", total: str = "" }
+/// An adapter in "Other connections".
+priv struct Other { index: u32, kind: net.LinkKind, name: str, ip: str, sub: str }
+/// A device as a dot on the card.
+@derive(Copy)
+priv struct Dot { kind: net.DeviceKind, online: bool, is_new: bool, rank: u64 }
+
+priv struct Words {
+    fresh: Fresh = Fresh {}
+    /// "2 of 5 adapters up"
+    count: str = ""
+    addresses: Vec<Kv> = []
+    config: Vec<Kv> = []
+    wifi: Vec<Kv> = []
+    others: Vec<Other> = []
+    /// The quiet line of the panel at the lower right.
+    side: str = ""
+    // The hero.
+    down: bool = false
+    name: str = ""
+    line: str = ""
+    chips: Vec<Chip> = []
+    pc: Cell = Cell {}
+    router: Cell = Cell {}
+    dns: Cell = Cell {}
+    public_ip: str = ""
+    // The cards.
+    flows: [Flow; 2] = [Flow {}, Flow {}]
+    latency: Latency = Latency {}
+    devices: Devices = Devices {}
+    // Wi‑Fi's signal.
+    signal: str = ""
+    signal_bits: str = ""
+}
+
+priv struct Latency {
+    /// The highest round trip, with some room.
+    max: f32 = 0.0
+    /// One lost ping shouldn't blank the number: the latest answer of the last few rounds.
+    recent: Option<f32> = .None
+    value: str = ""
+    unit: str = ""
+    has_router: bool = false
+    /// Two ways to say it: the first line with internet and DNS, if there is room for it, or only with the internet.
+    long: str = ""
+    short: str = ""
+    below_long: str = ""
+    below_short: str = ""
+}
+
+priv struct Devices {
+    online: u64 = 0
+    count: str = ""
+    subnet: str = ""
+    /// "Scanning… 37%"
+    progress: str = ""
+    sub: str = ""
+    scanned: str = ""
+    dots: Vec<Dot> = []
+}
+
+priv fn refresh(mut w: Words, v: net.NetView) needs { os.Host, desk.Pc } {
+    if !w.fresh.stale(v) { return }
+    let ov = v.overview
+    let up: u64 = 0
+    for a in ov.adapters { if a.up && a.kind != .Loopback { up += 1 } }
+    w.count = "$up of ${ov.adapters.len()} adapters up"
+    w.addresses.clear()
+    w.config.clear()
+    w.wifi.clear()
+    w.chips.clear()
+    if ov.primary_adapter() is .Some(a) {
+        address_rows(mut w.addresses, ov, a)
+        config_rows(mut w.config, a)
+        hero_words(mut w, ov, a)
+    }
+    if ov.wifi is .Some(s) { wifi_rows(mut w.wifi, s); signal_words(mut w, s) }
+    w.others.clear()
+    for i in other_adapters(ov) {
+        let a = ov.adapters[i]
+        w.others.push(Other { index: a.index, kind: a.kind, name: a.name.clone(), ip: ip_text(a), sub: "${a.kind.label()} · ${clean_description(a.description)}" })
+    }
+    w.side = if ov.wifi is .Some(s) { clean_description(s.interface) } else if w.others.is_empty() { "" } else { "${w.others.len()} active" }
+    w.public_ip = if ov.public_ip is .Known(ip) { ip.text() } else { "" }
+    flow_words(mut w.flows[0], ov.rx_hist, if ov.primary_adapter() is .Some(a) { a.rx_ps } else { 0.0 }, if ov.primary_adapter() is .Some(a) { a.rx_bytes } else { 0 }, "received")
+    flow_words(mut w.flows[1], ov.tx_hist, if ov.primary_adapter() is .Some(a) { a.tx_ps } else { 0.0 }, if ov.primary_adapter() is .Some(a) { a.tx_bytes } else { 0 }, "sent")
+    w.latency = latency_words(ov)
+    device_words(mut w.devices, v.devices)
+}
+
+/// The "Addresses" column of the Connection panel.
+priv fn address_rows(mut rows: Vec<Kv>, ov: net.Overview, a: net.Adapter) {
+    if a.first_ipv4() is .Some(x) {
+        rows.push(kv_copy("IPv4 address", "${x.0}/${x.1}", x.0.text()))
+        rows.push(kv("Subnet mask", mask(x.1).text()))
+    } else { rows.push(kv("IPv4 address", "None")) }
+    if global_v6(a) is .Some(ip) { rows.push(kv_copy("IPv6 address", ip.text(), ip.text())) } else { rows.push(kv("IPv6 address", if a.ipv6.is_empty() { "Not configured" } else { "Link-local only" })) }
+    if a.mac is .Some(m) { rows.push(kv_copy("MAC address", net.mac_str(m), net.mac_str(m))) }
+    if a.gateway_v4() is .Some(gw) {
+        rows.push(kv_copy("Gateway", gw.text(), gw.text()))
+        if ov.gateway_mac is .Some(m) {
+            rows.push(kv_copy("Router", if ov.gateway_vendor is .Some(vendor) { "$vendor · ${net.mac_str(m)}" } else { net.mac_str(m) }, net.mac_str(m)))
+        }
+    } else { rows.push(kv("Gateway", "None")) }
+    if a.dns.is_empty() { return }
+    rows.push(kv_copy("DNS servers", if a.dns.len() > 1 { "${a.dns[0]}  +${a.dns.len() - 1}" } else { a.dns[0].text() }, dns_text(a)))
+}
+
+/// The "Configuration" column.
+priv fn config_rows(mut rows: Vec<Kv>, a: net.Adapter) needs { os.Host, desk.Pc } {
+    rows.push(kv("Type", a.kind.label()))
+    rows.push(kv("Adapter", clean_description(a.description)))
+    if a.dhcp {
+        rows.push(if a.dhcp_server is .Some(d) { kv_copy("DHCP server", d.text(), d.text()) } else { kv("Addressing", "DHCP") })
+        if a.lease_obtained is .Some(t) && t > 0 { rows.push(kv("Lease obtained", when(t))) }
+        if a.lease_expires is .Some(t) && t > 0 { rows.push(kv("Lease expires", when(t))) }
+    } else { rows.push(kv("Addressing", "Static (manual)")) }
+    if !a.dns_suffix.is_empty() { rows.push(kv("DNS suffix", a.dns_suffix.clone())) }
+    if a.mtu > 0 { rows.push(kv("MTU", "${a.mtu} bytes")) }
+    let speed = link_speed(a)
+    if !speed.is_empty() { rows.push(kv("Link speed", move speed)) }
+}
+
+priv fn wifi_rows(mut rows: Vec<Kv>, w: net.WifiStatus) {
+    if w.ssid is .Some(s) && !s.is_empty() { rows.push(kv_copy("Network", s.clone(), s.clone())) } else { rows.push(kv("Network", "Hidden by Windows")) }
+    if w.bssid is .Some(b) { rows.push(kv_copy("BSSID", net.mac_str(b), net.mac_str(b))) }
+    if w.channel is .Some(c) { rows.push(kv("Channel", if w.band_ghz is .Some(b) { "$c · ${band_str(b)} GHz" } else { "$c" })) }
+    if !w.phy.is_empty() { rows.push(kv("Standard", w.phy.clone())) }
+    if !w.security.is_empty() { rows.push(kv("Security", w.security.clone())) }
+    if w.rx_mbps is .Some(r) { rows.push(kv("Link rate", if w.tx_mbps is .Some(t) { "↓ ${fmt.f0(r)}  ↑ ${fmt.f0(t)} Mbps" } else { "${fmt.f0(r)} Mbps" })) }
+}
+
+priv fn signal_words(mut w: Words, s: net.WifiStatus) {
+    w.signal = "${s.signal}"
+    w.signal_bits = if s.rssi is .Some(r) { "${signed(r)} dBm" } else { "" }
+    if s.band_ghz is .Some(b) {
+        if !w.signal_bits.is_empty() { w.signal_bits.push(" · ") }
+        w.signal_bits.push("${band_str(b)} GHz")
+    }
+}
+
+priv const NEUTRAL: gui.Color = gui.rgb(150, 150, 172)
+
+priv fn hero_words(mut w: Words, ov: net.Overview, a: net.Adapter) {
+    w.down = internet_down(ov)
+    w.name = network_name(ov, a)
+    w.line = ""
+    if w.name != a.name { w.line.push("${a.name}  ·  ") }
+    w.line.push(clean_description(a.description))
+    let speed = std.num.max(a.link_rx_bps, a.link_tx_bps)
+    if speed > 0 { w.line.push("  ·  ${fmt.bits(speed)}") }
+    w.line.push(if a.dhcp { "  ·  DHCP" } else { "  ·  Static IP" })
+
+    w.chips.push(Chip { text: a.kind.label(), tint: link_color(a.kind), glow: true })
+    if global_v6(a) is .Some(_) { w.chips.push(Chip { text: "IPv6", tint: NEUTRAL }) }
+    for v in ov.adapters {
+        if !v.up || v.kind != .Vpn || v.index == a.index { continue }
+        if v.first_ipv4() is .Some(x) && !net.is_link_local(x.0) {
+            let label = single_spaced_ends(until_bracket(v.name))
+            w.chips.push(Chip { text: if label.is_empty() || label.len() > 18 { "VPN" } else { "$label VPN" }, tint: glass.PURPLE })
+            break
+        }
+    }
+
+    w.pc = Cell { value: "No IPv4 address", sub: if ov.hostname.is_empty() { "This computer" } else { ov.hostname.clone() } }
+    if a.first_ipv4() is .Some(x) { w.pc.value = "${x.0}/${x.1}"; w.pc.copy = .Some(x.0.text()) }
+
+    let gw = a.gateway_v4()
+    w.router = Cell { value: "None" }
+    if gw is .Some(g) { w.router.value = g.text(); w.router.copy = .Some(g.text()) }
+    w.router.sub = match (ov.gateway_vendor, ov.gateway_ms) {
+        (.Some(vendor), .Some(_)) => "$vendor · ${fmt.ms(ov.gateway_ms)}"
+        (.Some(vendor), .None) => vendor.clone()
+        (.None, .Some(_)) => "Responds in ${fmt.ms(ov.gateway_ms)}"
+        (.None, .None) => if gw is .Some(_) { "Default gateway" } else { "No default gateway" }
+    }
+
+    let more = a.dns.len().saturating_sub(1)
+    w.dns = Cell { value: "None", sub: "Not configured" }
+    if a.dns.is_empty() { return }
+    w.dns.value = a.dns[0].text()
+    w.dns.copy = .Some(dns_text(a))
+    let own = a.dns[0] is .V4(d) && gw == .Some(d)
+    w.dns.sub = if own { if more == 0 { "Your router" } else { "Your router  +$more" } } else if more > 0 { "+$more more" } else if ov.dns_ms is .Some(_) { "Responds in ${fmt.ms(ov.dns_ms)}" } else { "Name server" }
+}
+
+/// A VPN's name up to the first bracket.
+priv fn until_bracket(name: str) -> str {
+    for i in 0..name.len() { if name.byte(i) == '[' || name.byte(i) == '(' { return name[0..i].clone() } }
+    name.clone()
+}
+
+/// `s` without white space at its ends.
+priv fn single_spaced_ends(s: str) -> str {
+    let (from, to): (Option<u64>, u64) = (.None, 0)
+    let at: u64 = 0
+    for c in s.chars() {
+        let after = at + std.text.scalar_len(s.byte(at))
+        if !std.text.is_whitespace(c) {
+            if from is .None { from = .Some(at) }
+            to = after
+        }
+        at = after
+    }
+    if from is .Some(f) { s[f..to].clone() } else { "" }
+}
+
+priv fn flow_words(mut f: Flow, hist: [f32], now: f64, total: u64, verb: str) {
+    f.values.clear()
+    f.peak = 0.0
+    for v in hist {
+        let x = if std.f32.is_finite(v) { std.f32.max(v, 0.0) } else { 0.0 }
+        f.values.push(x)
+        f.peak = std.f32.max(f.peak, x)
+    }
+    f.rate = fmt.rate_parts(now)
+    f.sub = if f.peak > 0.0 { "Peak ${fmt.rate(f.peak.to_f64())}" } else { "Idle" }
+    f.total = if total > 0 { "${fmt.bytes(total)} $verb" } else { "" }
+}
+
+/// The router's round trip big, the internet's and DNS' below it, then the router's loss and jitter from the history.
+priv fn latency_words(ov: net.Overview) -> Latency {
+    let l = Latency { max: 1.0, recent: ov.gateway_ms }
+    let h = ov.gateway_hist
+    for v in h { if std.f32.is_finite(v) { l.max = std.f32.max(l.max, v) } }
+    l.max *= 1.35
+    if ov.primary_adapter() is .Some(a) && a.gateway_v4() is .Some(_) { l.has_router = true }
+    for i in 0..std.num.min(h.len(), 3) {
+        let v = h[h.len() - 1 - i]
+        if l.recent is .None && std.f32.is_finite(v) { l.recent = .Some(v) }
+    }
+    l.value = "—"
+    if l.recent is .Some(v) && std.f32.is_finite(v) { l.value = if v < 10.0 { fmt.f1(v) } else { fmt.f0(v) }; l.unit = "ms" }
+    l.short = "Internet ${fmt.ms(ov.internet_ms)}"
+    l.long = "${l.short} · DNS ${fmt.ms(ov.dns_ms)}"
+    l.below_long = "Measuring…"
+    l.below_short = "DNS ${fmt.ms(ov.dns_ms)}"
+    if loss_jitter(h) is .Some(x) {
+        l.below_long = "Router loss ${fmt.f0(x.0)}% · jitter ${fmt.ms(.Some(x.1))}"
+        l.below_short.push(" · ${fmt.f0(x.0)}% loss")
+    }
+    l
+}
+
+priv fn device_words(mut w: Devices, t: net.DeviceTable) needs { std.sys.Clock } {
+    w.online = t.online()
+    w.count = "${w.online}"
+    w.subnet = if t.subnet is .Some(s) { "${s.0}/${s.1}" } else { "" }
+    w.progress = "Scanning… ${fmt.f0(std.f32.round(std.f32.clamp(t.progress, 0.0, 1.0) * 100.0))}%"
+    let (total, fresh): (u64, u64) = (t.devices.len(), 0)
+    for d in t.devices { if d.is_new && d.online { fresh += 1 } }
+    w.sub = if fresh == 1 { "1 new device" } else if fresh > 1 { "$fresh new devices" } else if total > w.online { "${total - w.online} offline" } else if w.subnet.is_empty() { "On this network" } else { w.subnet.clone() }
+    w.scanned = if t.finished is .Some(f) { "Scanned ${fmt.ago(f)}" } else { "" }
+    w.dots.clear()
+    for d in t.devices {
+        // The router first, then this PC, then what is online; each by address.
+        let later: u64 = (if d.is_gateway { 0u64 } else { 4 }) + (if d.is_self { 0u64 } else { 2 }) + (if d.online { 0u64 } else { 1 })
+        w.dots.push(Dot { kind: d.kind, online: d.online, is_new: d.is_new, rank: (later << 32) | d.ip.bits().to_u64() })
+    }
+    w.dots.sort_by_key { d => d.rank }
+}

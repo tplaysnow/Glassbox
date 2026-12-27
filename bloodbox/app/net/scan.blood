@@ -1,0 +1,181 @@
+/// LAN discovery ("a light nmap for your own network"), device identification and port scans. Port of `src/net/scan.rs`.
+/// Only ever scans private IPv4 subnets this PC is directly attached to.
+///
+/// A sweep has two phases:
+/// 1. Discovering: who answers ARP. Cached neighbors are re-confirmed directly (ResolveIpNetEntry2), every
+///    other address gets one 1-byte UDP datagram to the discard port, which makes Windows ARP for it (up to
+///    3 tries); the neighbor table is harvested every 100 ms. Kicks are paced (≤ 128 addresses in flight,
+///    ~250/s) so the kernel's neighbor cache isn't flooded and Wi-Fi isn't swamped with broadcasts.
+///    Answering ARP = online: many phones ignore ping.
+/// 2. Identifying, all at once: ping + reverse DNS per device, one NetBIOS node-status query per device,
+///    one mDNS reverse lookup per device, one DNS-SD browse, one SSDP search (+ the UPnP descriptions it
+///    points to) and a TCP connect probe of a few telltale ports. Results stream into the table as they land.
+///
+/// Everything with a socket runs on the caller's thread (see `sockets.blood`); only calls that can do nothing but
+/// wait have threads of their own (see `crew.blood`).
+namespace net.scan
+
+priv struct Run {
+    t: ScanTarget
+    sink: net.ScanSink
+    known: net.known.Store
+    cancel: os.Flag
+    /// The store knew at least one device before this scan, so never-seen devices are "new".
+    had_known: bool
+    self_ips: Vec<std.sys.Ipv4Addr>
+    hostname: str
+}
+
+/// Discover and identify devices on `target`, streaming results into `sink`. Blocking; honours `cancel`.
+/// Sets phase/progress on the table, ends in ScanPhase.Done (or Idle when cancelled).
+pub fn sweep(move target: ScanTarget, sink: net.ScanSink, known: net.known.Store, cancel: os.Flag) needs { os.Host } {
+    let ov = sink.overview()
+    let self_ips: Vec<std.sys.Ipv4Addr> = [target.local_ip]
+    for a in ov.adapters { for x in a.ipv4 { if !self_ips.contains(x.0) { self_ips.push(x.0) } } }
+    let had_known = known.with() { mut k => !k.is_empty() }
+    let r = Run { t: move target, sink, known, cancel, had_known, self_ips, hostname: ov.hostname.clone() }
+    begin(r)
+    let found = discover(r)
+    if !cancel.is_set() {
+        sink.with() { mut tab =>
+            tab.phase = .Identifying
+            tab.progress = std.f32.max(tab.progress, DISCOVERY_SHARE)
+        }
+        let ips = [a.ip for a in found.all]
+        ips.push(r.t.local_ip)
+        tidy(mut ips) { a, b => a.bits() <= b.bits() }
+        identify(r, ips)
+    }
+    finish(r)
+}
+
+/// On the scanned subnet, and private (a misconfigured /8 mustn't reach public addresses).
+priv fn in_subnet(r: Run, ip: std.sys.Ipv4Addr) -> bool { is_host(ip.bits(), r.t.network.bits(), r.t.prefix) && net.is_private(ip) }
+
+/// Reset the table for this scan: previous devices stay, offline until re-confirmed; this PC goes in first.
+priv fn begin(r: Run) needs { os.Host } {
+    let now = os.unix_now()
+    let key = key_for(r.t.local_ip, r.t.local_mac)
+    // This PC is recorded in the store by `finish`, like every other device it saw.
+    let (name, first) = r.known.with() { mut k => (k.name(key), k.first_seen(key) ?? now) }
+    let started = os.now()
+    r.sink.with() { mut tab =>
+        let same_net = tab.subnet == .Some((r.t.network, r.t.prefix)) && (tab.interface ?? "") == r.t.iface_name
+        if !same_net { tab.devices.clear() }
+        tab.subnet = .Some((r.t.network, r.t.prefix))
+        tab.interface = .Some(r.t.iface_name.clone())
+        tab.phase = .Discovering
+        tab.progress = 0.0
+        tab.hosts_total = r.t.hosts.len().to_u32()
+        tab.started = .Some(started)
+        tab.note = r.t.note.clone()
+        tab.error = .None
+        for d in mut tab.devices {
+            d.online = false
+            d.rtt_ms = .None
+            d.model_hint = .None
+            d.server_hint = .None
+        }
+        let i = upsert(mut tab, key, r.t.local_ip, r.t.local_mac)
+        tab.devices[i].is_self = true
+        tab.devices[i].online = true
+        tab.devices[i].last_seen = now
+        tab.devices[i].first_seen = first
+        tab.devices[i].custom_name = name.clone()
+        if !r.hostname.is_empty() { tab.devices[i].hostname = .Some(r.hostname.clone()) }
+        classify.apply(mut tab.devices[i])
+        sort(mut tab)
+    }
+}
+
+/// What the store says about a device that was just seen.
+priv struct Memory { key: str, name: Option<str>, label: Option<str>, first: u64, is_new: bool }
+
+/// Add confirmed-online devices to the table (and the known store), with the current progress.
+priv fn admit(r: Run, list: Vec<Answer>, progress: f32) needs { os.Host } {
+    let now = os.unix_now()
+    // Only this thread admits devices, so the keys can't go stale before the table write below.
+    let keys: Vec<str> = if list.is_empty() { [] } else { r.sink.with() { mut tab => assign_keys(tab, list) } }
+    let all: Vec<Memory> = if list.is_empty() { [] } else {
+        r.known.with() { mut k =>
+            let all: Vec<Memory> = Vec.with_capacity(keys.len())
+            for key in keys {
+                let is_new = k.seen(key, now, .None)
+                // Older stores kept vendor fallbacks ("HP device") as labels: those aren't names.
+                let label = k.label(key)
+                if label is .Some(l) && l.ends_with(" device") { label = .None }
+                all.push(Memory { key: key.clone(), name: k.name(key), label, first: k.first_seen(key) ?? now, is_new: is_new && r.had_known })
+            }
+            all
+        }
+    }
+    r.sink.with() { mut tab =>
+        for j in 0..all.len() {
+            let ip = list[j].ip
+            let own = r.self_ips.contains(ip)
+            let i = upsert(mut tab, all[j].key, ip, .Some(list[j].mac))
+            tab.devices[i].online = true
+            tab.devices[i].last_seen = now
+            tab.devices[i].first_seen = all[j].first
+            tab.devices[i].custom_name = all[j].name.clone()
+            tab.devices[i].remembered = all[j].label.clone()
+            tab.devices[i].is_new = (tab.devices[i].is_new || all[j].is_new) && !own
+            tab.devices[i].is_gateway = r.t.gateway == .Some(ip)
+            tab.devices[i].is_self = own
+            classify.apply(mut tab.devices[i])
+        }
+        tab.progress = std.f32.max(tab.progress, progress)
+        if !all.is_empty() { sort(mut tab) }
+    }
+}
+
+/// Record the sightings with their final names, save the store, sort and close the scan.
+priv fn finish(r: Run) needs { os.Host } {
+    let now = os.unix_now()
+    let cancelled = r.cancel.is_set()
+    // Only names the devices announced themselves: a sweep that missed a name must not replace the
+    // remembered one with a vendor fallback ("Sonos device").
+    let labels: Vec<(str, str)> = r.sink.with() { mut tab =>
+        let out: Vec<(str, str)> = []
+        for d in tab.devices {
+            if !d.online || d.key.starts_with("ip:") { continue }
+            if d.discovered_name() is .Some(label) && !proto.is_ipv4(label) { out.push((d.key.clone(), label)) }
+        }
+        out
+    }
+    r.known.with() { mut k => for (key, label) in labels { let _ = k.seen(key, now, .Some(label.clone())) } }
+    // File I/O without the store's lock: a rename on the UI thread must never wait for the disk.
+    r.known.snapshot().write()
+    r.sink.with() { mut tab =>
+        sort(mut tab)
+        tab.phase = if cancelled { .Idle } else { .Done }
+        tab.progress = if cancelled { 0.0 } else { 1.0 }
+        if !cancelled { tab.finished = .Some(now) }
+    }
+}
+
+// ------------------------------------------------------------------ wake
+
+/// Send a Wake-on-LAN magic packet.
+pub fn wake(mac: [u8; 6], broadcast: Option<std.sys.Ipv4Addr>) -> Result<(), str> needs { os.Host } {
+    let .Some(packet) = magic_packet(mac) else { return .Err("That isn't a device's hardware address.") }
+    let s = udp_bound(std.sys.Ipv4Addr.UNSPECIFIED)
+    if s == 0 { return .Err("Couldn't open a socket: ${os.net_error()}") }
+    defer { close_socket(s) }
+    // SOL_SOCKET, SO_BROADCAST
+    if os.Sockets.set_option(s, 0xFFFF, 0x20, std.os.SockOpt { value: 1 }, 4) != 0 { return .Err("Couldn't enable broadcast: ${os.net_error()}") }
+    let targets: Vec<std.sys.Ipv4Addr> = []
+    if broadcast is .Some(b) && !net.is_unspecified(b) { targets.push(b) }
+    targets.push(ipv4(std.u32.MAX))
+    let sent = false
+    for to in targets { for port in [9u16, 7] { if send_to(s, packet, to, port) { sent = true } } }
+    if sent { .Ok(()) } else { .Err("Couldn't send the wake-up packet.") }
+}
+
+/// Six times 0xFF, then the address 16 times. None if it can't be a device's.
+priv fn magic_packet(mac: [u8; 6]) -> Option<Vec<u8>> {
+    if mac == [0; 6] || mac[0] & 1 != 0 { return .None }
+    let p: Vec<u8> = Vec.filled(6, 0xFFu8)
+    for _i in 0..16u64 { p.push_bytes(mac) }
+    .Some(p)
+}

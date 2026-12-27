@@ -1,0 +1,493 @@
+/// Changing one entry in a JSON settings file, and nothing else in it. Port of `src/mcp/connect/jsonc.rs`.
+///
+/// People write these files by hand, with comments, trailing commas and spacing of their own. So this works on
+/// the text: it finds where the members of an object start and end, and adds, replaces or cuts exactly one.
+/// What `put` adds, `cut` takes out again without a trace.
+///
+/// Every change is proved before it is handed out: the old and the new text are parsed, and must say the same
+/// but for that one member.
+namespace mcp.connect.jsonc
+
+/// As deep as the strict parser goes.
+priv const MAX_DEPTH: u32 = 64
+
+@derive(Copy)
+priv struct Member {
+    /// With its quotes.
+    key: mcp.connect.text.Span
+    value: mcp.connect.text.Span
+    /// Where the comma after it is, if there is one.
+    comma: Option<u64>
+}
+
+priv struct Object {
+    /// Where its braces are.
+    open: u64
+    close: u64
+    members: Vec<Member>
+}
+
+// ------------------------------------------------------------------ finding things
+
+/// Steps through JSON text without taking it apart, so a file of many MB costs next to nothing. As strict as the
+/// parser, but for comments and trailing commas.
+priv struct Scan { i: u64 }
+
+priv fn Scan.peek(s: Scan, t: str) -> u8 { mcp.connect.text.peek(t, s.i) }
+
+priv fn Scan.eat(mut s: Scan, t: str, c: u8) -> bool {
+    let hit = s.peek(t) == c
+    if hit { s.i += 1 }
+    hit
+}
+
+/// Skips white space and comments.
+priv fn Scan.gap(mut s: Scan, t: str) fails { mcp.connect.Fail } {
+    while true {
+        let c = s.peek(t)
+        if mcp.connect.text.is_space(c) { s.i += 1 } else if c == '/' { s.comment(t)? } else { return }
+    }
+}
+
+/// Skips a comment. The line break after a `//` comment isn't part of it.
+priv fn Scan.comment(mut s: Scan, t: str) fails { mcp.connect.Fail } {
+    if std.text.matches_at(t, s.i, "//") {
+        let end = std.text.skip_bytes(t, s.i) { b => b != '\n' && b != '\r' }
+        // Readers disagree on whether a CR alone ends it, so nobody can say what comes next.
+        if mcp.connect.text.peek(t, end) == '\r' && mcp.connect.text.peek(t, end + 1) != '\n' { fail .Broken }
+        s.i = end
+    } else if std.text.matches_at(t, s.i, "/*") {
+        let .Ok(end) = try std.text.find_from(t, "*/", s.i + 2) else { fail .Broken }
+        s.i = end + 2
+    } else { fail .Broken }
+}
+
+/// Skips a string with its quotes.
+priv fn Scan.string(mut s: Scan, t: str) -> mcp.connect.text.Span fails { mcp.connect.Fail } {
+    let from = s.i
+    s.i += 1
+    while true {
+        s.i = std.text.skip_bytes(t, s.i) { b => b >= ' ' && b != '"' && b != '\\' }
+        match s.peek(t) {
+            '"' => { s.i += 1; break }
+            '\\' => s.i += match mcp.connect.text.peek(t, s.i + 1) {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => 2
+                'u' => {
+                    for i in s.i + 2..s.i + 6 { if !std.text.is_ascii_hexdigit(mcp.connect.text.peek(t, i)) { fail .Broken } }
+                    6
+                }
+                _ => fail .Broken
+            }
+            _ => fail .Broken
+        }
+    }
+    mcp.connect.text.Span { from, to: s.i }
+}
+
+priv fn Scan.value(mut s: Scan, t: str, depth: u32) -> mcp.connect.text.Span fails { mcp.connect.Fail } {
+    if depth > MAX_DEPTH { fail .Broken }
+    let from = s.i
+    match s.peek(t) {
+        '"' => return s.string(t)?
+        '{' => { let _ = s.object(t, depth, false)? }
+        '[' => s.array(t, depth)?
+        _ => {
+            s.i = std.text.skip_bytes(t, from) { b => std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' }
+            if mcp.json.parse(t[from..s.i]) is .Err(_) { fail .Broken }
+        }
+    }
+    mcp.connect.text.Span { from, to: s.i }
+}
+
+priv fn Scan.array(mut s: Scan, t: str, depth: u32) fails { mcp.connect.Fail } {
+    s.i += 1
+    while true {
+        s.gap(t)?
+        if s.eat(t, ']') { return }
+        let _ = s.value(t, depth + 1)?
+        s.gap(t)?
+        if !s.eat(t, ',') && s.peek(t) != ']' { fail .Broken }
+    }
+}
+
+/// The object that starts here; its members only if `keep`.
+priv fn Scan.object(mut s: Scan, t: str, depth: u32, keep: bool) -> Object fails { mcp.connect.Fail } {
+    let o = Object { open: s.i, close: 0, members: [] }
+    s.i += 1
+    while true {
+        s.gap(t)?
+        if s.eat(t, '}') { break }
+        if s.peek(t) != '"' { fail .Broken }
+        let key = s.string(t)?
+        s.gap(t)?
+        if !s.eat(t, ':') { fail .Broken }
+        s.gap(t)?
+        let value = s.value(t, depth + 1)?
+        s.gap(t)?
+        let at = s.i
+        let comma: Option<u64> = if s.eat(t, ',') { .Some(at) } else { .None }
+        if comma is .None && s.peek(t) != '}' { fail .Broken }
+        if keep { o.members.push(Member { key, value, comma }) }
+    }
+    o.close = s.i - 1
+    o
+}
+
+/// The object that starts at `from`, with its members.
+priv fn object_at(t: str, from: u64) -> Object fails { mcp.connect.Fail } {
+    let s = Scan { i: from }
+    s.object(t, 0, true)?
+}
+
+/// The outermost object.
+priv fn root(t: str) -> Object fails { mcp.connect.Fail } {
+    let s = Scan { i: mcp.connect.text.start(t) }
+    s.gap(t)?
+    if s.peek(t) != '{' {
+        let _ = s.value(t, 0)?
+        s.gap(t)?
+        if s.i == t.len() { fail .Shape } else { fail .Broken }
+    }
+    let o = s.object(t, 0, true)?
+    s.gap(t)?
+    if s.i != t.len() { fail .Broken }
+    o
+}
+
+/// The member called `key`. If there are several, the last one is the one that counts.
+priv fn find(t: str, at: Object, key: str) -> Option<u64> {
+    let i = at.members.len()
+    while i > 0 {
+        i -= 1
+        let k = at.members[i].key
+        let raw: view str = t[k.from + 1..k.to - 1]
+        if raw == key { return .Some(i) }
+        if raw.contains("\\") && mcp.json.parse(t[k.from..k.to]) is .Ok(.Str(s)) && s == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The object at `path`, if there is one.
+priv fn walk(t: str, path: [str]) -> Option<Object> fails { mcp.connect.Fail } {
+    let at = root(t)?
+    for key in path {
+        let .Some(k) = find(t, at, key) else { return .None }
+        let from = at.members[k].value.from
+        if t.byte(from) != '{' { return .None }
+        at = object_at(t, from)?
+    }
+    .Some(at)
+}
+
+// ------------------------------------------------------------------ reading
+
+/// Can an app read this, and are these settings?
+pub fn check(t: str) fails { mcp.connect.Fail } { let _ = root(t)? }
+
+/// All of `t` parsed; comments and trailing commas are allowed.
+pub fn tree(t: str) -> mcp.json.Json fails { mcp.connect.Fail } {
+    match mcp.json.parse(bare(t)?) { .Ok(j) => j, .Err(_) => fail .Broken }
+}
+
+/// The text with spaces for comments and trailing commas, so that a strict parser takes it.
+priv fn bare(t: str) -> str fails { mcp.connect.Fail } {
+    let text: view str = t[mcp.connect.text.start(t)..]
+    let out = std.bytes.of_str(text)
+    let s = Scan { i: 0 }
+    // A comma with nothing but white space and comments after it so far.
+    let open_comma: Option<u64> = .None
+    let before: u8 = ','
+    while s.i < text.len() {
+        let from = s.i
+        let c = s.peek(text)
+        if mcp.connect.text.is_space(c) { s.i += 1; continue }
+        if c == '/' {
+            s.comment(text)?
+            for i in from..s.i { out[i] = ' ' }
+            continue
+        }
+        if c == '"' { let _ = s.string(text)? } else { s.i += 1 }
+        if (c == '}' || c == ']') && open_comma is .Some(at) { out[at] = ' ' }
+        // In `[,]` and `[1,,]` there is nothing before the comma: that stays the mistake it is.
+        open_comma = if c == ',' && before != ',' && before != '[' && before != '{' && before != ':' { .Some(from) } else { .None }
+        before = c
+    }
+    match try out.into_str() { .Ok(s) => s, .Err(_) => fail .Broken }
+}
+
+/// What is at `path`, if anything is.
+pub fn get(t: str, path: [str]) -> Option<mcp.json.Json> fails { mcp.connect.Fail } {
+    if path.len() == 0 { return .Some(tree(t)?) }
+    if mcp.connect.text.blank(t) { return .None }
+    let last = path.len() - 1
+    let .Some(at) = walk(t, path[0..last])? else { return .None }
+    let .Some(k) = find(t, at, path[last]) else { return .None }
+    let v = at.members[k].value
+    .Some(tree(t[v.from..v.to])?)
+}
+
+// ------------------------------------------------------------------ changing
+
+/// `t` with `value` at `path`: replaced if something is there, else added at the end of the object it
+/// belongs in, laid out like the rest of the file.
+pub fn put(t: str, path: [str], value: mcp.json.Json) -> str fails { mcp.connect.Fail } {
+    let new = if mcp.connect.text.blank(t) { "${pretty(nest(path, value))}\n" } else { write(t, path, value)? }
+    prove(t, new, path, .Some(value))?
+    new
+}
+
+/// `t` without what is at `path`.
+pub fn cut(t: str, path: [str]) -> str fails { mcp.connect.Fail } {
+    if path.len() == 0 { fail .Shape }
+    if mcp.connect.text.blank(t) { return t.clone() }
+    let last = path.len() - 1
+    let new = t.clone()
+    // If it is there more than once, taking out only the last would make another one count.
+    for _ in 0..100u64 {
+        let .Some(at) = walk(new, path[0..last])? else { break }
+        let .Some(k) = find(new, at, path[last]) else { break }
+        new = remove(new, at, k)
+    }
+    if new != t { prove(t, new, path, .None)? }
+    new
+}
+
+/// The new text must say exactly what the old one says, but for what is at `path`.
+priv fn prove(old: str, new: str, path: [str], value: Option<view mcp.json.Json>) fails { mcp.connect.Fail } {
+    let want = if mcp.connect.text.blank(old) { mcp.json.obj() } else { tree(old)? }
+    if !apply(mut want, path, value) || tree(new)? != want { fail .Shape }
+}
+
+/// The change `put` (or `cut`, without a value) makes, on the parsed file. False if it can't be made; what is left
+/// of the file is of no use then.
+priv fn apply(mut at: mcp.json.Json, path: [str], value: Option<view mcp.json.Json>) -> bool {
+    if path.len() == 0 { return false }
+    let .Obj(members) = std.mem.replace(mut at, .Null) else { return false }
+    let done = apply_to(mut members, path, value)
+    at = .Obj(move members)
+    done
+}
+
+priv fn apply_to(mut members: Vec<(str, mcp.json.Json)>, path: [str], value: Option<view mcp.json.Json>) -> bool {
+    let rest = path[1..]
+    let here: Option<u64> = .None
+    for i in 0..members.len() { if members[i].0 == path[0] { here = .Some(i) } }
+    if value is .Some(v) {
+        let .Some(i) = here else {
+            members.push((path[0].clone(), nest(rest, v)))
+            return true
+        }
+        if rest.len() > 0 && !(members[i].1 is .Null) { return apply(mut members[i].1, rest, value) }
+        members[i].1 = nest(rest, v)
+    } else if rest.len() == 0 {
+        members.retain { m => m.0 != path[0] }
+    } else if here is .Some(i) {
+        return apply(mut members[i].1, rest, value)
+    }
+    true
+}
+
+/// `value` inside an object for each step of `path`.
+priv fn nest(path: [str], value: mcp.json.Json) -> mcp.json.Json {
+    let v = value.clone()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        v = .Obj([(path[i].clone(), move v)])
+    }
+    v
+}
+
+/// How a file is laid out.
+priv struct Look {
+    /// One step of indentation.
+    unit: str
+    /// Over several lines, not all on one.
+    spread: bool
+}
+
+priv fn write(t: str, path: [str], value: mcp.json.Json) -> str fails { mcp.connect.Fail } {
+    let at = root(t)?
+    let empty = at.members.len() == 0
+    let look = Look { unit: "  ", spread: empty || t[at.open..at.close].contains("\n") }
+    if !empty && own_line(t, at.members[0].key.from) is .Some(first) {
+        look.unit = (try std.text.strip_prefix(first, lead(t, at.open))).ok() ?? first.clone()
+    }
+    for n in 0..path.len() {
+        let rest = path[n + 1..]
+        let .Some(k) = find(t, at, path[n]) else { return insert(t, look, at, path[n], nest(rest, value), rest.len() == 0) }
+        let m = at.members[k]
+        let old: view str = t[m.value.from..m.value.to]
+        if rest.len() == 0 || old == "null" {
+            // On one line if it was.
+            let lines: Option<Lines> = .None
+            if !flat(old) && own_line(t, m.key.from) is .Some(within) {
+                lines = .Some(Lines { nl: mcp.connect.text.newline(t, m.value.from), within: within.to_owned(), unit: look.unit.clone() })
+            }
+            return mcp.connect.text.splice(t, [mcp.connect.text.Edit { at: m.value, new: render(nest(rest, value), lines) }])
+        }
+        if !old.starts_with("{") { fail .Shape }
+        at = object_at(t, m.value.from)?
+    }
+    fail .Shape
+}
+
+/// An object with something in it, all on one line.
+priv fn flat(value: str) -> bool { value.starts_with("{") && value.contains("\"") && !value.contains("\n") }
+
+/// The white space the line of `at` starts with.
+priv fn lead(t: str, at: u64) -> view str {
+    let start = mcp.connect.text.line_start(t, at)
+    t[start..mcp.connect.text.after_blanks(t, start)]
+}
+
+/// The same, if there is nothing else on the line before `at`.
+priv fn own_line(t: str, at: u64) -> Option<view str> {
+    let start = mcp.connect.text.line_start(t, at)
+    if mcp.connect.text.before_blanks(t, at) <= start { .Some(t[start..at]) } else { .None }
+}
+
+/// `t` with `key` as a new last member of `at`. `last_step`: `value` is what goes in, not a list made for it.
+priv fn insert(t: str, look: Look, at: Object, key: str, value: mcp.json.Json, last_step: bool) -> str {
+    // Goes after the last thing in there: a member, its comma or a comment. The white space after that stays.
+    let end = mcp.connect.text.before_space(t, at.close)
+    let tail: view str = t[end..at.close]
+    let nl = mcp.connect.text.newline(t, at.close)
+
+    if end == at.open + 1 {
+        // It is empty. `remove` can tell what was between the braces by how the entry is written.
+        let new = if tail.contains("\n") && last_step {
+            "$nl${below(t, at.close, look)}${line(key, value)}$tail"
+        } else if tail.contains("\n") || look.spread {
+            let within = below(t, at.open, look)
+            "${first_line(tail)}$nl$within${lines(key, value, nl, within, look)}$nl${lead(t, at.open)}"
+        } else {
+            "$tail${line(key, value)}$tail"
+        }
+        return mcp.connect.text.splice(t, [mcp.connect.text.Edit { at: mcp.connect.text.Span { from: end, to: at.close }, new }])
+    }
+
+    let edits: Vec<mcp.connect.text.Edit> = []
+    let comma = ""
+    let own: Option<str> = .None
+    let like_last = false
+    if at.members.len() > 0 {
+        let m = at.members[at.members.len() - 1]
+        // The last one has a comma after it: so does ours.
+        if m.comma is .Some(_) { comma = "," } else { edits.push(mcp.connect.text.Edit { at: mcp.connect.text.Span { from: m.value.to, to: m.value.to }, new: "," }) }
+        if own_line(t, m.key.from) is .Some(l) { own = .Some(l.to_owned()) }
+        like_last = last_step && flat(t[m.value.from..m.value.to])
+    }
+    let new = if own is .Some(_) || tail.contains("\n") {
+        let within = move own ?? below(t, at.close, look)
+        "$nl$within${if like_last { line(key, value) } else { lines(key, value, nl, within, look) }}$comma"
+    } else {
+        " ${line(key, value)}$comma"
+    }
+    edits.push(mcp.connect.text.Edit { at: mcp.connect.text.Span { from: end, to: end }, new })
+    mcp.connect.text.splice(t, edits)
+}
+
+/// How far in a line is that is one step deeper than the line of `at`.
+priv fn below(t: str, at: u64, look: Look) -> str { "${lead(t, at)}${look.unit}" }
+priv fn line(key: str, value: mcp.json.Json) -> str { "${mcp.json.quote(key)}: ${render(value, .None)}" }
+priv fn lines(key: str, value: mcp.json.Json, nl: str, within: str, look: Look) -> str {
+    "${mcp.json.quote(key)}: ${render(value, .Some(Lines { nl: nl.clone(), within: within.clone(), unit: look.unit.clone() }))}"
+}
+
+/// Up to the first line break.
+priv fn first_line(s: str) -> view str { s[0..std.text.skip_bytes(s, 0) { b => b != '\r' && b != '\n' }] }
+
+/// `t` without member `k` of `at`: what `insert` did, undone.
+priv fn remove(t: str, at: Object, k: u64) -> str {
+    let m = at.members[k]
+    let from = mcp.connect.text.before_space(t, m.key.from)
+    let before: view str = t[from..m.key.from]
+    let edits: Vec<mcp.connect.text.Edit> = []
+
+    // The comma after it goes too. If it was the last, the one before it.
+    let gap = at.open + 1
+    if k > 0 {
+        let prev = at.members[k - 1]
+        gap = if prev.comma is .Some(c) { c + 1 } else { prev.value.to }
+        if prev.comma is .Some(c) && m.comma is .None { edits.push(gone(c, c + 1)) }
+    }
+    let close_comma: Option<u64> = .None
+    if m.comma is .Some(c) && mcp.connect.text.after_space(t, m.value.to) == c { close_comma = .Some(c) }
+    let to = if close_comma is .Some(c) { c + 1 } else { m.value.to }
+
+    if at.members.len() == 1 && from == at.open + 1 && mcp.connect.text.after_space(t, to) == at.close {
+        // Nothing is left between the braces, so what was there before `insert` comes back.
+        let was: view str = if t[m.value.from..m.value.to].contains("\n") { first_line(before) } else { t[to..at.close] }
+        return mcp.connect.text.splice(t, [mcp.connect.text.Edit { at: mcp.connect.text.Span { from, to: at.close }, new: was.to_owned() }])
+    }
+
+    // The white space before it goes with it, unless that would pull what follows up into the line above:
+    // after a `//` comment it would become part of the comment.
+    let next = mcp.connect.text.after_blanks(t, to)
+    let c = t.byte(next)
+    let stays_below = c == '\n' || c == '\r' || (next == at.close && !line_comment(t[gap..m.key.from]))
+    edits.push(if before.is_empty() || (before.contains("\n") && !stays_below) { gone(m.key.from, next) } else { gone(from, to) })
+    if m.comma is .Some(c) && close_comma is .None { edits.push(gone(c, c + 1)) }
+    mcp.connect.text.splice(t, edits)
+}
+
+priv fn gone(from: u64, to: u64) -> mcp.connect.text.Edit { mcp.connect.text.Edit { at: mcp.connect.text.Span { from, to }, new: "" } }
+
+/// Is the last thing in `gap` (white space and comments) a `//` comment?
+priv fn line_comment(gap: str) -> bool {
+    let s = Scan { i: 0 }
+    let last = false
+    while s.i < gap.len() {
+        if s.peek(gap) == '/' {
+            last = mcp.connect.text.peek(gap, s.i + 1) == '/'
+            if (try s.comment(gap)) is .Err(_) { return true }
+        } else { s.i += 1 }
+    }
+    last
+}
+
+// ------------------------------------------------------------------ writing values
+
+/// For the members of objects on lines of their own.
+priv struct Lines {
+    /// The line ending.
+    nl: str
+    /// How far in the line is that the value starts on.
+    within: str
+    /// One step of indentation.
+    unit: str
+}
+
+/// `v` over several lines, two spaces a step.
+pub fn pretty(v: mcp.json.Json) -> str { render(v, .Some(Lines { nl: "\n", within: "", unit: "  " })) }
+
+/// `v` as text: on one line, or as `lines` says.
+priv fn render(v: mcp.json.Json, lines: Option<Lines>) -> str {
+    match v {
+        .Obj(members) if members.len() > 0 => {
+            let inner: Option<Lines> = if lines is .Some(l) { .Some(Lines { nl: l.nl.clone(), within: "${l.within}${l.unit}", unit: l.unit.clone() }) } else { .None }
+            let out = "{"
+            for i in 0..members.len() {
+                if i > 0 { out.push(if lines is .Some(_) { "," } else { ", " }) }
+                if inner is .Some(l) { out.push(l.nl); out.push(l.within) }
+                out.push(mcp.json.quote(members[i].0))
+                out.push(": ")
+                out.push(render(members[i].1, inner))
+            }
+            if lines is .Some(l) { out.push(l.nl); out.push(l.within) }
+            out.push("}")
+            out
+        }
+        .Arr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(render(items[i], .None))
+            }
+            out.push("]")
+            out
+        }
+        _ => v.text()
+    }
+}

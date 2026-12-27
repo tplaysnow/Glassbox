@@ -1,0 +1,196 @@
+/// The Space page's toolbar: the drives, "Folder…", and Analyze, Rescan or Cancel. Port of "toolbar" in
+/// src/storui/space.rs.
+namespace storui.space
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    note_root(mut st, v)
+    poll(mut ui, mut st, v, mut cx)
+    st.vols.clear()
+    for i in 0..v.drives.volumes.len() { if scannable(v.drives.volumes[i]) { st.vols.push(i) } }
+    let busy = v.space.scanning || desk.Stor.is_analyzing() || st.queued is .Some(_)
+    // Like in Rust, the chips show what was on when the frame began, also when a button is pressed in it.
+    let shown = taken(mut st.scratch)
+    let any = false
+    if shown_root(st, v) is .Some(s) { shown.push(s); any = true }
+    let h = std.f32.max(rect.height() - 6.0, 20.0)
+    let y = rect.center().y - h / 2.0
+    let narrow = rect.width() < 520.0
+
+    // What there is to do, on the far right.
+    let aw: f32 = if narrow { 84.0 } else { 98.0 }
+    let act = gui.rect_at(gui.pos2(rect.right() - aw, y), aw, h)
+    if busy {
+        if glass.pill_button(mut ui, gui.id("space-cancel"), act, "Cancel", .Danger, false).clicked { cancel(mut st) }
+    } else if v.space.tree is .Some(_) {
+        if glass.pill_button(mut ui, gui.id("space-rescan"), act, "Rescan", .Glass, false).clicked { start(mut st, v, st.root.clone()) }
+    } else if glass.pill_button(mut ui, gui.id("space-analyze"), act, "Analyze", .Accent, true).clicked {
+        start(mut st, v, default_root(st, v.drives))
+    }
+
+    let left = folder_button(mut ui, rect, act, mut st, v, if any { .Some(shown) } else { .None }, narrow, mut cx)
+    // As many drives as fit; the rest behind a "+N" chip.
+    drive_chips(mut ui, gui.ltrb(rect.left(), y, left - 12.0, y + h), mut st, v, if any { .Some(shown) } else { .None })
+    give(mut st.scratch, move shown)
+}
+
+/// "Folder…", or the folder that is analyzed. Returns where it starts.
+priv fn folder_button(mut ui: gui.Ui, rect: gui.Rect, act: gui.Rect, mut st: State, v: storage.StorView, shown: Option<view str>, narrow: bool, mut cx: pages.Cx) -> f32 needs { os.Host, desk.All } {
+    let y = act.top()
+    let h = act.height()
+    let active = if shown is .Some(r) { volume_for(v.drives, r) is .None && rootless(r).len() > 2 } else { false }
+    let picking = st.picking
+    let label: view str = if picking { "Choosing…" } else if shown is .Some(r) && active { leaf_name(r) } else { "Folder…" }
+    let lw = ui.line_of(label, gui.font_sb(12.5), glass.TEXT).size().x
+    let fw = if narrow && !active && !picking { 40.0 } else { std.f32.clamp(lw + 46.0, 96.0, 190.0) }
+    let r = gui.rect_at(gui.pos2(act.left() - 10.0 - fw, y), fw, h)
+    let resp = ui.interact(r, gui.id("space-folder"), .Click)
+    let hot: f32 = if resp.down { 1.0 } else if resp.hovered || picking { 0.6 } else { 0.0 }
+    if active { glass.glow(mut ui, r, r.height() / 2.0, glass.rgba(glass.BLUE, 60), 16.0) }
+    glass.capsule(mut ui, r, hot, if active { .Some((glass.BLUE, 0.32)) } else { .None })
+    let gc = if fw <= 40.0 { r.center() } else { gui.pos2(r.left() + 18.0, r.center().y) }
+    storui.glyphs.folder(mut ui, gc, 15.0, if active || resp.hovered { glass.TEXT } else { glass.text2() })
+    if fw > 40.0 {
+        let g = glass.elided(mut ui, label, fw - 44.0, gui.font_sb(12.5), glass.TEXT)
+        ui.galley(gui.pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0), g)
+    }
+    if resp.hovered {
+        ui.set_cursor(.PointingHand)
+        if fw <= 40.0 || active {
+            let sub: view str = if shown is .Some(s) && active { s } else { "Analyze any single folder" }
+            bubble(mut ui, gui.pos2(r.left(), r.bottom() + 8.0), ui.screen, .None, "Choose a folder…", sub)
+        }
+    }
+    if resp.clicked { open_picker(mut st, v, mut cx) }
+    r.left()
+}
+
+priv fn chip_width(mut ui: gui.Ui, v: storage.Volume) -> f32 { std.f32.min(ui.line_of(v.short_name(), gui.font_sb(12.5), glass.TEXT).size().x, 90.0) + 52.0 }
+
+priv fn push_usage(mut s: str, v: storage.Volume) {
+    s.push(fmt.bytes(v.used()))
+    s.push(" used of ")
+    s.push(fmt.bytes(v.total))
+    s.push(" · ")
+    s.push(fmt.bytes(v.free))
+    s.push(" free")
+}
+
+/// A drive: its name and how full it is. True when it is clicked.
+priv fn drive_chip(mut ui: gui.Ui, mut t: Scratch, r: gui.Rect, id: gui.Id, v: storage.Volume, selected: bool) -> bool {
+    let resp = ui.interact(r, id, .Click)
+    let hot: f32 = if resp.down { 1.0 } else if resp.hovered { 0.6 } else { 0.0 }
+    let (swell, _) = glass.spring(mut ui, id.with("swell"), if selected { 1.0 } else { 0.0 })
+    let on = std.f32.clamp(swell, 0.0, 1.0)
+    if swell > 0.01 { glass.glow(mut ui, r, r.height() / 2.0, glass.rgba(glass.BLUE, (70.0 * on).to_u8()), 16.0) }
+    glass.capsule(mut ui, r, std.f32.max(hot, 0.25 * swell), if swell > 0.01 { .Some((glass.BLUE, 0.34 * on)) } else { .None })
+    let g = glass.elided(mut ui, v.short_name(), 90.0, gui.font_sb(12.5), glass.TEXT)
+    let tx = r.left() + 12.0
+    let tw = g.size().x
+    ui.galley(gui.pos2(tx, r.center().y - g.size().y / 2.0), g)
+    let fill = v.fill()
+    let col = storui.glyphs.fill_color(fill)
+    let track = gui.ltrb(tx + tw + 8.0, r.center().y - 2.5, r.right() - 12.0, r.center().y + 2.5)
+    if track.width() > 6.0 {
+        ui.rect(track, 2.5, glass.white(26))
+        let f = gui.rect_at(track.min, std.f32.max(track.width() * fill, 3.0), track.height())
+        glass.glow(mut ui, f, 2.5, glass.rgba(col, 110), 6.0)
+        ui.rect(f, 2.5, glass.rgba(glass.lerp_color(col, gui.WHITE, 0.2), 255))
+    }
+    if resp.hovered {
+        ui.set_cursor(.PointingHand)
+        let sub = taken(mut t)
+        push_usage(mut sub, v)
+        let name = taken(mut t)
+        push_drive(mut name, v)
+        bubble(mut ui, gui.pos2(r.left(), r.bottom() + 8.0), ui.screen, .Some(col), name, sub)
+        give(mut t, move name)
+        give(mut t, move sub)
+    }
+    resp.clicked
+}
+
+priv fn drive_chips(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: storage.StorView, shown: Option<view str>) needs { os.Host, desk.All } {
+    let n = st.vols.len()
+    if n == 0 || area.width() < 40.0 {
+        st.overflow_open = false
+        return
+    }
+    let gap: f32 = 6.0
+    let more_w: f32 = 46.0
+    st.widths.clear()
+    let total: f32 = 0.0
+    for i in st.vols {
+        let w = chip_width(mut ui, v.drives.volumes[i])
+        st.widths.push(w)
+        total += w
+    }
+    total = total + gap * (n.to_f32() - 1.0)
+    let fit = n
+    if total > area.width() {
+        fit = 0
+        let x: f32 = 0.0
+        for w in st.widths {
+            if x + w + gap + more_w > area.width() { break }
+            x += w + gap
+            fit += 1
+        }
+    }
+    let x = area.left()
+    let clicked: Option<u64> = .None
+    for i in 0..fit {
+        let ix = st.vols[i]
+        let r = gui.rect_at(gui.pos2(x, area.top()), st.widths[i], area.height())
+        let vol = v.drives.volumes[ix]
+        if drive_chip(mut ui, mut st.scratch, r, gui.id("space-chip").with(vol.root), vol, is_root(shown, vol.root)) { clicked = .Some(ix) }
+        x += st.widths[i] + gap
+    }
+    if fit < n {
+        let r = gui.rect_at(gui.pos2(x, area.top()), more_w, area.height())
+        let resp = ui.interact(r, gui.id("space-chip-more"), .Click)
+        let sel = false
+        for i in fit..n { if is_root(shown, v.drives.volumes[st.vols[i]].root) { sel = true } }
+        let hot: f32 = if resp.hovered || st.overflow_open { 0.6 } else { 0.0 }
+        if sel { glass.glow(mut ui, r, r.height() / 2.0, glass.rgba(glass.BLUE, 60), 16.0) }
+        glass.capsule(mut ui, r, hot, if sel { .Some((glass.BLUE, 0.3)) } else { .None })
+        let _ = ui.text(r.center(), .Center, "+${n - fit}", gui.font_sb(12.5), glass.TEXT)
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        if resp.clicked { st.overflow_open = !st.overflow_open }
+        st.overflow_btn = r
+        if st.overflow_open && overflow_menu(mut ui, mut st, v.drives, fit, shown) is .Some(ix) { clicked = .Some(ix) }
+    } else { st.overflow_open = false }
+    if clicked is .Some(ix) { start(mut st, v, v.drives.volumes[ix].root) }
+}
+
+/// The drives from `st.vols[from]` on, under the "+N" chip. Returns the one that is clicked.
+priv fn overflow_menu(mut ui: gui.Ui, mut st: State, d: storage.Drives, from: u64, shown: Option<view str>) -> Option<u64> {
+    let row_h: f32 = 40.0
+    let n = st.vols.len().saturating_sub(from)
+    let picked: Option<u64> = .None
+    ui.begin_area(gui.id("space-overflow"), .Foreground, gui.pos2(st.overflow_btn.left(), st.overflow_btn.bottom() + 8.0))
+    let (rect, _) = ui.allocate(260.0, n.to_f32() * row_h + 16.0, .Click)
+    glass.shadow(mut ui, rect, 18.0, 36, 12, 80)
+    glass.gradient_rrect(mut ui, rect, 18.0, gui.rgba(36, 36, 54, 244), gui.rgba(22, 22, 34, 248))
+    glass.material(mut ui, rect, 18.0, glass.Mat { shadow: .None, fill: (14, 5), band: 12.0, spot: 12 })
+    for i in 0..n {
+        let v = d.volumes[st.vols[from + i]]
+        let r = gui.rect_at(gui.pos2(rect.left() + 8.0, rect.top() + 8.0 + i.to_f32() * row_h), rect.width() - 16.0, row_h)
+        let resp = ui.interact(r, gui.id("space-over").with(v.root), .Click)
+        if is_root(shown, v.root) { netui.widgets.selection_pill(mut ui, r.left() - 4.0, r.width() + 8.0, r.top(), row_h, 0.0) } else if resp.hovered { netui.widgets.row_hover(mut ui, r) }
+        let col = storui.glyphs.fill_color(v.fill())
+        let name = taken(mut st.scratch)
+        push_drive(mut name, v)
+        let g = glass.elided(mut ui, name, r.width() - 110.0, gui.font_sb(13.0), glass.TEXT)
+        give(mut st.scratch, move name)
+        ui.galley(gui.pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0 - 1.0), g)
+        glow_bar(mut ui, gui.ltrb(r.right() - 92.0, r.center().y - 2.5, r.right() - 12.0, r.center().y + 2.5), v.fill(), col, 1.0)
+        let _ = ui.text(gui.pos2(r.right() - 12.0, r.center().y - 11.0), .RightCenter, "${fmt.bytes(v.free)} free", gui.font(11.0), glass.text3())
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        if resp.clicked { picked = .Some(st.vols[from + i]) }
+    }
+    let _ = ui.end_area()
+    let outside = ui.pointer.any_pressed() && (if ui.pointer.interact_pos is .Some(p) { !rect.contains(p) && !st.overflow_btn.contains(p) } else { false })
+    // Escape only closes the menu. It is taken, so the page doesn't also clear the selection with it.
+    let esc = ui.consume_key(gui.Mods {}, .Escape)
+    if outside || esc || picked is .Some(_) { st.overflow_open = false }
+    picked
+}

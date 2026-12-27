@@ -1,0 +1,169 @@
+/// Network: what the Connections page says about a connection. Port of the classification part of
+/// src/netui/conns.rs.
+///
+/// Texts that can be longer than 23 bytes are added to a buffer that the page keeps, so that painting them
+/// allocates nothing.
+namespace netui.conns
+
+priv const GREY: gui.Color = gui.rgb(152, 152, 160)
+
+pub fn is_active(s: net.TcpState) -> bool { s is .SynSent | .SynReceived | .Established | .FinWait1 | .FinWait2 | .CloseWait | .Closing | .LastAck }
+
+/// Sort order for the State column: live traffic first, leftovers last.
+priv fn rank(c: net.Conn) -> u8 {
+    let .Some(s) = c.state else { return 6 }
+    match s {
+        .Established => 0
+        .SynSent | .SynReceived => 1
+        .CloseWait | .FinWait1 | .FinWait2 | .Closing | .LastAck => 2
+        .Listen => 5
+        .TimeWait => 7
+        .DeleteTcb | .Closed | .Unknown => 8
+    }
+}
+
+/// (label, colour, lit) for the state column.
+priv fn state_look(c: net.Conn) -> (str, gui.Color, bool) {
+    let .Some(s) = c.state else { return ("Open", glass.TEAL, true) }
+    match s {
+        .Established => (s.label(), glass.GREEN, true)
+        .Listen => (s.label(), glass.BLUE, true)
+        .SynSent | .SynReceived | .CloseWait | .FinWait1 | .FinWait2 | .Closing | .LastAck => (s.label(), glass.ORANGE, true)
+        .TimeWait | .DeleteTcb | .Closed | .Unknown => (s.label(), GREY, false)
+    }
+}
+
+priv fn scope_tint(s: net.Scope) -> gui.Color {
+    match s { .Internet => glass.BLUE, .Lan => glass.TEAL, .Loopback | .Any => GREY }
+}
+
+/// Scope of a remote address, trusting the collector unless it had no remote to judge.
+pub fn remote_scope(c: net.Conn) -> net.Scope {
+    if c.scope is .Any && c.remote is .Some(r) { return classify(r.ip()) }
+    c.scope
+}
+
+priv fn classify(ip: std.sys.IpAddr) -> net.Scope {
+    match net.addr.unmap(ip) {
+        .V4(v) => if net.is_loopback(v) { .Loopback } else if net.is_private(v) || net.is_link_local(v) { .Lan } else { .Internet }
+        .V6(v) => if v == std.sys.Ipv6Addr.LOCALHOST { .Loopback } else if net.addr.is_link_local6(v) || net.addr.is_local6(v) { .Lan } else { .Internet }
+    }
+}
+
+/// Who can reach an endpoint that has no remote end (listening TCP, UDP): (short label, detail-panel value).
+pub fn reach(local: std.sys.SocketAddr) -> (str, str) {
+    let (short, long) = ("", "")
+    push_reach(mut short, local)
+    push_reach_long(mut long, local)
+    (short, long)
+}
+
+priv fn push_ip(mut out: str, ip: std.sys.IpAddr) { std.Show.show(ip, mut out) }
+priv fn push_addr(mut out: str, a: std.sys.SocketAddr) { std.Show.show(a, mut out) }
+priv fn push_port(mut out: str, port: u16) { out.push_u64(port.to_u64()) }
+
+priv fn push_reach(mut out: str, local: std.sys.SocketAddr) {
+    let ip = local.ip()
+    if net.addr.is_unspecified(ip) { out.push("Any address") } else if net.addr.is_loopback(ip) { out.push("This PC only") } else {
+        push_ip(mut out, ip)
+        out.push(" only")
+    }
+}
+
+priv fn push_reach_long(mut out: str, local: std.sys.SocketAddr) {
+    let ip = local.ip()
+    if net.addr.is_unspecified(ip) { out.push("Any network") } else if net.addr.is_loopback(ip) { out.push("This PC only") } else {
+        out.push("Only via ")
+        push_ip(mut out, ip)
+    }
+}
+
+/// "any address" / "this PC only" / "192.168.1.28", for "Listening on …".
+priv fn push_reach_phrase(mut out: str, local: std.sys.SocketAddr) {
+    let ip = local.ip()
+    if net.addr.is_unspecified(ip) { out.push("any address") } else if net.addr.is_loopback(ip) { out.push("this PC only") } else { push_ip(mut out, ip) }
+}
+
+priv fn service(port: u16) -> Option<str> {
+    if net.ports.name(port) is .Some(s) && !s.is_empty() { .Some(s) } else { .None }
+}
+
+/// "https (443)" or "Port 50112".
+priv fn service_text(port: u16) -> str { if service(port) is .Some(s) { "$s ($port)" } else { "Port $port" } }
+
+/// "lga25s71-in-f14.1e100.net" -> "1e100.net"; "bbc.co.uk" stays; IPs and single-label names are returned whole.
+pub fn site_of(host: str) -> view str {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    let h: view str = host[0..end]
+    if (try std.sys.IpAddr.parse(h)).is_ok() { return h }
+    // The last three dots, from the end.
+    let dots: [u64; 3] = [0; 3]
+    let n: u64 = 0
+    let i = end
+    while i > 0 && n < 3 {
+        i -= 1
+        if h.byte(i) == '.' { dots[n] = i; n += 1 }
+    }
+    if n < 2 { return h }
+    let tld: view str = h[dots[0] + 1..end]
+    let sld: view str = h[dots[1] + 1..dots[0]]
+    let three = tld.len() == 2 && (sld == "co" || sld == "com" || sld == "net" || sld == "org" || sld == "ac" || sld == "gov" || sld == "edu" || sld == "ne" || sld == "or" || sld == "go")
+    if !three { return h[dots[1] + 1..end] }
+    if n == 2 { h } else { h[dots[2] + 1..end] }
+}
+
+/// The address without its port, as in "[::]:135": "192.168.1.28" or "[fe80::1%7]".
+priv fn push_host(mut out: str, a: std.sys.SocketAddr) {
+    match a {
+        .V4 { ip, .. } => std.Show.show(ip, mut out)
+        .V6 { ip, scope_id, .. } => {
+            out.push("[")
+            std.Show.show(ip, mut out)
+            if scope_id != 0 { out.push("%"); out.push_u64(scope_id.to_u64()) }
+            out.push("]")
+        }
+    }
+}
+
+/// Everything a search looks at, in lowercase. `name` is already.
+priv fn haystack(mut h: str, name: str, c: net.Conn) {
+    h.clear()
+    h.push(name)
+    h.push(" ")
+    h.push_u64(c.pid.to_u64())
+    h.push(if c.proto is .Udp { " udp " } else { " tcp " })
+    push_addr(mut h, c.local)
+    h.push(" ")
+    if c.remote is .Some(r) { push_addr(mut h, r) }
+    if c.remote_host is .Some(host) { h.push(" "); h.push(std.text.lower(host)) }
+    if service(c.local.port()) is .Some(s) { h.push(" "); h.push(s) }
+    if c.remote is .Some(r) && service(r.port()) is .Some(s) { h.push(" "); h.push(s) }
+    h.push(" ")
+    let (label, _, _) = state_look(c)
+    h.push(std.text.lower(label))
+}
+
+/// The words of a search in lowercase.
+priv fn terms_of(search: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c in search.chars() {
+        if !std.text.is_whitespace(c) { word.push_scalar(c) } else if !word.is_empty() { out.push(std.text.lower(word)); word.clear() }
+    }
+    if !word.is_empty() { out.push(std.text.lower(word)) }
+    out
+}
+
+/// `s` without blanks around it, those of other scripts too.
+priv fn trimmed(s: str) -> view str {
+    let (from, to, at) = (s.len(), 0u64, 0u64)
+    for c in s.chars() {
+        let after = at + std.text.scalar_len(s.byte(at))
+        if !std.text.is_whitespace(c) { from = std.num.min(from, at); to = after }
+        at = after
+    }
+    if to == 0 { s[0..0] } else { s[from..to] }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { "${util.thousands(n)} ${if n == 1 { one } else { many }}" }

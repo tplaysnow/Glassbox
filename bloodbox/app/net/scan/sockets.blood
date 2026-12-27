@@ -1,0 +1,107 @@
+/// The sockets of a scan. They never wait: an event is set when one of them has something, so a single thread
+/// looks after all of them. (The Rust version gives each its own thread: about 100 during identification.)
+/// Port of the sockets in `src/net/scan/proto.rs`.
+namespace net.scan
+
+priv const TCP: i32 = 6
+priv const UDP: i32 = 17
+/// WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+priv const PLAIN: u32 = 0x81
+priv const WSAEWOULDBLOCK: i32 = 10035
+
+priv fn v4(ip: std.sys.Ipv4Addr, port: u16) -> os.SockAddr { os.sock_addr(.V4(ip), port, 0) }
+
+priv fn close_socket(s: u64) needs { os.Host } { let _ = os.Sockets.close(s) }
+
+/// A UDP socket on the address `local`, any port. 0 when Windows won't give one.
+priv fn udp_bound(local: std.sys.Ipv4Addr) -> u64 needs { os.Host } {
+    if !os.winsock() { return 0 }
+    let s = os.Sockets.socket(os.AF_INET.to_i32(), 2, UDP, .None, 0, PLAIN)
+    if s == os.INVALID_HANDLE { return 0 }
+    if os.Lan.bind(s, v4(local, 0), 16) == 0 { s } else { close_socket(s); 0 }
+}
+
+/// UDP socket on the scan interface. Multicast leaves through that interface too (never a VPN or virtual NIC),
+/// and ICMP "port unreachable" from silent hosts doesn't abort later reads (SIO_UDP_CONNRESET off).
+priv fn udp_on(local: std.sys.Ipv4Addr, multicast_ttl: Option<i32>) -> u64 needs { os.Host } {
+    let s = udp_bound(local)
+    if s == 0 { return 0 }
+    let (off, got): (u32, u32) = (0, 0)
+    let _ = os.Lan.control(s, 0x9800_000C, mut off, 4, .None, 0, mut got, .None, .None)
+    if multicast_ttl is .Some(ttl) {
+        // IPPROTO_IP: IP_MULTICAST_IF, IP_MULTICAST_TTL, IP_MULTICAST_LOOP
+        let card = std.os.SockOpt { value: local.bits().swap_bytes().to_i32() }
+        if os.Sockets.set_option(s, 0, 9, card, 4) != 0 { close_socket(s); return 0 }
+        let _ = os.Sockets.set_option(s, 0, 10, std.os.SockOpt { value: ttl }, 4)
+        let _ = os.Sockets.set_option(s, 0, 11, std.os.SockOpt { value: 0 }, 4)
+    }
+    s
+}
+
+/// From now on `s` sets `event` when something arrives (also what is already here), and never waits. To be called
+/// after sending a burst, which has to wait for room.
+priv fn listen(s: u64, event: u64) needs { os.Host } { let _ = os.Lan.report(s, event, os.FD_READ) }
+
+/// False if it didn't leave.
+priv fn send_to(s: u64, bytes: [u8], ip: std.sys.Ipv4Addr, port: u16) -> bool needs { os.Host } {
+    os.Lan.send_to(s, bytes, bytes.len().to_i32(), 0, v4(ip, port), 16) >= 0
+}
+
+/// The next datagram that is already here: its length in `buf` and who sent it. None when there is none, and
+/// after an ICMP error or a datagram that doesn't fit (`event` is set again if more is waiting).
+priv fn receive(s: u64, mut buf: [u8]) -> Option<(std.sys.Ipv4Addr, u64)> needs { os.Host } {
+    let (from, len) = (os.SockAddr {}, std.mem.size_of<os.SockAddr>().to_i32())
+    let n = os.Lan.recv_from(s, mut buf, buf.len().to_i32(), 0, mut from, mut len)
+    if n < 0 || from.family != os.AF_INET { return .None }
+    .Some((ipv4(from.body[0].swap_bytes()), n.to_u64()))
+}
+
+/// Starts connecting to a TCP port; `event` is set when that worked or failed, and when data arrives. 0 if it
+/// failed at once.
+priv fn dial(ip: std.sys.Ipv4Addr, port: u16, event: u64) -> u64 needs { os.Host } {
+    if !os.winsock() { return 0 }
+    let s = os.Sockets.socket(os.AF_INET.to_i32(), 1, TCP, .None, 0, PLAIN)
+    if s == os.INVALID_HANDLE { return 0 }
+    let started = os.Lan.report(s, event, os.FD_CONNECT | os.FD_READ | os.FD_CLOSE) == 0
+        && (os.Sockets.connect(s, v4(ip, port), 16) == 0 || os.Sockets.last_error() == WSAEWOULDBLOCK)
+    if started { s } else { close_socket(s); 0 }
+}
+
+priv enum Dialed { Waiting, Failed, Open }
+
+/// How `dial` went so far.
+priv fn dialed(s: u64) -> Dialed needs { os.Host } {
+    let e = os.NetEvents {}
+    if os.Lan.reported(s, 0, mut e) != 0 { return .Failed }
+    if e.what & os.FD_CONNECT == 0 { return .Waiting }
+    if e.errors[os.FD_CONNECT_BIT] == 0 { .Open } else { .Failed }
+}
+
+priv enum Heard {
+    /// Nothing more for now.
+    Nothing
+    /// This many bytes.
+    Bytes(u64)
+    /// The other end is done, or the connection broke.
+    Closed
+}
+
+priv fn hear(s: u64, mut buf: [u8]) -> Heard needs { os.Host } {
+    let n = os.Sockets.recv(s, mut buf, buf.len().to_i32(), 0)
+    if n > 0 { return .Bytes(n.to_u64()) }
+    if n < 0 && os.Sockets.last_error() == WSAEWOULDBLOCK { .Nothing } else { .Closed }
+}
+
+/// Sends a short request on a connection that just opened (its send buffer is empty, so it always fits).
+priv fn say(s: u64, text: str) -> bool needs { os.Host } {
+    let bytes: [u8] = text
+    os.Sockets.send(s, bytes, bytes.len().to_i32(), 0) == bytes.len().to_i32()
+}
+
+/// Waits until `event` is set or `due` is here.
+priv fn wait_until(event: u64, due: os.Instant) needs { os.Host } {
+    let left = due.since(os.now()) * 1000.0
+    let _ = os.Kernel.wait(event, std.f64.ceil(std.f64.clamp(left, 0.0, 60_000.0)).to_u32())
+}
+
+priv fn earlier(a: os.Instant, b: os.Instant) -> os.Instant { if b.ns < a.ns { b } else { a } }

@@ -1,0 +1,37 @@
+/// The AI tab: whether AI apps may use the program, what they may do, which ones are set up, and what they did.
+/// Port of src/mcpui/mod.rs.
+///
+/// - `page` lays the tab out and holds its two upper cards: the hero with the switch, and what AI apps may do.
+/// - `connect` is the list of AI apps on this PC, `activity` the list of what AI apps did.
+/// - `card` is the request card, with the rules for which clicks count as an answer. It shows over every tab.
+/// - `widgets` has the orb, the switch, glyphs and wording they share.
+namespace mcpui
+
+/// The AI accent.
+pub const ACCENT: gui.Color = glass.PURPLE
+
+/// Everything the page needs for one frame, besides what it shows.
+pub struct Cx {
+    pub hub: mcp.McpHub
+    /// Messages to show.
+    pub toasts: Vec<str> = []
+}
+
+pub fn Cx.toast(mut cx: Cx, text: str) { cx.toasts.push(text.clone()) }
+
+pub struct State {
+    /// The window's copy of what the hub shows, for the page and the request card (`McpHub.sync`).
+    pub view: mcp.McpView = mcp.McpView {}
+    page: mcpui.page.State = mcpui.page.State {}
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Shows these AI apps instead of the ones on this PC (the lab's made-up ones).
+pub fn State.use_apps(mut st: State, apps: mcp.connect.Connector) { st.page.connect.apps = .Some(apps) }
+
+/// Paints the AI page into `area` (everything below the title bar, inside the window padding).
+pub fn show(mut ui: gui.Ui, area: gui.Rect, mut st: State, mut cx: Cx) needs { os.Host, desk.Pc } {
+    cx.hub.sync(mut st.view)
+    mcpui.page.show(mut ui, area, mut st.page, st.view, mut cx)
+}

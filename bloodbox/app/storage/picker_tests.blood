@@ -1,0 +1,17 @@
+namespace storage
+
+/// The dialog itself is never opened here.
+test "the picker's states" { provide { std.Unsafe } { provide { os.Host } {
+    let p = Picker.new(os.Waker.none())
+    assert p.take() == .Closed
+    p.state.with<PickState, ()> { mut s => s = .Open }
+    // Open already: a second one is refused, before anything is shown.
+    assert !p.open(0, .None) && p.take() == .Open && p.take() == .Open
+    // An answer is given once.
+    p.state.with<PickState, ()> { mut s => s = .Folder("Q:\\made up") }
+    assert p.take() == .Folder("Q:\\made up") && p.take() == .Closed
+    p.state.with<PickState, ()> { mut s => s = .Cancelled }
+    assert p.take() == .Cancelled && p.take() == .Closed
+    // Messages of the dialog that need no answer.
+    assert on_browse(0, 2, 0, 0) == 0 && on_browse(0, os.BFFM_INITIALIZED, 0, 0) == 0
+} } }

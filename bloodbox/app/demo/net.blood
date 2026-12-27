@@ -1,0 +1,276 @@
+/// The made-up network: a view for every moment, and stand-ins for the workers behind the Network tab. A scan
+/// finds devices one after the other, a port scan counts up, a lookup answers a second later; all of it a function
+/// of the lab's clock. Nothing is sent anywhere. `src/lab/net.rs` is the same in Rust: change both.
+namespace demo
+
+const SCAN: f64 = 6.0
+/// Until here a scan looks for devices, then it asks them who they are.
+const FOUND: f64 = 2.5
+const PORTS: f64 = 3.0
+const PORTS_TOTAL: u16 = 120
+const WIFI: f64 = 2.0
+const PUBLIC: f64 = 1.2
+/// Added to the number of a view that changes ten times a second.
+const QUICK: i64 = 1 << 40
+
+pub struct ScanRun { pub start: f64, pub stopped: Option<f64> = .None }
+pub struct Named { pub key: str, pub name: Option<str> = .None }
+pub struct PortRun { pub ip: std.sys.Ipv4Addr, pub start: f64 }
+pub struct Watched { pub key: str, pub since: f64 }
+
+/// What `NetHub` does in the lab: the same calls, and what the user started, on the lab's clock.
+pub struct NetSim {
+    pub words: Words = Words {}
+    pub scan: Option<ScanRun> = .None
+    pub names: Vec<Named> = []
+    pub ports: Vec<PortRun> = []
+    pub watched: Option<Watched> = .None
+    pub public: Option<f64> = .None
+    pub wifi: Option<f64> = .None
+    /// Changes with every action, so that views made before it are made again.
+    priv acts: u64 = 0
+}
+
+pub fn NetSim.start_scan(mut s: NetSim, t: f64) {
+    if s.is_scanning(t) { return }
+    s.acts += 1
+    s.scan = .Some(ScanRun { start: t })
+}
+
+pub fn NetSim.cancel_scan(mut s: NetSim, t: f64) {
+    if !s.is_scanning(t) { return }
+    s.acts += 1
+    if s.scan is .Some(r) { s.scan = .Some(ScanRun { start: r.start, stopped: .Some(t) }) }
+}
+
+pub fn NetSim.is_scanning(s: NetSim, t: f64) -> bool {
+    if s.scan is .Some(r) { r.stopped is .None && t - r.start < SCAN } else { false }
+}
+
+pub fn NetSim.scan_ports(mut s: NetSim, ip: std.sys.Ipv4Addr, t: f64) {
+    if s.ports_scanning(ip, t) { return }
+    s.acts += 1
+    s.ports.retain { p => p.ip != ip }
+    s.ports.push(PortRun { ip, start: t })
+}
+
+pub fn NetSim.cancel_ports(mut s: NetSim, t: f64) {
+    s.acts += 1
+    s.ports.retain { p => t - p.start >= PORTS }
+}
+
+pub fn NetSim.ports_scanning(s: NetSim, ip: std.sys.Ipv4Addr, t: f64) -> bool {
+    for p in s.ports { if p.ip == ip && t - p.start < PORTS { return true } }
+    false
+}
+
+pub fn NetSim.rename(mut s: NetSim, key: str, name: Option<str>) {
+    let clean: Option<str> = .None
+    if name is .Some(n) && !n.trim().is_empty() { clean = .Some(n.trim()) }
+    s.acts += 1
+    s.names.retain { n => n.key != key }
+    s.names.push(Named { key: key.clone(), name: move clean })
+}
+
+/// Call every frame with the selected device's key.
+pub fn NetSim.watch(mut s: NetSim, key: Option<str>, t: f64) {
+    let same = match s.watched { .Some(w) => if key is .Some(k) { w.key == k } else { false }, .None => key is .None }
+    if same { return }
+    s.acts += 1
+    s.watched = if key is .Some(k) { .Some(Watched { key: k.clone(), since: t }) } else { .None }
+}
+
+pub fn NetSim.fetch_public_ip(mut s: NetSim, t: f64) {
+    if s.public is .Some(a) && t - a < PUBLIC { return }
+    s.acts += 1
+    s.public = .Some(t)
+}
+
+pub fn NetSim.wifi_scan(mut s: NetSim, t: f64) {
+    if s.wifi is .Some(a) && t - a < WIFI { return }
+    s.acts += 1
+    s.wifi = .Some(t)
+}
+
+/// Call every frame while the Network tab is shown: the first visit looks around by itself.
+pub fn NetSim.visit(mut s: NetSim, t: f64) {
+    if s.words.fresh && s.scan is .None { s.scan = .Some(ScanRun { start: t }) }
+}
+
+priv fn NetSim.busy(s: NetSim, t: f64) -> bool {
+    for p in s.ports { if t - p.start < PORTS + 1.0 { return true } }
+    s.is_scanning(t)
+}
+
+/// Views with the same number are the same: keep one until this changes (ten times a second at most).
+pub fn NetSim.version(s: NetSim, t: f64) -> (u64, i64) {
+    (s.acts, if s.busy(t) { std.f64.floor(t * 10.0).to_i64() + QUICK } else { std.f64.floor(t).to_i64() })
+}
+
+/// What the tab shows at `t`.
+pub fn NetSim.view_at(s: NetSim, t: f64, zero: os.Instant) -> net.NetView {
+    let k = std.f64.floor(t).to_i64()
+    net.NetView { overview: s.overview(t, k, zero), devices: s.table(t, k, zero), conns: conns(s.words, k, zero), wifi: s.nearby(t, zero) }
+}
+
+/// A round trip in ms at second `k`; NaN = no answer.
+priv fn trip(seed: u64, base: f64, k: i64) -> f32 {
+    if noise(seed, k) > 0.985 { return std.f32.NAN }
+    let spike: f64 = if noise(seed + 1, k) > 0.95 { 1.8 } else { 1.0 }
+    let v = base * (1.0 + 0.12 * wave(secs(k) * 0.031 + 0.1)) * (0.92 + 0.2 * noise(seed + 2, k)) * spike
+    (std.f64.round(v * 100.0) / 100.0).to_f32()
+}
+
+priv fn answer(v: f32) -> Option<f32> { if std.f32.is_nan(v) { .None } else { .Some(v) } }
+
+priv fn NetSim.overview(s: NetSim, t: f64, k: i64, zero: os.Instant) -> net.Overview {
+    let o = net.Overview { hostname: "LARKSPUR", updated: .Some(at(zero, secs(k))) }
+    if s.public is .Some(a) {
+        o.public_ip = if t - a < PUBLIC { .Loading } else if s.words.error { .Failed("The address service didn’t answer.") } else { .Known(.V4(v4(203, 0, 113, 42))) }
+    }
+    if s.words.empty { return o }
+    o.adapters = adapters()
+    let share: [f64; 4] = [1.0, 0.06, 0.11, 0.02]
+    let i: u64 = 0
+    for a in mut o.adapters {
+        if a.up && a.index != 1 {
+            let part = share[std.num.min(i, 3)]
+            a.rx_ps = std.f64.round(net_rx(secs(k)) * part)
+            a.tx_ps = std.f64.round(net_tx(secs(k)) * part)
+            a.rx_bytes += (3.4e6 * part * secs(k + 200)).to_u64()
+            a.tx_bytes += (4.4e5 * part * secs(k + 200)).to_u64()
+        }
+        i += 1
+    }
+    o.primary = .Some(0)
+    let w = wifi_now()
+    w.signal = std.f64.round(86.0 + 5.0 * wave(secs(k) * 0.07)).to_u8()
+    w.rssi = .Some(std.f64.round(-52.0 + 3.0 * wave(secs(k) * 0.07)).to_i32())
+    o.wifi = .Some(move w)
+    o.gateway_mac = .Some([0x00, 0x50, 0xF1, 0x00, 0x00, 0x01])
+    o.gateway_vendor = .Some("Tideline")
+    // A round of pings every other second; after a fresh start the histories begin with the visit.
+    let hist = net.NET_HIST.to_i64()
+    let n = floor_div(k, 2)
+    let first: i64 = if s.words.fresh { 0 } else { n - hist + 1 }
+    o.pinged = .Some(at(zero, secs(n) * 2.0))
+    o.ping_run = std.num.max(n - first + 1, 0).to_u64()
+    o.gateway_ms = answer(trip(11, 0.74, n))
+    o.dns_ms = answer(trip(21, 5.6, n))
+    o.internet_ms = answer(trip(31, 11.8, n))
+    for j in std.num.max(first, n - hist + 1)..n + 1 {
+        o.gateway_hist.push(trip(11, 0.74, j))
+        o.internet_hist.push(trip(31, 11.8, j))
+    }
+    for j in std.num.max(if s.words.fresh { 0 } else { k - hist + 1 }, k - hist + 1)..k + 1 {
+        o.rx_hist.push(net_rx(secs(j)).to_f32())
+        o.tx_hist.push(net_tx(secs(j)).to_f32())
+    }
+    if s.words.error { o.error = .Some("Windows didn’t list the network adapters.") }
+    o
+}
+
+priv fn NetSim.table(s: NetSim, t: f64, k: i64, zero: os.Instant) -> net.DeviceTable {
+    if s.words.empty { return net.DeviceTable {} }
+    let d = net.DeviceTable {
+        subnet: .Some((v4(192, 168, 1, 0), 24)), interface: .Some("Ethernet"), phase: .Done, progress: 1.0, hosts_total: 254
+        started: .Some(at(zero, -48.0)), finished: .Some(UNIX - 42)
+    }
+    if s.words.error {
+        d.phase = .Idle
+        d.finished = .None
+        d.error = .Some("This PC isn’t connected to a network that can be scanned.")
+        return d
+    }
+    let all = devices()
+    let n = all.len().to_f64()
+    let knew = !s.words.fresh
+    // How far the scan is (6 s = done), and when it began.
+    let e: Option<f64> = .None
+    let began: f64 = 0.0
+    if s.scan is .Some(r) {
+        began = r.start
+        let far = std.f64.min(r.stopped ?? t, began + SCAN) - began
+        e = .Some(far)
+        d.started = .Some(at(zero, began))
+        if r.stopped is .Some(_) {
+            d.phase = .Idle
+            d.progress = 0.0
+        } else if far < SCAN {
+            d.phase = if far < FOUND { .Discovering } else { .Identifying }
+            d.progress = (if far < FOUND { far / FOUND * 0.55 } else { 0.55 + (far - FOUND) / (SCAN - FOUND) * 0.45 }).to_f32()
+        }
+        if far >= SCAN { d.finished = .Some(UNIX + (began + SCAN).to_u64()) } else if !knew { d.finished = .None }
+    }
+    let i: u64 = 0
+    for x in move all {
+        i += 1
+        // The last one is only there since a scan that the user started.
+        let late = i.to_f64() == n
+        let seen = if e is .Some(far) { x.is_self || far >= FOUND * i.to_f64() / n } else { !late }
+        let named = if e is .Some(far) { x.is_self || far >= FOUND + (SCAN - FOUND) * i.to_f64() / n } else { !late }
+        if (!seen && (late || !knew)) || (!x.online && !knew) { continue }
+        if !seen {
+            x.online = false
+            x.rtt_ms = .None
+        } else if x.online {
+            x.last_seen = if e is .Some(_) { UNIX + began.to_u64() } else { UNIX - 42 }
+        }
+        if !named && !knew {
+            x.hostname = .None
+            x.mdns = .None
+            x.netbios = .None
+            x.upnp = .None
+            x.services = []
+            x.ports = []
+            if !x.is_self && !x.is_gateway { x.kind = .Unknown }
+        }
+        for m in s.names { if m.key == x.key { x.custom_name = m.name.clone() } }
+        for p in s.ports {
+            if p.ip != x.ip { continue }
+            let gone = t - p.start
+            x.port_scan = if gone < PORTS { .Running { done: (gone / PORTS * PORTS_TOTAL.to_f64()).to_u16(), total: PORTS_TOTAL } } else { .Done { at: UNIX + (p.start + PORTS).to_u64() } }
+            if gone > PORTS * 0.7 && (x.ports.find_index { o => o.port == 8080 }) is .None {
+                x.ports.push(net.OpenPort { port: 8080, service: "http-alt" })
+                x.ports.sort_by_key { o => o.port }
+            }
+        }
+        if s.watched is .Some(w) && w.key == x.key && x.online {
+            let base = (x.rtt_ms ?? 1.0f32).to_f64()
+            let from = std.num.max(std.f64.floor(w.since).to_i64(), k - net.NET_HIST.to_i64() + 1)
+            let seed = 100 + x.ip.octets()[3].to_u64() * 3
+            let hist: Vec<f32> = []
+            for j in from..k + 1 { hist.push(trip(seed, base, j)) }
+            x.rtt_ms = if hist.is_empty() { .None } else { answer(hist[hist.len() - 1]) }
+            x.ping_hist = move hist
+        }
+        d.devices.push(move x)
+    }
+    d
+}
+
+priv fn NetSim.nearby(s: NetSim, t: f64, zero: os.Instant) -> net.WifiScan {
+    let w = net.WifiScan {}
+    if s.wifi is .Some(a) {
+        w.scanning = t - a < WIFI
+        if !w.scanning {
+            w.at = .Some(at(zero, a + WIFI))
+            if s.words.error { w.error = .Some("Wi‑Fi is turned off.") } else if !s.words.empty { w.networks = wifi_networks() }
+        }
+    }
+    w
+}
+
+priv fn conns(words: Words, k: i64, zero: os.Instant) -> net.ConnTable {
+    let t = net.ConnTable { updated: .Some(at(zero, secs(k))) }
+    if words.error {
+        t.error = .Some("Windows didn’t list the connections.")
+    } else if !words.empty {
+        for c in move conn_seeds() {
+            let every = c.every.to_i64()
+            let turn = k + c.phase.to_i64()
+            if every == 0 || (turn - floor_div(turn, every) * every) * 5 < every * 3 { t.conns.push(move c.conn) }
+        }
+    }
+    t
+}

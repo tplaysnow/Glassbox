@@ -1,0 +1,61 @@
+/// Settings files cut off anywhere, and files that are none at all: both parsers and all that builds on them say what is
+/// wrong with them, and never trap. (Not in the Rust tests.)
+namespace mcp.connect
+
+priv const PIECES: [str; 48] = [
+    "{", "}", "[", "]", ",", ":", "\"", "'", "\\", "//", "/*", "*/", "=", ".", "#", "\n", "\r", "\r\n", "\t", " "
+    "null", "tru", "1", "-", "+", "e", "0x", "_", "\"\"\"", "'''", "\u{0}", "\u{1}", "\u{7f}", "\u{2028}", "\u{feff}", "é", "😀", "\\u12", "\\ud800", "\\U0010FFFF"
+    "\"mcpServers\"", "\"bloodbox\"", "\"mcp\"", "\"servers\"", "[mcp_servers.bloodbox]", "mcp_servers", "command", "[["
+]
+
+/// All that is ever done with a file. How often it was changed, and that this could be undone or was refused.
+priv fn try_all(t: str) -> u64 {
+    let _ = try mcp.connect.jsonc.check(t)
+    let _ = try mcp.connect.jsonc.tree(t)
+    let _ = try mcp.connect.toml.get(t)
+    let n: u64 = 0
+    for (lists, app) in [(mcp.connect.apps.Lists.Usual, 5u64), (mcp.connect.apps.Lists.OpenCode, 3u64), (mcp.connect.apps.Lists.VsCode, 6u64), (mcp.connect.apps.Lists.Codex, 2u64)] {
+        let spot = mcp.connect.apps.Spot { file: "x", lists }
+        let _ = try spot.seen(t)
+        let _ = try spot.without(t)
+        let new: Option<Option<str>> = try spot.with(t, mcp.connect.apps.APPS[app], r"C:\é\Bloodbox.exe")
+        if new is .Some(.Some(new)) {
+            n += 1
+            assert (try spot.seen(new)) == .Ok(mcp.connect.apps.Seen.Program(r"C:\é\Bloodbox.exe"))
+            let back: Option<Option<str>> = try spot.without(new)
+            assert back is .Some(.Some(_)) || back is .None
+        }
+    }
+    n
+}
+
+test "cut off anywhere" {
+    let n: u64 = 0
+    for t in [JSONC, JSON, OPENCODE, CODEX, "\u{feff}a = '''\n é'''\r\n[mcp_servers.bloodbox]\r\ncommand = \"\"\"\\\n  x\"\"\" # 😀\r\nargs = [ '--mcp', ]\r\n[mcp_servers.\"bloodbox\".env]\r\nA.\"b c\" = 1979-05-27T07:32:00Z\r\n"] {
+        for i in 0..t.len() + 1 {
+            // Only between characters: what isn't UTF-8 never gets as far as the parsers.
+            if i < t.len() && t.byte(i) & 0xC0 == 0x80 { continue }
+            n += try_all(t[0..i].clone())
+            n += try_all(t[i..].clone())
+        }
+    }
+    assert n > 100
+}
+
+test "no settings at all" {
+    let dice: u64 = 0x2545_F491_4F6C_DD1D
+    let n: u64 = 0
+    for _ in 0..20_000u64 {
+        let t = ""
+        dice = dice ^ ((dice & 0x7_FFFF_FFFF_FFFF) << 13)
+        dice = dice ^ (dice >> 7)
+        dice = dice ^ ((dice & 0x7FFF_FFFF_FFFF) << 17)
+        let left = dice
+        for _ in 0..dice % 10 {
+            t.push(PIECES[left % PIECES.len()])
+            left = left / PIECES.len()
+        }
+        n += try_all(t)
+    }
+    assert n > 1000
+}

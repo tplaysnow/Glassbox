@@ -1,0 +1,292 @@
+/// Which processes the table shows, in what order: search, sorting and the tree. Port of `Row`, `Agg`, `cmp_rows`,
+/// `build_rows` and `emit` in src/app.rs. Everything is sorted as small rows that point into the snapshot, in lists
+/// that keep their memory from sample to sample.
+namespace procui
+
+@derive(Copy, Eq, Show)
+pub enum SortKey { Name, Pid, User, Cpu, Mem, Io }
+
+@derive(Copy, Eq, Show)
+pub enum View { List, Tree }
+
+/// A row of the table. `cpu`, `mem` and `io` are the process's own numbers, or the sum of a folded branch.
+@derive(Copy, Eq, Show)
+priv struct Row {
+    /// Position in the snapshot.
+    idx: u32
+    pid: u32
+    depth: u16 = 0
+    has_kids: bool = false
+    collapsed: bool = false
+    dim: bool = false
+    cpu: f32
+    mem: u64
+    io: f64
+}
+
+/// A process and everything below it.
+@derive(Copy)
+priv struct Agg { cpu: f32 = 0.0, mem: u64 = 0, io: f64 = 0.0, any: bool = false, known: bool = false }
+
+/// What the rows are made of.
+@derive(Copy, Eq)
+priv struct Order { sort: SortKey = .Cpu, desc: bool = true, view: View = .List }
+
+/// Lists for building the tree.
+priv struct Tree {
+    /// The process matches the search.
+    hits: Vec<bool> = []
+    parents: Vec<u32> = []
+    /// The children of `i` are `kids[first[i]..first[i + 1]]`; those of `n` (one past the last) are the roots.
+    first: Vec<u64> = []
+    kids: Vec<u32> = []
+    sums: Vec<Agg> = []
+    placed: Vec<bool> = []
+    /// Brothers and sisters being sorted, one group for each level that is open.
+    group: Vec<Row> = []
+}
+
+/// Deeper branches aren't followed.
+priv const DEEPEST: u32 = 64
+
+priv fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// `s` without space at its ends, like Rust's `trim`: any space there is, not only ASCII's.
+priv fn trimmed(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !is_space(d.c) { break }
+        from += d.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = s.floor_char_boundary(to - 1)
+        if !is_space(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to]
+}
+
+/// Letters of a text in lowercase, one by one. Only `İ` becomes two: an `i` and a dot above it.
+@derive(Copy)
+priv struct Lower { at: u64 = 0, dot: bool = false }
+
+priv fn next_lower(mut l: Lower, s: str) -> Option<u32> {
+    if l.dot { l.dot = false; return .Some(0x307) }
+    if l.at >= s.len() { return .None }
+    let d = std.text.decode_char(s, l.at)
+    l.at += d.len
+    if d.c == 0x130 { l.dot = true; return .Some(105) }
+    .Some(std.text.lower_char(d.c))
+}
+
+/// Order of `a` and `b` in lowercase, without making lowercase copies.
+priv fn cmp_lower(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let n = std.num.min(a.len(), b.len())
+    while i < n {
+        let (x, y) = (a.byte(i), b.byte(i))
+        if x >= 128 || y >= 128 { break }
+        let (p, q) = (std.text.ascii_lower(x), std.text.ascii_lower(y))
+        if p != q { return if p < q { .Less } else { .Greater } }
+        i += 1
+    }
+    let left = Lower { at: i }
+    let right = Lower { at: i }
+    while true {
+        match (next_lower(mut left, a), next_lower(mut right, b)) {
+            (.Some(p), .Some(q)) => { if p != q { return if p < q { .Less } else { .Greater } } }
+            (.Some(_), .None) => { return .Greater }
+            (.None, .Some(_)) => { return .Less }
+            (.None, .None) => { return .Equal }
+        }
+    }
+    .Equal
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+priv fn is_cased(c: std.text.Char) -> bool { std.text.lower_char(c) != c || std.text.upper_char(c) != c }
+/// Signs and marks that don't end a word.
+priv fn is_mark(c: u32) -> bool {
+    c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x2B0 && c <= 0x36F) || (c >= 0x200B && c <= 0x200F) || c == 0x2018 || c == 0x2019 || c == 0x2024 || c == 0x2027
+}
+
+/// The sigma at byte `at` ends its word: a letter comes before it and none after it.
+priv fn is_last(s: str, at: u64) -> bool {
+    let i = at
+    let before = false
+    while i > 0 {
+        i = s.floor_char_boundary(i - 1)
+        let c = std.text.decode_char(s, i).c
+        if !is_mark(c) { before = is_cased(c); break }
+    }
+    if !before { return false }
+    i = at + 2
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !is_mark(d.c) { return !is_cased(d.c) }
+        i += d.len
+    }
+    true
+}
+
+/// `s` in lowercase in `out`, like Rust's `to_lowercase`: with the dot of `İ` and the sigma that ends a word.
+priv fn lower_into(mut out: str, s: str) {
+    out.clear()
+    let l = Lower {}
+    while true {
+        let at = l.at
+        let .Some(c) = next_lower(mut l, s) else { return }
+        out.push_scalar(if c == 0x3C3 && !l.dot && l.at == at + 2 && std.text.decode_char(s, at).c == 0x3A3 && is_last(s, at) { 0x3C2 } else { c })
+    }
+}
+
+/// `s` has `q` in it, whatever the case. `q` is in lowercase. `room` is for text that isn't ASCII.
+priv fn has(s: str, q: str, plain: bool, mut room: str) -> bool {
+    if plain && is_ascii(s) { return (try s.find_fold_from(q, 0)).is_ok() }
+    lower_into(mut room, s)
+    room.contains(q)
+}
+
+/// Marks what matches the search. True if there is one.
+priv fn mark(mut hits: Vec<bool>, procs: [collector.ProcInfo], search: str) -> bool {
+    hits.clear()
+    let q: str = ""
+    lower_into(mut q, trimmed(search))
+    if q.is_empty() {
+        for _ in 0..procs.len() { hits.push(true) }
+        return false
+    }
+    let plain = is_ascii(q)
+    let room: str = ""
+    for p in procs {
+        let hit = has(p.name, q, plain, mut room) || "${p.pid}".starts_with(q)
+        if !hit && p.exe is .Some(e) { hit = has(e, q, plain, mut room) }
+        if !hit && p.user is .Some(u) { hit = has(u, q, plain, mut room) }
+        hits.push(hit)
+    }
+    true
+}
+
+priv fn cmp_user(a: Option<str>, b: Option<str>) -> Ordering {
+    if a is .Some(x) { return if b is .Some(y) { x.cmp(y) } else { .Greater } }
+    if b is .Some(_) { .Less } else { .Equal }
+}
+
+/// The order of two rows. No two are equal: the PID decides in the end.
+priv fn cmp_rows(o: Order, a: Row, b: Row, procs: [collector.ProcInfo]) -> Ordering {
+    let r: Ordering = match o.sort {
+        .Name => cmp_lower(procs[a.idx.to_u64()].name, procs[b.idx.to_u64()].name)
+        .Pid => a.pid.cmp(b.pid)
+        .User => cmp_user(procs[a.idx.to_u64()].user, procs[b.idx.to_u64()].user)
+        .Cpu => util.cmp_f32(a.cpu, b.cpu)
+        .Mem => a.mem.cmp(b.mem)
+        .Io => util.cmp_f64(a.io, b.io)
+    }
+    if r == .Equal { return a.pid.cmp(b.pid) }
+    if o.desc { r.reverse() } else { r }
+}
+
+/// The table's rows for `procs`, into `out`. `index`: where each PID is in `procs`.
+priv fn build_rows(mut out: Vec<Row>, mut t: Tree, procs: [collector.ProcInfo], index: Map<u32, u32>, o: Order, search: str, folded: Vec<u32>) {
+    out.clear()
+    let searching = mark(mut t.hits, procs, search)
+    if o.view == .List {
+        for i in 0..procs.len() {
+            let p = procs[i]
+            if t.hits[i] { out.push(Row { idx: i.to_u32(), pid: p.pid, cpu: p.cpu, mem: p.mem, io: p.read_ps + p.write_ps }) }
+        }
+        out.sort_unstable_by { a, b => cmp_rows(o, a, b, procs) }
+        return
+    }
+    link(mut t, procs, index)
+    t.sums.clear()
+    t.placed.clear()
+    for _ in 0..procs.len() { t.sums.push(Agg {}); t.placed.push(false) }
+    for i in 0..procs.len() { let _ = sum_of(mut t, procs, i, 0) }
+    t.group.clear()
+    emit(mut out, mut t, procs, o, folded, searching, procs.len(), 0)
+}
+
+/// Finds everybody's parent, and with that their children. A parent must be older than its child: a younger process
+/// with the parent's PID only reused the number.
+priv fn link(mut t: Tree, procs: [collector.ProcInfo], index: Map<u32, u32>) {
+    let n = procs.len()
+    t.parents.clear()
+    t.first.clear()
+    for _ in 0..n + 3 { t.first.push(0) }
+    for i in 0..n {
+        let parent = n
+        if procs[i].ppid is .Some(pp) && index.get_cloned(pp) is .Some(ix) {
+            let at = ix.to_u64()
+            if at != i && procs[at].start_time <= procs[i].start_time { parent = at }
+        }
+        t.parents.push(parent.to_u32())
+        t.first[parent + 2] += 1
+    }
+    for i in 1..n + 3 { t.first[i] += t.first[i - 1] }
+    t.kids.clear()
+    for _ in 0..n { t.kids.push(0) }
+    for i in 0..n {
+        let parent = t.parents[i].to_u64()
+        t.kids[t.first[parent + 1]] = i.to_u32()
+        t.first[parent + 1] += 1
+    }
+}
+
+priv fn sum_of(mut t: Tree, procs: [collector.ProcInfo], i: u64, depth: u32) -> Agg {
+    if t.sums[i].known { return t.sums[i] }
+    let p = procs[i]
+    let a = Agg { cpu: p.cpu, mem: p.mem, io: p.read_ps + p.write_ps, any: t.hits[i], known: true }
+    if depth < DEEPEST {
+        for k in t.first[i]..t.first[i + 1] {
+            let c = sum_of(mut t, procs, t.kids[k].to_u64(), depth + 1)
+            a.cpu += c.cpu
+            a.mem = a.mem.wrapping_add(c.mem)
+            a.io += c.io
+            a.any = a.any || c.any
+        }
+    }
+    t.sums[i] = a
+    a
+}
+
+/// Adds the children of `parent` and what is below them.
+priv fn emit(mut out: Vec<Row>, mut t: Tree, procs: [collector.ProcInfo], o: Order, folded: Vec<u32>, searching: bool, parent: u64, depth: u32) {
+    let from = t.group.len()
+    for k in t.first[parent]..t.first[parent + 1] {
+        let i = t.kids[k].to_u64()
+        let a = t.sums[i]
+        if !a.any { continue }
+        let has_kids = false
+        for c in t.first[i]..t.first[i + 1] { if t.sums[t.kids[c].to_u64()].any { has_kids = true; break } }
+        let pid = procs[i].pid
+        t.group.push(Row { idx: i.to_u32(), pid, depth: depth.to_u16(), has_kids, collapsed: has_kids && !searching && folded.contains(pid), dim: !t.hits[i], cpu: a.cpu, mem: a.mem, io: a.io })
+    }
+    let to = t.group.len()
+    let group = t.group.slice_mut(from, to)
+    std.slice.sort_unstable_by(mut group) { a, b => cmp_rows(o, a, b, procs) }
+    for k in from..to {
+        let row = t.group[k]
+        let i = row.idx.to_u64()
+        if t.placed[i] { continue }
+        t.placed[i] = true
+        let expand = row.has_kids && !row.collapsed
+        if expand {
+            // Its own numbers when it is open; a folded row keeps the sum of its branch.
+            row.cpu = procs[i].cpu
+            row.mem = procs[i].mem
+            row.io = procs[i].read_ps + procs[i].write_ps
+        }
+        out.push(row)
+        if expand && depth < DEEPEST { emit(mut out, mut t, procs, o, folded, searching, i, depth + 1) }
+    }
+    t.group.truncate(from)
+}

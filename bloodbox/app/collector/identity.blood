@@ -1,0 +1,205 @@
+/// What cannot change while a process lives: its program, command line and user, asked once per process.
+/// Port of `query_identity`, `Identities` and the helpers at the end of `src/collector.rs`, and of the
+/// account list it takes from sysinfo (`windows/users.rs`).
+namespace collector
+
+priv const PROCESS_BASIC_INFORMATION: u32 = 0
+priv const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60
+priv const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005
+priv const TOKEN_USER: i32 = 1
+
+priv struct Identity { name: str = "", exe: Option<str> = .None, cmd: str = "", user: Option<str> = .None }
+
+/// Accounts, icons and buffers, kept for as long as the sampler runs.
+priv struct Identities {
+    /// SID string -> display name.
+    labels: Map<str, str> = Map.new()
+    /// Every account Windows knows, once a process belongs to one that isn't in `labels` or ours.
+    accounts: Option<Map<str, str>> = .None
+    icons_seen: Set<str> = Set.new()
+    /// Exe paths whose icon has not been sent yet.
+    fresh_icons: Vec<str> = []
+    /// The command line, at a fixed address: Windows puts a pointer into it.
+    cmd_at: u64 = 0
+    cmd_cap: u64 = 0
+}
+
+/// Name, program, command line and user of `r`. Nothing but the name if it can't be opened, or if the PID
+/// now belongs to someone else.
+priv fn identify(mut ids: Identities, r: Raw) -> Identity needs { os.Host } {
+    let id = Identity { name: text_at(r.name_at, r.name_n) }
+    if id.name.is_empty() { id.name = if r.pid == 4 { "System" } else { "PID ${r.pid}" } }
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, r.pid)
+    if h == 0 { return id }
+    defer { let _ = os.Kernel.close(h) }
+    let (c, x, k, u) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+    if os.Kernel.process_times(h, mut c, mut x, mut k, mut u) != 0 {
+        let apart = c.ticks() / TICKS_PER_SEC - r.create / TICKS_PER_SEC
+        if apart > 1 || apart < -1 { return id } // PID reused since the sample
+    }
+    id.exe = image_of(h)
+    id.cmd = command_line(mut ids, h) ?? ""
+    if (with_owner(h) { sid => sid_text(sid) }) is .Some(sid) { id.user = .Some(user_of(mut ids, sid)) }
+    if id.exe is .Some(exe) && ids.icons_seen.insert(exe.clone()) { ids.fresh_icons.push(exe.clone()) }
+    id
+}
+
+/// The full path of the program `h` runs.
+priv fn image_of(h: u64) -> Option<str> needs { os.Host } {
+    // Nearly every path fits the first; the second is as long as Windows allows.
+    for room in [1024u64, 32768] {
+        let out: Vec<u16> = Vec.filled(room, 0u16)
+        let n = room.to_u32()
+        if os.Processes.image_name(h, 0, mut out, mut n) != 0 {
+            return if n > 0 { .Some(std.utf16.utf16_to_utf8_lossy(out.view_of()[0..n.to_u64()])) } else { .None }
+        }
+        if os.Kernel.last_error() != os.ERROR_INSUFFICIENT_BUFFER { return .None }
+    }
+    .None
+}
+
+/// The raw command line (as Task Manager shows it). Needs only limited query access.
+priv fn command_line(mut ids: Identities, h: u64) -> Option<str> needs { os.Host } {
+    if ids.cmd_at == 0 { command_room(mut ids, 8192) }
+    for _ in 0..3 {
+        if ids.cmd_at == 0 { return .None }
+        let needed: u32 = 0
+        let status = os.Processes.query_process(h, PROCESS_COMMAND_LINE_INFORMATION, os.ptr(ids.cmd_at), ids.cmd_cap.to_u32(), mut needed)
+        if status >= 0 {
+            // UNICODE_STRING { Length: u16, MaximumLength: u16, Buffer: *u16 } + the text.
+            let bytes = os.load_u16(ids.cmd_at).to_u64()
+            let at = os.load_u64(ids.cmd_at + 8)
+            if bytes == 0 { return .Some("") }
+            if at % 2 != 0 || at < ids.cmd_at || at - ids.cmd_at > ids.cmd_cap || at - ids.cmd_at + bytes > ids.cmd_cap { return .None }
+            return .Some(trimmed_at(at, bytes / 2))
+        }
+        let code = status.to_u32()
+        let grow = code == STATUS_INFO_LENGTH_MISMATCH || code == STATUS_BUFFER_TOO_SMALL || code == STATUS_BUFFER_OVERFLOW
+        if !grow || needed.to_u64() <= ids.cmd_cap || needed.to_u64() > 1 << 20 { return .None }
+        command_room(mut ids, needed.to_u64())
+    }
+    .None
+}
+
+priv fn command_room(mut ids: Identities, bytes: u64) needs { os.Host } {
+    os.free(ids.cmd_at)
+    ids.cmd_at = os.alloc(bytes)
+    ids.cmd_cap = if ids.cmd_at == 0 { 0 } else { bytes }
+}
+
+/// What Unicode calls white space (it is all in the first plane).
+priv fn is_blank(u: u16) -> bool {
+    (u >= 9 && u <= 13) || u == 32 || u == 0x85 || u == 0xA0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200A) || u == 0x2028 || u == 0x2029 || u == 0x202F || u == 0x205F || u == 0x3000
+}
+
+/// The text at `at` without white space around it.
+priv fn trimmed_at(at: u64, units: u64) -> str needs { os.Host } {
+    let all: Vec<u16> = Vec.filled(units, 0u16)
+    let _ = os.Kernel.copy_out_wide(mut all, os.ptr(at), std.ffi.CSize.from_u64(units * 2))
+    let (from, to): (u64, u64) = (0, units)
+    while from < to && is_blank(all[from]) { from += 1 }
+    while to > from && is_blank(all[to - 1]) { to -= 1 }
+    std.utf16.utf16_to_utf8_lossy(all.view_of()[from..to])
+}
+
+/// Hands `body` the address of the SID that owns the process `h`.
+priv fn with_owner<R>(h: u64, body: (u64) -> Option<R>) -> Option<R> needs { os.Host } {
+    let token: u64 = 0
+    if os.Processes.open_token(h, os.TOKEN_QUERY, mut token) == 0 { return .None }
+    defer { let _ = os.Kernel.close(token) }
+    // TOKEN_USER starts with the SID's address, and the SID follows.
+    let info = os.alloc(512)
+    defer os.free(info)
+    let needed: u32 = 0
+    if info == 0 || os.Processes.token_info(token, TOKEN_USER, os.ptr(info), 512, mut needed) == 0 { return .None }
+    body(os.load_u64(info))
+}
+
+/// `sid` as text ("S-1-5-21-…").
+priv fn sid_text(sid: u64) -> Option<str> needs { os.Host } {
+    let text: u64 = 0
+    if os.Processes.sid_text(os.ptr(sid), mut text) == 0 || text == 0 { return .None }
+    let out = os.wide_at(text)
+    let _ = os.Kernel.local_free(text)
+    .Some(out)
+}
+
+/// The account's name, without its domain.
+priv fn account_name(sid: u64) -> Option<str> needs { os.Host } {
+    let name: [u16; 257] = [0; 257]
+    let domain: [u16; 257] = [0; 257]
+    let (name_n, domain_n, kind): (u32, u32, u32) = (257, 257, 0)
+    if os.Processes.account_of(.None, os.ptr(sid), mut name, mut name_n, mut domain, mut domain_n, mut kind) == 0 { return .None }
+    .Some(os.from_wide(name))
+}
+
+/// Accounts every Windows has, by SID.
+priv fn well_known(sid: str) -> Option<str> {
+    match sid {
+        "S-1-5-18" => .Some("SYSTEM")
+        "S-1-5-19" => .Some("LOCAL SERVICE")
+        "S-1-5-20" => .Some("NETWORK SERVICE")
+        _ if sid.starts_with("S-1-5-90-") => .Some("DWM")
+        _ if sid.starts_with("S-1-5-96-") => .Some("UMFD")
+        _ => .None
+    }
+}
+
+/// The name to show for the owner `sid`: the SID itself if no account goes by it.
+priv fn user_of(mut ids: Identities, sid: str) -> str needs { os.Host } {
+    if ids.labels.get_view(sid) is .Some(known) { return known.to_owned() }
+    let label = well_known(sid) ?? named_account(mut ids, sid)
+    ids.labels.insert(sid.clone(), label.clone())
+    label
+}
+
+/// Listing every account loads two DLLs and asks the security database about each, so our own, the only one
+/// most people ever see here, is looked up by itself.
+priv fn named_account(mut ids: Identities, sid: str) -> str needs { os.Host } {
+    if own_account() is .Some(own) && own.0 == sid { return own.1.clone() }
+    if ids.accounts is .None { ids.accounts = .Some(list_accounts()) }
+    if ids.accounts is .Some(all) && all.get_view(sid) is .Some(name) { return name.to_owned() }
+    sid.clone()
+}
+
+/// SID and name of the user this program runs as.
+priv fn own_account() -> Option<(str, str)> needs { os.Host } {
+    let me = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, os.Kernel.current_process_id())
+    if me == 0 { return .None }
+    defer { let _ = os.Kernel.close(me) }
+    with_owner(me) { sid =>
+        match (sid_text(sid), account_name(sid)) { (.Some(text), .Some(name)) => .Some((text.clone(), name.clone())), _ => .None }
+    }
+}
+
+/// The process that started `pid` (its number at the time: it may have exited since). None if Windows won't say.
+pub fn parent_pid(pid: u32) -> Option<u32> needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if h == 0 { return .None }
+    defer { let _ = os.Kernel.close(h) }
+    // PROCESS_BASIC_INFORMATION: six pointer-sized fields, the last one InheritedFromUniqueProcessId.
+    let info = os.alloc(48)
+    defer os.free(info)
+    let needed: u32 = 0
+    if info == 0 || os.Processes.query_process(h, PROCESS_BASIC_INFORMATION, os.ptr(info), 48, mut needed) < 0 { return .None }
+    let parent = os.load_u64(info + 40).to_u32()
+    if parent != 0 { .Some(parent) } else { .None }
+}
+
+/// Windows stops with a blue screen when this process ends. (False if Windows won't say; then it can't be ended by
+/// us either.)
+pub fn is_critical(pid: u32) -> bool needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if h == 0 { return false }
+    defer { let _ = os.Kernel.close(h) }
+    let yes: i32 = 0
+    os.Processes.is_critical(h, mut yes) != 0 && yes != 0
+}
+
+/// The program file `pid` runs. None if it has exited or Windows won't say.
+pub fn program_of(pid: u32) -> Option<str> needs { os.Host } {
+    let h = os.Kernel.open_process(os.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    if h == 0 { return .None }
+    defer { let _ = os.Kernel.close(h) }
+    image_of(h)
+}

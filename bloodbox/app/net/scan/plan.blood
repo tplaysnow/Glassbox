@@ -1,0 +1,102 @@
+/// Which network to scan, and which addresses of it. Port of the plan in `src/net/scan.rs`.
+namespace net.scan
+
+/// What a sweep will cover.
+pub struct ScanTarget {
+    pub iface_index: u32
+    pub iface_name: str
+    pub local_ip: std.sys.Ipv4Addr
+    pub local_mac: Option<[u8; 6]>
+    pub network: std.sys.Ipv4Addr
+    pub prefix: u8
+    pub gateway: Option<std.sys.Ipv4Addr>
+    /// Addresses to probe (capped for very large subnets).
+    pub hosts: Vec<std.sys.Ipv4Addr>
+    /// Shown to the user, e.g. when the subnet was too large to scan whole.
+    pub note: Option<str>
+}
+
+/// Largest number of addresses a sweep covers (a /22).
+priv const MAX_HOSTS: u32 = 1024
+
+priv fn ipv4(bits: u32) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(bits) }
+
+/// 100.64/10, which providers share between customers.
+priv fn is_cgnat(ip: std.sys.Ipv4Addr) -> bool { ip.bits() >> 22 == 0x191 }
+
+priv fn mask(prefix: u8) -> u32 { if prefix == 0 { 0 } else { std.u32.MAX << (32 - std.num.min(prefix, 32).to_u32()) } }
+
+/// A private subnet of a size that has other devices and isn't absurd.
+priv fn scannable(a: (std.sys.Ipv4Addr, u8)) -> bool { net.is_private(a.0) && a.1 >= 8 && a.1 <= 30 }
+
+/// Whether `a` is an address for a device, not the network's own or its broadcast address.
+priv fn is_host(a: u32, network: u32, prefix: u8) -> bool {
+    let m = mask(prefix)
+    a & m == network && a != network && a != network | ~m
+}
+
+/// The adapter to scan.
+priv fn lan_adapter(ov: net.Overview) -> Result<net.Adapter, str> {
+    let .Some(primary) = ov.primary_adapter() else { return .Err("Not connected to a network.") }
+    // A VPN carrying the default route isn't "your network": fall back to a physical Ethernet / Wi-Fi
+    // connection that has a private address, if there is one. A virtual primary is a switch or bridge that
+    // holds the LAN itself (Hyper-V external switch, Network Bridge: see `info`), so it is scanned directly.
+    if !(primary.kind is .Vpn | .Loopback) { return .Ok(primary.to_owned()) }
+    for a in ov.adapters {
+        if !a.up || !a.hardware || !(a.kind is .Ethernet | .WiFi) { continue }
+        for x in a.ipv4 { if scannable(x) { return .Ok(a.clone()) } }
+    }
+    .Err("You're connected through a VPN or virtual adapter, so there's no local network to scan.")
+}
+
+/// Why none of these addresses can be scanned.
+priv fn why_not(v4: Vec<(std.sys.Ipv4Addr, u8)>) -> str {
+    if v4.is_empty() { return "This connection has no IPv4 address yet, so there's nothing to scan." }
+    let (self_assigned, shared, point): (bool, bool, Option<std.sys.Ipv4Addr>) = (true, false, .None)
+    for (ip, _p) in v4 {
+        if !net.is_link_local(ip) { self_assigned = false }
+        if is_cgnat(ip) { shared = true }
+        if point is .None && net.is_private(ip) { point = .Some(ip) }
+    }
+    if self_assigned { return "This PC only has a self-assigned address (169.254.x.x): no router handed it one, so there's no network to scan yet." }
+    if shared { return "This connection uses a carrier-grade NAT address (100.64.0.0/10) shared with your provider's other customers. ${brand.NAME} only scans private home and office networks." }
+    if point is .Some(ip) { return "${ip.text()} is on a point-to-point link with no other devices to find." }
+    "This connection has a public address (${v4[0].0.text()}), so it isn't a private home or office network. ${brand.NAME} only scans private networks."
+}
+
+/// Pick the network to scan: the primary interface's private IPv4 subnet. Err explains why not (no LAN, public range…).
+pub fn plan(ov: net.Overview) -> Result<ScanTarget, str> {
+    let adapter = match lan_adapter(ov) { .Ok(a) => a, .Err(e) => return .Err(e) }
+    // With several addresses (a static alias next to the DHCP one), the one on the gateway's subnet is the LAN.
+    let router = adapter.gateway_v4()
+    let pick: Option<(std.sys.Ipv4Addr, u8)> = .None
+    let on_route = false
+    for a in adapter.ipv4 {
+        if !scannable(a) { continue }
+        let routed = if router is .Some(g) { (g.bits() ^ a.0.bits()) & mask(a.1) == 0 } else { false }
+        if pick is .None || routed && !on_route { pick = .Some(a); on_route = routed }
+    }
+    let .Some((ip, prefix)) = pick else { return .Err(why_not(adapter.ipv4)) }
+
+    let network = ip.bits() & mask(prefix)
+    let last = network | ~mask(prefix)
+    let gateway: Option<std.sys.Ipv4Addr> = .None
+    if router is .Some(g) && is_host(g.bits(), network, prefix) && net.is_private(g) { gateway = .Some(g) }
+
+    let usable = last - network - 1
+    let hosts: Vec<std.sys.Ipv4Addr> = Vec.with_capacity(std.num.min(usable, MAX_HOSTS).to_u64() + 1)
+    let note: Option<str> = .None
+    if usable <= MAX_HOSTS {
+        for a in network + 1..last { hosts.push(ipv4(a)) }
+    } else {
+        // The aligned /22 around this PC, plus the gateway if it lies outside it.
+        let block = ip.bits() & mask(22)
+        if gateway is .Some(g) && g.bits() & mask(22) != block { hosts.push(g) }
+        for i in 0..MAX_HOSTS { if is_host(block + i, network, prefix) { hosts.push(ipv4(block + i)) } }
+        note = .Some("This network has ${util.thousands(usable.to_u64())} addresses; scanned the ${util.thousands(MAX_HOSTS.to_u64())} nearest this PC (${ipv4(block).text()} – ${ipv4(block + MAX_HOSTS - 1).text()}).")
+    }
+    .Ok(ScanTarget {
+        iface_index: adapter.index, iface_name: adapter.name.clone(), local_ip: ip, local_mac: adapter.mac
+        network: ipv4(network), prefix, gateway, hosts, note
+    })
+}

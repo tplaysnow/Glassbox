@@ -1,0 +1,105 @@
+namespace gpu.procs
+
+priv const LUID: u64 = 0x19537
+
+test "per-process running time deltas" {
+    let of = [(10u32, 0u32, 1_000_000i64), (10, 3, 50), (20, 0, 9_000_000), (30, 0, 5_000_000)]
+    let prev = [RunTime { pid, node, key: LUID, total } for (pid, node, total) in of]
+    let then = [
+        (10u32, 0u32, 3_500_000i64) // 25 % of 1 s
+        (10, 3, 50) // idle: left out
+        (20, 0, 100) // went backwards (pid reused, counter reset): 0, not negative
+        (40, 2, 2_000_000) // new since the last sample: its whole 20 % counts
+        (50, 0, 90_000_000) // new but more than the interval: an old process we hadn't seen; unknown
+    ]
+    let cur = [RunTime { pid, node, key: LUID, total } for (pid, node, total) in then]
+    let out: Vec<Busy> = []
+    busy_from(prev, cur, 10_000_000, mut out)
+    assert out == [Busy { pid: 10, key: LUID, node: 0, pct: 25.0 }, Busy { pid: 40, key: LUID, node: 2, pct: 20.0 }]
+    // Any other order gives the same.
+    prev.reverse()
+    busy_from(prev, cur, 10_000_000, mut out)
+    assert out.len() == 2 && out[0].pct == 25.0 && out[1].pct == 20.0
+    // Process 30 exited: nothing for it. No time passed: nothing at all.
+    busy_from(prev, cur, 0, mut out)
+    assert out.is_empty()
+}
+
+/// `s` in UTF-16, as Windows writes instance names.
+priv fn parse(s: str) -> Option<Instance> {
+    let bytes: Vec<u8> = []
+    for u in os.wide(s) { bytes.push_u16_le(u) }
+    let with_nul = parse_name(bytes)
+    let without = parse_name(bytes.view_of()[0..bytes.len() - 2])
+    assert with_nul == without
+    with_nul
+}
+
+test "counter instance names" {
+    assert parse("pid_1234_luid_0x00000000_0x0000D1C6_phys_0_eng_3_engtype_VideoDecode") == .Some(Instance { pid: 1234, key: 0xD1C6, phys: 0, node: .Some(3) })
+    assert parse("pid_28948_luid_0x00000001_0x00019537_phys_0_eng_13_engtype_Security_1") == .Some(Instance { pid: 28948, key: (1 << 32) | 0x19537, phys: 0, node: .Some(13) })
+    // Nameless engine type; upper case.
+    assert parse("pid_7_luid_0x00000000_0x0001aa13_phys_0_eng_11_engtype_") == .Some(Instance { pid: 7, key: 0x1AA13, phys: 0, node: .Some(11) })
+    assert parse("PID_7_LUID_0X00000000_0X0001AA13_PHYS_1_ENG_0_ENGTYPE_3d") == .Some(Instance { pid: 7, key: 0x1AA13, phys: 1, node: .Some(0) })
+    // Process memory instances have no engine part.
+    assert parse("pid_4_luid_0x00000000_0x00019537_phys_0") == .Some(Instance { pid: 4, key: 0x19537, phys: 0, node: .None })
+    assert parse("luid_0x00000000_0x00019537_phys_0") is .None
+    assert parse("_Total") is .None
+    assert parse("pid_x_luid_0x0_0x1_phys_0") is .None
+    assert parse("pid_1_luid_0x0_0x1_phys_0_eng_x_engtype_3D") is .None
+    // Numbers that don't fit.
+    assert parse("pid_4294967296_luid_0x0_0x1_phys_0") is .None
+    assert parse("pid_1_luid_0x000000000_0x1_phys_0") is .None
+}
+
+/// A GPU whose nodes have these names.
+priv fn live(names: [str], dedicated_total: u64) -> gpu.Live {
+    let nodes = [gpu.kmt.Node { index: i.to_u32(), name: names[i].clone() } for i in 0..names.len()]
+    gpu.Live.new(gpu.kmt.Adapter { key: LUID, name: "GPU", vendor_id: 0x10DE, kind: .Discrete, dedicated_total: .Some(dedicated_total), nodes: move nodes })
+}
+
+test "processes take their busiest engine type" {
+    let gb: u64 = 1 << 30
+    let mb: u64 = 1 << 20
+    // Nodes: 0 = 3D, 1 = Copy, 2 = Copy, 3 = Video Decode, 4 = nameless.
+    let gpus = [live(["3D", "Copy", "Copy", "Video Decode", ""], 24 * gb)]
+    let busy = [
+        Busy { pid: 100, key: LUID, node: 0, pct: 10.0 }
+        // Two Copy nodes add up: 12 % beats 3D's 10 %.
+        Busy { pid: 100, key: LUID, node: 1, pct: 7.0 }
+        Busy { pid: 100, key: LUID, node: 2, pct: 5.0 }
+        Busy { pid: 200, key: LUID, node: 3, pct: 30.0 }
+        Busy { pid: 200, key: LUID, node: 0, pct: 2.0 }
+        // A GPU we don't list; pid 0; an unknown and a nameless node.
+        Busy { pid: 400, key: 0x1B0AB, node: 0, pct: 50.0 }
+        Busy { pid: 0, key: LUID, node: 0, pct: 40.0 }
+        Busy { pid: 500, key: LUID, node: 9, pct: 3.0 }
+        Busy { pid: 600, key: LUID, node: 4, pct: 9.0 }
+    ]
+    let mem = [
+        ProcMem { pid: 100, key: LUID, dedicated: 1000, shared: 10, local: 900 }
+        ProcMem { pid: 300, key: LUID, dedicated: 4096, shared: 64, local: 4096 }
+        ProcMem { pid: 700, key: LUID }
+        // More "dedicated" than the card has: what is resident on it instead.
+        ProcMem { pid: 800, key: LUID, dedicated: 343 * gb, shared: 300, local: 9 * mb }
+    ]
+    let tally = Tally.new()
+    let out: Vec<gpu.GpuProc> = []
+    // Twice: the buffers are used again.
+    for _ in 0..2u64 {
+        aggregate(gpus, busy, mem, mut tally, mut out)
+        assert out == [
+            gpu.GpuProc { pid: 200, gpu: LUID, util: 30.0, engine: "Video Decode" }
+            gpu.GpuProc { pid: 100, gpu: LUID, util: 12.0, engine: "Copy", dedicated: 1000, shared: 10 }
+            gpu.GpuProc { pid: 800, gpu: LUID, dedicated: 9 * mb, shared: 300 }
+            gpu.GpuProc { pid: 300, gpu: LUID, dedicated: 4096, shared: 64 }
+        ]
+    }
+}
+
+test "process order is stable" {
+    let of = [(3u32, 1.0f32, 10u64), (1, 5.0, 0), (2, 1.0, 10), (4, 1.0, 99)]
+    let v = [gpu.GpuProc { pid, gpu: 1, util, dedicated } for (pid, util, dedicated) in of]
+    sort_procs(mut v)
+    assert [p.pid for p in v] == [1, 4, 2, 3]
+}

@@ -1,0 +1,206 @@
+/// `kernel32` calls that more than one part of the program uses.
+///
+/// Handles are `u64`. A `[u16]` is NUL-terminated UTF-16 (see `os.wide`).
+namespace os
+
+pub const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const ERROR_ACCESS_DENIED: u32 = 5
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+pub const ERROR_MORE_DATA: u32 = 234
+pub const GENERIC_READ: u32 = 0x8000_0000
+pub const GENERIC_WRITE: u32 = 0x4000_0000
+pub const FILE_SHARE_READ: u32 = 1
+pub const FILE_SHARE_WRITE: u32 = 2
+pub const FILE_SHARE_DELETE: u32 = 4
+pub const OPEN_EXISTING: u32 = 3
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400
+pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF
+pub const SEM_FAILCRITICALERRORS: u32 = 1
+pub const SEM_NOOPENFILEERRORBOX: u32 = 0x8000
+pub const PROCESS_TERMINATE: u32 = 1
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000
+pub const WAIT_OBJECT_0: u32 = 0
+pub const WAIT_FOREVER: u32 = 0xFFFF_FFFF
+
+/// An address in the shape of a C pointer. `Option<Ptr>` is a pointer that may be `NULL`.
+@derive(Copy)
+@repr(transparent)
+pub struct Ptr { priv raw: u64 }
+
+/// `at` as a C pointer; 0 is `NULL`.
+pub fn ptr(at: u64) -> Option<Ptr> { if at == 0 { .None } else { .Some(Ptr { raw: at }) } }
+pub fn addr(p: Option<Ptr>) -> u64 { if p is .Some(x) { x.raw } else { 0 } }
+
+/// Windows' 100 ns ticks since 1601, as two halves.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct FileTime { pub low: u32 = 0, pub high: u32 = 0 }
+pub fn FileTime.ticks(t: FileTime) -> i64 { ((t.high.to_u64() << 32) | t.low.to_u64()).to_i64() }
+pub fn FileTime.from_ticks(t: i64) -> FileTime { FileTime { low: t.to_u32(), high: (t.to_u64() >> 32).to_u32() } }
+
+@derive(Copy)
+@repr(C)
+pub struct SystemTime {
+    pub year: u16 = 0, pub month: u16 = 0, pub day_of_week: u16 = 0, pub day: u16 = 0
+    pub hour: u16 = 0, pub minute: u16 = 0, pub second: u16 = 0, pub ms: u16 = 0
+}
+
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Guid { pub a: u32 = 0, pub b: u16 = 0, pub c: u16 = 0, pub d: [u8; 8] = [0; 8] }
+
+/// `BY_HANDLE_FILE_INFORMATION`
+@derive(Copy)
+@repr(C)
+pub struct FileInfo {
+    pub attributes: u32 = 0
+    pub created: FileTime = FileTime {}
+    pub accessed: FileTime = FileTime {}
+    pub written: FileTime = FileTime {}
+    pub volume_serial: u32 = 0
+    pub size_high: u32 = 0, pub size_low: u32 = 0
+    pub links: u32 = 0
+    pub index_high: u32 = 0, pub index_low: u32 = 0
+}
+
+/// `WIN32_FIND_DATAW`
+@derive(Copy)
+@repr(C)
+pub struct FindData {
+    pub attributes: u32 = 0
+    pub created: FileTime = FileTime {}
+    pub accessed: FileTime = FileTime {}
+    pub written: FileTime = FileTime {}
+    pub size_high: u32 = 0, pub size_low: u32 = 0
+    pub reparse_tag: u32 = 0, pub reserved: u32 = 0
+    pub name: [u16; 260] = [0; 260]
+    pub short_name: [u16; 14] = [0; 14]
+}
+
+pub shareable extern service Kernel {
+    // Errors, handles, modules
+    fn last_error() -> u32 = "GetLastError"
+    fn set_last_error(code: u32) = "SetLastError"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn exit_process(code: u32) = "ExitProcess"
+    fn load_library(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn free_library(module: u64) -> i32 = "FreeLibrary"
+    fn proc_address(module: u64, name: std.ffi.CStr) -> Option<Ptr> = "GetProcAddress"
+    fn module_handle(name: Option<Ptr>) -> u64 = "GetModuleHandleW"
+    fn module_file_name(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn get_env(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW"
+    fn set_thread_error_mode(mode: u32, mut old: u32) -> i32 = "SetThreadErrorMode"
+    fn current_thread_id() -> u32 = "GetCurrentThreadId"
+    fn current_thread() -> u64 = "GetCurrentThread"
+    fn current_process_id() -> u32 = "GetCurrentProcessId"
+    fn set_thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority"
+
+    // Memory that keeps its address
+    fn process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn virtual_alloc(at: u64, bytes: std.ffi.CSize, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn local_free(mem: u64) -> u64 = "LocalFree"
+
+    // Waiting
+    fn create_event(security: Option<Ptr>, manual_reset: i32, initial: i32, name: Option<Ptr>) -> u64 = "CreateEventW"
+    fn set_event(h: u64) -> i32 = "SetEvent"
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    // An I/O completion port, used as a bell for several threads: each `post` wakes one, the last that fell asleep.
+    fn create_port(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    fn post(port: u64, bytes: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    fn next_post(port: u64, mut bytes: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus"
+
+    // A lock is 8 zeroed bytes at a fixed address.
+    fn lock(at: Option<Ptr>) = "AcquireSRWLockExclusive"
+    fn unlock(at: Option<Ptr>) = "ReleaseSRWLockExclusive"
+
+    // Time
+    fn tick() -> u64 = "GetTickCount64"
+    fn system_time(mut out: FileTime) = "GetSystemTimePreciseAsFileTime"
+    fn to_local(utc: FileTime, mut local: FileTime) -> i32 = "FileTimeToLocalFileTime"
+    fn to_parts(t: FileTime, mut out: SystemTime) -> i32 = "FileTimeToSystemTime"
+
+    // Processes
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn process_times(h: u64, mut created: FileTime, mut exited: FileTime, mut kernel: FileTime, mut user: FileTime) -> i32 = "GetProcessTimes"
+    fn terminate(h: Option<Ptr>, code: u32) -> i32 = "TerminateProcess"
+
+    // Files and volumes
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<Ptr>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn device_io(h: u64, code: u32, input: Option<Ptr>, in_len: u32, output: Option<Ptr>, out_len: u32, mut returned: u32, overlapped: Option<Ptr>) -> i32 = "DeviceIoControl"
+    fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn file_info(h: u64, mut out: FileInfo) -> i32 = "GetFileInformationByHandle"
+    fn final_path(h: u64, @ptr mut out: [u16], n: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn full_path(@ptr path: [u16], n: u32, @ptr mut out: [u16], file_part: Option<Ptr>) -> u32 = "GetFullPathNameW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn find_first(@ptr pattern: [u16], level: u32, mut data: FindData, search: u32, filter: Option<Ptr>, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next(h: u64, mut data: FindData) -> i32 = "FindNextFileW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn logical_drives() -> u32 = "GetLogicalDrives"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn volume_info(@ptr root: [u16], @ptr mut label: [u16], label_n: u32, mut serial: u32, mut max_name: u32, mut flags: u32, @ptr mut fs: [u16], fs_n: u32) -> i32 = "GetVolumeInformationW"
+    fn volume_path_name(@ptr path: [u16], @ptr mut out: [u16], n: u32) -> i32 = "GetVolumePathNameW"
+    fn volume_name_for_mount_point(@ptr mount: [u16], @ptr mut out: [u16], n: u32) -> i32 = "GetVolumeNameForVolumeMountPointW"
+    fn first_volume(@ptr mut out: [u16], n: u32) -> u64 = "FindFirstVolumeW"
+    fn next_volume(h: u64, @ptr mut out: [u16], n: u32) -> i32 = "FindNextVolumeW"
+    fn volume_close(h: u64) -> i32 = "FindVolumeClose"
+    fn dos_device(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "QueryDosDeviceW"
+    fn windows_directory(@ptr mut out: [u16], n: u32) -> u32 = "GetWindowsDirectoryW"
+
+    // The C runtime's copy, for moving bytes between raw memory and Blood's own buffers.
+    fn copy_in(dst: Option<Ptr>, @ptr src: [u8], n: std.ffi.CSize) -> Option<Ptr> = "memcpy"
+    fn copy_out(@ptr mut dst: [u8], src: Option<Ptr>, n: std.ffi.CSize) -> Option<Ptr> = "memmove"
+    fn copy_in_wide(dst: Option<Ptr>, @ptr src: [u16], n: std.ffi.CSize) -> Option<Ptr> = "memcpy"
+    fn copy_out_wide(@ptr mut dst: [u16], src: Option<Ptr>, n: std.ffi.CSize) -> Option<Ptr> = "memmove"
+    fn wide_len(s: Option<Ptr>) -> i32 = "lstrlenW"
+}
+
+/// `shell32` and `ole32` calls that several pages use.
+pub shareable extern service Shell {
+    fn execute(owner: u64, @ptr verb: [u16], @ptr file: [u16], args: Option<Ptr>, dir: Option<Ptr>, show: i32) -> i64 = "ShellExecuteW"
+    fn is_admin() -> i32 = "IsUserAnAdmin"
+    fn co_init(reserved: Option<Ptr>, how: u32) -> i32 = "CoInitializeEx"
+    fn co_uninit() = "CoUninitialize"
+    fn co_free(mem: u64) = "CoTaskMemFree"
+}
+
+pub const SW_SHOWNORMAL: i32 = 1
+pub const COINIT_APARTMENTTHREADED: u32 = 2
+pub const COINIT_DISABLE_OLE1DDE: u32 = 4
+
+/// `advapi32`'s registry calls. `HKEY_*` constants are sign-extended, as on 64-bit Windows.
+pub shareable extern service Registry {
+    fn get_value(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, mut kind: u32, @ptr mut data: [u8], mut bytes: u32) -> i32 = "RegGetValueW"
+    fn open(key: u64, @ptr path: [u16], options: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW"
+    fn create(key: u64, @ptr path: [u16], reserved: u32, class: Option<Ptr>, options: u32, access: u32, security: Option<Ptr>, mut out: u64, mut disposition: u32) -> i32 = "RegCreateKeyExW"
+    fn set_value(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], bytes: u32) -> i32 = "RegSetValueExW"
+    fn enum_key(key: u64, index: u32, @ptr mut name: [u16], mut n: u32, reserved: Option<Ptr>, class: Option<Ptr>, class_n: Option<Ptr>, written: Option<Ptr>) -> i32 = "RegEnumKeyExW"
+    fn close(key: u64) -> i32 = "RegCloseKey"
+}
+
+pub const HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002
+pub const KEY_QUERY_VALUE: u32 = 1
+
+/// `SP_DEVICE_INTERFACE_DATA`
+@derive(Copy)
+@repr(C)
+pub struct DeviceInterface { pub size: u32 = 32, pub class: Guid = Guid {}, pub flags: u32 = 0, pub reserved: u64 = 0 }
+
+/// Device enumeration (`setupapi`).
+pub shareable extern service Setup {
+    fn class_devs(class: Guid, enumerator: Option<Ptr>, parent: u64, flags: u32) -> u64 = "SetupDiGetClassDevsW"
+    fn enum_interfaces(set: u64, info: Option<Ptr>, class: Guid, index: u32, mut out: DeviceInterface) -> i32 = "SetupDiEnumDeviceInterfaces"
+    fn interface_detail(set: u64, of: DeviceInterface, detail: Option<Ptr>, size: u32, mut needed: u32, info: Option<Ptr>) -> i32 = "SetupDiGetDeviceInterfaceDetailW"
+    fn destroy(set: u64) -> i32 = "SetupDiDestroyDeviceInfoList"
+}
+
+pub const DIGCF_PRESENT: u32 = 2
+pub const DIGCF_DEVICEINTERFACE: u32 = 0x10

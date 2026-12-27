@@ -1,0 +1,528 @@
+/// Wi‑Fi: the connection of this PC, and the networks around it.
+namespace net.info
+
+/// Shown when Windows withholds Wi‑Fi names/BSSIDs (location privacy, Windows 11 24H2+).
+pub const LOCATION_NOTE: str = "Windows hides Wi‑Fi names until location access is on: Settings › Privacy & security › Location › Let desktop apps access your location."
+/// `ms-settings:` page with the location switches, for a "Open settings" button.
+pub const LOCATION_SETTINGS_URI: str = "ms-settings:privacy-location"
+
+priv const LOCATION_SCAN_ERROR: str = "Windows only shows nearby Wi‑Fi networks to apps allowed to use your location. Turn on Settings › Privacy & security › Location › Location services and “Let desktop apps access your location”, then scan again."
+
+// Windows errors
+priv const NOT_READY: u32 = 21
+priv const BUSY: u32 = 170
+priv const SERVICE_DISABLED: u32 = 1058
+priv const SERVICE_MISSING: u32 = 1060
+priv const SERVICE_STOPPED: u32 = 1062
+priv const INVALID_STATE: u32 = 5023
+priv const RADIO_POWER_STATE: u32 = 0x8034_2002
+
+// WLAN_INTF_OPCODE
+priv const RADIO_STATE: u32 = 4
+priv const CURRENT_CONNECTION: u32 = 7
+priv const CHANNEL_NUMBER: u32 = 8
+/// wlan_intf_opcode_realtime_connection_quality (Windows 11 24H2+).
+priv const REALTIME_QUALITY: u32 = 19
+priv const RSSI: u32 = 0x1000_0102
+
+/// wlan_interface_state_connected
+priv const CONNECTED: u32 = 1
+
+priv fn service_off(e: u32) -> bool { e is SERVICE_STOPPED | SERVICE_DISABLED | SERVICE_MISSING }
+
+/// A Wi‑Fi card.
+struct Card { guid: os.Guid, description: str, state: u32 }
+
+/// The state of Wi‑Fi; `card` is the Wi‑Fi adapter's description, if there is one.
+fn read_wifi(mut p: Poller, card: Option<str>) -> Option<net.WifiStatus> needs { os.Host } {
+    if p.wlan is .None {
+        let retry = if p.wlan_failed is .Some(f) { f.1.elapsed() >= WLAN_RETRY } else { true }
+        if retry {
+            match open_wlan() {
+                .Ok(h) => { p.wlan = .Some(h); p.wlan_failed = .None }
+                .Err(e) => p.wlan_failed = .Some((e, os.now()))
+            }
+        }
+    }
+    if p.wlan is .Some(h) {
+        match wifi_status(h) {
+            .Ok(s) => return s
+            // The WLAN service went away (or restarted): reopen later.
+            .Err(e) => {
+                let _ = os.Net.wlan_close(h, .None)
+                p.wlan = .None
+                p.wlan_failed = .Some((e, os.now()))
+            }
+        }
+    }
+    // A Wi‑Fi card is installed but the WLAN service can't be reached.
+    let .Some(interface) = card else { return .None }
+    let off = if p.wlan_failed is .Some(f) { service_off(f.0) } else { false }
+    let note = if off { "The WLAN AutoConfig service isn't running, so Wi‑Fi details are unavailable." } else { "Wi‑Fi details are unavailable right now." }
+    .Some(net.WifiStatus { interface: interface.clone(), note: .Some(note) })
+}
+
+priv fn open_wlan() -> Result<u64, u32> needs { os.Host } {
+    let version: u32 = 0
+    let h: u64 = 0
+    let e = os.Net.wlan_open(2, .None, mut version, mut h)
+    if e != 0 { .Err(e) } else if h == 0 { .Err(os.ERROR_INVALID_DATA) } else { .Ok(h) }
+}
+
+/// WLAN_INTERFACE_INFO: 532 bytes, the GUID first, the description at 16, the state at 528.
+priv fn cards(h: u64) -> Result<Vec<Card>, u32> needs { os.Host } {
+    let list: u64 = 0
+    let e = os.Net.wlan_interfaces(h, .None, mut list)
+    defer { if list != 0 { os.Net.wlan_free(list) } }
+    if e != 0 { return .Err(e) }
+    let out: Vec<Card> = []
+    if list == 0 { return .Ok(out) }
+    let n = std.num.min(os.load_u32(list).to_u64(), 64)
+    let b = os.bytes_at(list + 8, n * 532)
+    for i in 0..n {
+        let at = i * 532
+        out.push(Card { guid: guid_in(b, at), description: wide_in(b, at + 16, 256), state: std.bytes.load_u32_le(b, at + 528) })
+    }
+    .Ok(out)
+}
+
+priv fn guid_in(b: Vec<u8>, at: u64) -> os.Guid {
+    let g = os.Guid { a: std.bytes.load_u32_le(b, at), b: std.bytes.load_u16_le(b, at + 4), c: std.bytes.load_u16_le(b, at + 6) }
+    for i in 0..8u64 { g.d[i] = b[at + 8 + i] }
+    g
+}
+
+/// The UTF-16 text in the `n` units at `at`, up to the first NUL.
+priv fn wide_in(b: Vec<u8>, at: u64, n: u64) -> str {
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { units.push(std.bytes.load_u16_le(b, at + i * 2)) }
+    os.from_wide(units)
+}
+
+/// The connected card, or the first.
+priv fn chosen(all: Vec<Card>) -> Option<u64> {
+    let on = all.find_index() { c => c.state == CONNECTED }
+    if on is .None && !all.is_empty() { .Some(0) } else { on }
+}
+
+/// WlanQueryInterface: what Windows answers, at least `least` bytes of it.
+priv fn query(h: u64, card: os.Guid, what: u32, least: u64) -> Result<Vec<u8>, u32> needs { os.Host } {
+    let bytes: u32 = 0
+    let data: u64 = 0
+    let e = os.Net.wlan_query(h, card, what, .None, mut bytes, mut data, .None)
+    defer { if data != 0 { os.Net.wlan_free(data) } }
+    if e != 0 { return .Err(e) }
+    if data == 0 { return .Err(os.ERROR_NO_DATA) }
+    if bytes.to_u64() < least { return .Err(os.ERROR_INVALID_DATA) }
+    .Ok(os.bytes_at(data, bytes.to_u64()))
+}
+
+priv fn query_u32(h: u64, card: os.Guid, what: u32) -> Option<u32> needs { os.Host } {
+    match query(h, card, what, 4) { .Ok(b) => .Some(std.bytes.load_u32_le(b, 0)), .Err(_) => .None }
+}
+
+struct Realtime {
+    phy: u32
+    quality: u32
+    rx_kbps: u32
+    tx_kbps: u32
+    /// First link's center frequency and RSSI.
+    mhz: Option<u32> = .None
+    rssi: Option<i32> = .None
+}
+
+/// WLAN_REALTIME_CONNECTION_QUALITY: 24 bytes, then links of 272 bytes (frequency at 4, RSSI at 12).
+fn realtime_in(b: Vec<u8>) -> Option<Realtime> {
+    if b.len() < 24 { return .None }
+    let r = Realtime {
+        phy: std.bytes.load_u32_le(b, 0), quality: std.num.min(std.bytes.load_u32_le(b, 4), 100)
+        rx_kbps: std.bytes.load_u32_le(b, 8), tx_kbps: std.bytes.load_u32_le(b, 12)
+    }
+    if std.bytes.load_u32_le(b, 20) >= 1 && b.len() >= 24 + 272 {
+        let mhz = std.bytes.load_u32_le(b, 24 + 4)
+        if mhz > 0 { r.mhz = .Some(mhz) }
+        r.rssi = real_rssi(std.bytes.load_u32_le(b, 24 + 12).to_i32())
+    }
+    .Some(r)
+}
+
+priv fn real_rssi(dbm: i32) -> Option<i32> { if dbm >= -120 && dbm < 0 { .Some(dbm) } else { .None } }
+
+/// kbps -> Mbps; None for 0 or nonsense (> 100 Gbps).
+fn mbps(kbps: u32) -> Option<f32> { if kbps > 0 && kbps < 100_000_000 { .Some(kbps.to_f32() / 1000.0) } else { .None } }
+
+/// Every PHY's radio is switched off (software or hardware switch).
+priv fn radio_off(h: u64, card: os.Guid) -> bool needs { os.Host } {
+    match query(h, card, RADIO_STATE, 4) { .Ok(b) => all_off(b), .Err(_) => false }
+}
+
+/// WLAN_RADIO_STATE: the count, then 12 bytes for each PHY (its index, the software and the hardware switch; 2: off).
+fn all_off(b: Vec<u8>) -> bool {
+    let n = std.num.min(std.num.min(std.bytes.load_u32_le(b, 0).to_u64(), (b.len() - 4) / 12), 64)
+    for k in 0..n {
+        let at = 4 + k * 12
+        if std.bytes.load_u32_le(b, at + 4) != 2 && std.bytes.load_u32_le(b, at + 8) != 2 { return false }
+    }
+    n > 0
+}
+
+/// Ok(None) = no WLAN interfaces. Err = the handle is unusable.
+priv fn wifi_status(h: u64) -> Result<Option<net.WifiStatus>, u32> needs { os.Host } {
+    let all = match cards(h) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let .Some(i) = chosen(all) else { return .Ok(.None) }
+    let guid = all[i].guid
+    let w = net.WifiStatus { interface: all[i].description.clone() }
+    if all[i].state != CONNECTED {
+        if radio_off(h, guid) { w.note = .Some("Wi‑Fi is turned off.") }
+        return .Ok(.Some(w))
+    }
+    w.connected = true
+    let phy: u32 = 0
+    match query(h, guid, CURRENT_CONNECTION, 604) {
+        .Ok(c) => phy = read_connection(mut w, c)
+        .Err(e) => { if e == os.ERROR_ACCESS_DENIED { w.note = .Some(LOCATION_NOTE) } }
+    }
+    let freq: Option<u32> = .None
+    let live: Option<Realtime> = match query(h, guid, REALTIME_QUALITY, 24) { .Ok(b) => realtime_in(b), .Err(_) => .None }
+    if live is .Some(rt) {
+        if phy == 0 { phy = rt.phy }
+        if w.signal == 0 { w.signal = rt.quality.to_u8() }
+        if w.rx_mbps is .None { w.rx_mbps = mbps(rt.rx_kbps) }
+        if w.tx_mbps is .None { w.tx_mbps = mbps(rt.tx_kbps) }
+        freq = rt.mhz
+        w.rssi = rt.rssi
+    }
+    if w.rssi is .None && query_u32(h, guid, RSSI) is .Some(r) { w.rssi = real_rssi(r.to_i32()) }
+    if w.signal == 0 && w.rssi is .Some(r) { w.signal = rssi_quality(r) }
+    if query_u32(h, guid, CHANNEL_NUMBER) is .Some(c) && c > 0 && c < 256 { w.channel = .Some(c) }
+    if freq is .None && w.bssid is .Some(mine) {
+        // Older Windows: look the BSS up in the adapter's cached scan list for its center frequency.
+        if bss_list(h, guid) is .Ok(list) { for b in list { if freq is .None && b.bssid == mine { freq = .Some(b.freq_mhz) } } }
+    }
+    w.band_ghz = match freq {
+        .Some(f) => band_of(f)
+        // Channel number alone: 2.4 GHz for 1–14, else assume 5 GHz (6 GHz can't be told apart).
+        .None => if w.channel is .Some(c) { .Some(if c <= 14 { 2.4 } else { 5.0 }) } else { .None }
+    }
+    if w.channel is .None && freq is .Some(f) && channel_of(f) > 0 { w.channel = .Some(channel_of(f)) }
+    w.phy = phy_label(phy, w.band_ghz)
+    .Ok(.Some(w))
+}
+
+/// WLAN_CONNECTION_ATTRIBUTES: SSID length 520 and bytes 524, BSSID 560, PHY 568, quality 576, rates 580 and 584,
+/// security on 588, authentication 596, cipher 600. Answers the PHY.
+fn read_connection(mut w: net.WifiStatus, c: Vec<u8>) -> u32 {
+    let ssid = ssid_in(c, 520)
+    if !ssid.is_empty() { w.ssid = .Some(ssid) }
+    let bssid = mac_in(c, 560)
+    if bssid != [0; 6] { w.bssid = .Some(bssid) }
+    w.signal = std.num.min(std.bytes.load_u32_le(c, 576), 100).to_u8()
+    w.rx_mbps = mbps(std.bytes.load_u32_le(c, 580))
+    w.tx_mbps = mbps(std.bytes.load_u32_le(c, 584))
+    w.security = security_label(std.bytes.load_u32_le(c, 596), std.bytes.load_u32_le(c, 600), std.bytes.load_u32_le(c, 588) != 0)
+    // Connected but no SSID and no BSSID: Windows redacted them (location privacy).
+    if w.ssid is .None && w.bssid is .None { w.note = .Some(LOCATION_NOTE) }
+    std.bytes.load_u32_le(c, 568)
+}
+
+priv fn mac_in(b: Vec<u8>, at: u64) -> [u8; 6] {
+    let m: [u8; 6] = [0; 6]
+    for i in 0..6u64 { m[i] = b[at + i] }
+    m
+}
+
+/// The bytes of the DOT11_SSID (a length and up to 32 bytes) at `at`.
+priv fn raw_ssid_in(b: Vec<u8>, at: u64) -> Vec<u8> {
+    let n = std.num.min(std.bytes.load_u32_le(b, at).to_u64(), 32)
+    b.view_of()[at + 4..at + 4 + n].to_vec()
+}
+
+priv fn ssid_in(b: Vec<u8>, at: u64) -> str { ssid_text(raw_ssid_in(b, at)) }
+
+/// "" for a hidden network, whose name is all zeros.
+fn ssid_text(raw: Vec<u8>) -> str {
+    let named: bool = false
+    for c in raw { if c != 0 { named = true } }
+    if named { std.text.from_utf8_lossy(raw) } else { "" }
+}
+
+/// Windows' own mapping: -100 dBm = 0 %, -50 dBm = 100 %. A driver may say anything.
+fn rssi_quality(rssi: i32) -> u8 { ((std.num.clamp(rssi, -100, -50) + 100) * 2).to_u8() }
+
+fn band_of(mhz: u32) -> Option<f32> {
+    if mhz >= 2400 && mhz <= 2500 { return .Some(2.4) }
+    if mhz >= 4900 && mhz <= 5924 { return .Some(5.0) }
+    if mhz >= 5925 && mhz <= 7125 { return .Some(6.0) }
+    if mhz >= 57_000 && mhz <= 71_000 { return .Some(60.0) }
+    .None
+}
+
+fn channel_of(mhz: u32) -> u32 {
+    if mhz == 2484 { return 14 }
+    if mhz >= 2407 && mhz <= 2483 { return (mhz - 2407) / 5 }
+    if mhz >= 4910 && mhz <= 4980 { return (mhz - 4000) / 5 }
+    if mhz >= 5000 && mhz <= 5924 { return (mhz - 5000) / 5 }
+    if mhz == 5935 { return 2 }
+    if mhz >= 5950 && mhz <= 7125 { return (mhz - 5950) / 5 }
+    if mhz >= 58_320 && mhz <= 70_200 { return (mhz - 56_160) / 2160 }
+    0
+}
+
+/// DOT11_PHY_TYPE
+fn phy_label(phy: u32, band: Option<f32>) -> str {
+    match phy {
+        11 => "Wi‑Fi 7 (802.11be)"
+        10 => if band == .Some(6.0) { "Wi‑Fi 6E (802.11ax)" } else { "Wi‑Fi 6 (802.11ax)" }
+        8 => "Wi‑Fi 5 (802.11ac)"
+        7 => "Wi‑Fi 4 (802.11n)"
+        6 => "802.11g"
+        4 => "802.11a"
+        5 => "802.11b"
+        2 => "802.11"
+        9 => "802.11ad (WiGig)"
+        _ => ""
+    }
+}
+
+/// DOT11_AUTH_ALGORITHM and DOT11_CIPHER_ALGORITHM (WEP: 0x101, 1, 5)
+fn security_label(auth: u32, cipher: u32, enabled: bool) -> str {
+    match auth {
+        1 => if cipher is 0x101 | 1 | 5 || enabled { "WEP" } else { "Open" }
+        2 => "WEP"
+        3 => "WPA‑Enterprise"
+        4 => "WPA‑Personal"
+        5 => "WPA"
+        6 => "WPA2‑Enterprise"
+        7 => "WPA2‑Personal"
+        8 => "WPA3‑Enterprise 192‑bit"
+        9 => "WPA3‑Personal"
+        10 => "OWE"
+        11 => "WPA3‑Enterprise"
+        _ => if enabled { "Secured" } else { "" }
+    }
+}
+
+/// Security from the beacon's RSN / WPA information elements: for hidden networks and SSIDs Windows lists with
+/// conflicting security, where its per-network answer can't be matched to this BSS.
+fn ie_security(ies: [u8], privacy: bool) -> str {
+    let (rsn, wpa1, truncated) = (false, false, false)
+    let (psk, sae, ent, ent192, owe) = (false, false, false, false, false)
+    let i: u64 = 0
+    while i + 2 <= ies.len() {
+        let (id, n) = (ies[i], ies[i + 1].to_u64())
+        if i + 2 + n > ies.len() { truncated = true; break }
+        let body = ies[i + 2..i + 2 + n]
+        i += 2 + n
+        if id == 48 {
+            rsn = true
+            // version(2) group(4) pairwise count(2) + 4n, AKM count(2) + 4m
+            if n < 8 { continue }
+            let akm = 8 + 4 * std.bytes.load_u16_le(body, 6).to_u64()
+            if n < akm + 2 { continue }
+            for k in 0..std.num.min(std.bytes.load_u16_le(body, akm).to_u64(), 16) {
+                let s = akm + 2 + 4 * k
+                if s + 4 > n { break }
+                if body[s] != 0 || body[s + 1] != 0x0F || body[s + 2] != 0xAC { continue }
+                match body[s + 3] {
+                    1 | 3 | 5 => ent = true
+                    2 | 4 | 6 => psk = true
+                    8 | 9 | 24 | 25 => sae = true
+                    12 | 13 => ent192 = true
+                    18 => owe = true
+                    _ => {}
+                }
+            }
+        } else if id == 221 && n >= 4 && std.bytes.load_u32_be(body, 0) == 0x0050_F201 { wpa1 = true }
+    }
+    if ent192 { return "WPA3‑Enterprise 192‑bit" }
+    if sae && psk { return "WPA2/WPA3‑Personal" }
+    if sae { return "WPA3‑Personal" }
+    if ent { return "WPA2‑Enterprise" }
+    if psk { return "WPA2‑Personal" }
+    if owe { return "OWE" }
+    if rsn { return "WPA2" }
+    if wpa1 { return "WPA" }
+    // Encrypted, but the beacon was cut short before saying how.
+    if privacy && truncated { return "Secured" }
+    if privacy { "WEP" } else { "Open" }
+}
+
+/// One access point's radio, as the last scan heard it.
+struct Bss {
+    ssid: str
+    ssid_raw: Vec<u8>
+    bssid: [u8; 6]
+    rssi: i32
+    quality: u32
+    freq_mhz: u32
+    security: str
+}
+
+/// Every BSS in the adapter's scan cache (doesn't trigger a scan).
+priv fn bss_list(h: u64, card: os.Guid) -> Result<Vec<Bss>, u32> needs { os.Host } {
+    let list: u64 = 0
+    // With no SSID the BSS type (3: any) and security arguments are ignored.
+    let e = os.Net.wlan_bss_list(h, card, .None, 3, 0, .None, mut list)
+    defer { if list != 0 { os.Net.wlan_free(list) } }
+    if e != 0 { return .Err(e) }
+    if list == 0 { return .Ok([]) }
+    .Ok(bss_in(os.bytes_at(list, os.load_u32(list).to_u64())))
+}
+
+/// WLAN_BSS_LIST: the total size, the count, then entries of 360 bytes: SSID 0, BSSID 40, RSSI 56, quality 60,
+/// capabilities 88, frequency in kHz 92, where its information elements are (from the entry) 352 and their size 356.
+fn bss_in(b: Vec<u8>) -> Vec<Bss> {
+    let out: Vec<Bss> = []
+    if b.len() < 8 { return out }
+    for k in 0..std.num.min(std.bytes.load_u32_le(b, 4).to_u64(), 1024) {
+        let at = 8 + k * 360
+        if at + 360 > b.len() { break }
+        let from = at + std.bytes.load_u32_le(b, at + 352).to_u64()
+        let size = std.bytes.load_u32_le(b, at + 356).to_u64()
+        let ies: (u64, u64) = if size > 0 && from + size <= b.len() { (from, from + size) } else { (0, 0) }
+        let raw = raw_ssid_in(b, at)
+        out.push(Bss {
+            ssid: ssid_text(raw), ssid_raw: raw, bssid: mac_in(b, at + 40), rssi: std.bytes.load_u32_le(b, at + 56).to_i32()
+            quality: std.num.min(std.bytes.load_u32_le(b, at + 60), 100), freq_mhz: std.bytes.load_u32_le(b, at + 92) / 1000
+            // DOT11_CAPABILITY_INFO_PRIVACY
+            security: ie_security(b.view_of()[ies.0..ies.1], std.bytes.load_u16_le(b, at + 88) & 0x10 != 0)
+        })
+    }
+    out
+}
+
+/// What Windows says about the networks of one name.
+struct Listed {
+    ssid_raw: Vec<u8>
+    /// None when entries for the same name disagree (two networks sharing it; all hidden networks share "").
+    security: Option<str>
+    connected: bool
+}
+
+priv fn listed_networks(h: u64, card: os.Guid) -> Result<Vec<Listed>, u32> needs { os.Host } {
+    let list: u64 = 0
+    let e = os.Net.wlan_networks(h, card, 0, .None, mut list)
+    defer { if list != 0 { os.Net.wlan_free(list) } }
+    if e != 0 { return .Err(e) }
+    if list == 0 { return .Ok([]) }
+    let n = std.num.min(os.load_u32(list).to_u64(), 1024)
+    .Ok(listed_in(os.bytes_at(list + 8, n * 628)))
+}
+
+/// WLAN_AVAILABLE_NETWORK: 628 bytes: SSID 512, security on 608, authentication 612, cipher 616, flags 620.
+fn listed_in(b: Vec<u8>) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for k in 0..b.len() / 628 {
+        let at = k * 628
+        let raw = raw_ssid_in(b, at + 512)
+        // WLAN_AVAILABLE_NETWORK_CONNECTED
+        let connected = std.bytes.load_u32_le(b, at + 620) & 1 != 0
+        let security = security_label(std.bytes.load_u32_le(b, at + 612), std.bytes.load_u32_le(b, at + 616), std.bytes.load_u32_le(b, at + 608) != 0)
+        if out.find_index({ x => x.ssid_raw == raw }) is .Some(i) {
+            if out[i].security is .Some(s) && s != security { out[i].security = .None }
+            if connected { out[i].connected = true }
+        } else { out.push(Listed { ssid_raw: raw, security: .Some(security), connected }) }
+    }
+    out
+}
+
+/// The networks as the page lists them: strongest first. `mine`: the BSSID this PC is connected to, if known.
+fn join_lists(all: Vec<Bss>, listed: Vec<Listed>, mine: Option<[u8; 6]>) -> Vec<net.WifiNetwork> {
+    let out: Vec<net.WifiNetwork> = []
+    for b in all {
+        let entry = listed.find_index() { x => x.ssid_raw == b.ssid_raw }
+        let connected = if mine is .Some(cur) { cur == b.bssid } else { !b.ssid.is_empty() && entry is .Some(i) && listed[i].connected }
+        // Windows' per-network verdict for named networks; this BSS's own beacon otherwise.
+        let security = b.security.clone()
+        if !b.ssid.is_empty() && entry is .Some(i) && listed[i].security is .Some(s) && !s.is_empty() { security = s.clone() }
+        out.push(net.WifiNetwork {
+            ssid: b.ssid.clone(), bssid: b.bssid, rssi: b.rssi, signal: if b.quality > 0 { b.quality.to_u8() } else { rssi_quality(b.rssi) }
+            channel: channel_of(b.freq_mhz), band_ghz: band_of(b.freq_mhz) ?? 0.0, security, connected
+        })
+    }
+    out.sort_by() { x, y => if x.rssi != y.rssi { std.Ord.cmp(y.rssi, x.rssi) } else { std.Ord.cmp(x.ssid, y.ssid) } }
+    out
+}
+
+fn scan_error(e: u32) -> str {
+    if e == os.ERROR_ACCESS_DENIED { return LOCATION_SCAN_ERROR }
+    if service_off(e) { return "The WLAN AutoConfig service isn't running, so Wi‑Fi can't scan." }
+    if e is RADIO_POWER_STATE | NOT_READY | INVALID_STATE { return "The Wi‑Fi adapter isn't ready. Make sure Wi‑Fi is turned on, then scan again." }
+    if e == BUSY { return "The Wi‑Fi adapter is busy. Try again in a moment." }
+    "The Wi‑Fi scan failed (Windows error $e)."
+}
+
+// ------------------------------------------------------------------ hearing that a scan is done
+
+/// Rings when the Wi‑Fi card has finished a scan. One for the whole program, never freed, so that a late call from
+/// Windows can't touch freed memory. One scan at a time may use it.
+@derive(Copy)
+pub struct ScanBell {
+    /// An event handle, then the GUID of the card that is scanning.
+    priv at: u64
+}
+
+pub fn ScanBell.new() -> ScanBell needs { os.Host } {
+    let at = os.alloc(24)
+    os.store_u64(at, os.Kernel.create_event(.None, 0, 0, .None))
+    ScanBell { at }
+}
+
+/// Starts listening for `card`, forgetting earlier rings.
+priv fn ScanBell.listen(b: ScanBell, h: u64, card: os.Guid) -> bool needs { os.Host } {
+    // Keeps the function in the program: only its C name is used.
+    if false { wlan_event(0, 0) }
+    os.store_u32(b.at + 8, card.a)
+    os.store_u16(b.at + 12, card.b)
+    os.store_u16(b.at + 14, card.c)
+    os.put_bytes(b.at + 16, card.d)
+    let _ = os.Kernel.wait(os.load_u64(b.at), 0)
+    let call = std.ffi.CFn.raw(os.Net.wlan_event())
+    // 8: WLAN_NOTIFICATION_SOURCE_ACM
+    os.Net.wlan_notify(h, 8, 1, call, b.at, .None, .None) == 0
+}
+
+/// Windows calls this on a thread of its own: WLAN_NOTIFICATION_DATA has the source at 0, the code at 4 and the card
+/// at 8. It only reads those and sets the event.
+@c_fn("bloodbox_wlan_event")
+@overflow(wrap)
+priv fn wlan_event(data: u64, bell: u64) needs { os.Kernel } {
+    if data == 0 || bell == 0 { return }
+    // Source ACM; 7: scan complete, 8: scan failed
+    let code = os.load_u32(data + 4)
+    if os.load_u32(data) != 8 || (code != 7 && code != 8) { return }
+    if os.load_u64(data + 8) == os.load_u64(bell + 8) && os.load_u64(data + 16) == os.load_u64(bell + 16) { let _ = os.Kernel.set_event(os.load_u64(bell)) }
+}
+
+/// Nearby Wi‑Fi networks (asks the Wi‑Fi adapter to scan, then reads its BSS list). Blocking, up to ~4 s.
+pub fn wifi_scan(bell: ScanBell) -> Result<Vec<net.WifiNetwork>, str> needs { os.Host } {
+    let h = match open_wlan() {
+        .Ok(h) => h
+        .Err(e) => return .Err(if service_off(e) { "No Wi‑Fi: the WLAN AutoConfig service isn't running." } else { scan_error(e) })
+    }
+    defer { let _ = os.Net.wlan_close(h, .None) }
+    let all = match cards(h) { .Ok(v) => v, .Err(e) => return .Err(scan_error(e)) }
+    let .Some(i) = chosen(all) else { return .Err("This PC has no Wi‑Fi adapter.") }
+    let guid = all[i].guid
+    if radio_off(h, guid) { return .Err("Wi‑Fi is turned off. Turn it on in Quick Settings (Win + A) to see nearby networks.") }
+
+    let heard = bell.listen(h, guid)
+    let scan = os.Net.wlan_scan(h, guid, .None, .None, .None)
+    if scan == 0 { if heard { let _ = os.Kernel.wait(os.load_u64(bell.at), 4000) } else { os.sleep_ms(3500) } }
+    // 0: WLAN_NOTIFICATION_SOURCE_NONE
+    if heard { let _ = os.Net.wlan_notify(h, 0, 0, 0, 0, .None, .None) }
+    if scan == os.ERROR_ACCESS_DENIED { return .Err(LOCATION_SCAN_ERROR) }
+
+    // Even if the scan request failed (busy…), the adapter's cached list is still worth showing.
+    let bss = match bss_list(h, guid) { .Ok(v) => v, .Err(e) => return .Err(scan_error(e)) }
+    let listed = listed_networks(h, guid)
+    // Location privacy may also show up as a redacted list (every BSSID zeroed) or as an empty one.
+    let bare: u64 = 0
+    for b in bss { if b.bssid == [0; 6] { bare += 1 } }
+    let denied = if listed is .Err(e) { e == os.ERROR_ACCESS_DENIED } else { false }
+    if if bss.is_empty() { denied } else { bare == bss.len() } { return .Err(LOCATION_SCAN_ERROR) }
+    if bss.is_empty() && scan != 0 { return .Err(scan_error(scan)) }
+    let mine: Option<[u8; 6]> = .None
+    if all[i].state == CONNECTED && query(h, guid, CURRENT_CONNECTION, 604) is .Ok(c) && mac_in(c, 560) != [0; 6] { mine = .Some(mac_in(c, 560)) }
+    .Ok(match listed { .Ok(l) => join_lists(bss, l, mine), .Err(_) => join_lists(bss, [], mine) })
+}

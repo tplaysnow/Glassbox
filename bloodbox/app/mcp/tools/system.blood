@@ -1,0 +1,131 @@
+/// Tools: get_overview, list_processes, get_process, end_process. The PC at a glance, and its processes. Port of
+/// src/mcp/tools/system.rs; the overview is in `system/overview.blood`, lists and details of processes in
+/// `system/processes.blood`.
+namespace mcp.tools.system
+
+@derive(Copy, Eq, Show)
+pub enum Do { Overview, List, Details, End }
+
+/// What the user is asked for first, with all that is needed to do it later.
+pub enum Act {
+    /// The process `snap` recorded as (`pid`, `create`), and with `tree` everything it started. `tasks.end` checks all of
+    /// it again: a PID that belongs to another process by then is left alone.
+    End { snap: collector.Snapshot, pid: u32, create: i64, tree: bool }
+}
+
+const MAX_PID: i64 = 4_294_967_295
+
+pub fn tools() -> Vec<mcp.tool.Tool> {
+    [
+        mcp.tool.Tool {
+            name: "get_overview", title: "PC overview"
+            about: "How the PC is doing right now: CPU, memory, disk activity, network, GPUs, drives, the busiest processes, and a list of anything that needs attention. Also what the user is looking at in ${brand.NAME}. Start here for general questions."
+            args: []
+            doing: { _ => "Looked at the overview" }
+            run: .System(.Overview)
+        }
+        mcp.tool.Tool {
+            name: "list_processes", title: "Processes"
+            about: "The running processes with CPU, memory and disk use. CPU percent is of the whole machine, like Task Manager. Browsers and many apps run dozens of processes: by_program adds them up, which is usually what \"what uses my memory\" means."
+            args: [
+                mcp.tool.text("search", "Only processes whose name, path, user or PID matches this.")
+                mcp.tool.one_of("sort", ["cpu", "memory", "disk", "name", "started"], "What to put first. Default: cpu.")
+                mcp.tool.flag("by_program", "Add up all processes of the same program.")
+                mcp.tool.int("limit", 1, 200, "How many to list. Default: 25.")
+            ]
+            doing: { a =>
+                if a.text("search") is .Some(q) { return "Looked for processes matching “$q”" }
+                let sort = a.text_or("sort", "cpu")
+                "Looked at processes, by ${if sort == "cpu" { "CPU" } else { sort }}"
+            }
+            run: .System(.List)
+        }
+        mcp.tool.Tool {
+            name: "get_process", title: "Process details"
+            about: "Everything about one process: program file, command line, user, CPU, memory, disk and GPU use, what started it, what it started, how long it runs and its network connections. Give its pid, or its name if you don't have the pid."
+            args: [
+                mcp.tool.int("pid", 1, MAX_PID, "The process's PID.")
+                mcp.tool.text("name", "Its name, for example chrome.exe. With several of that name, you get a list to choose from.")
+            ]
+            doing: { a =>
+                if a.text("name") is .Some(n) { return "Looked at $n" }
+                if a.int("pid") is .Some(p) { "Looked at process $p" } else { "Looked at a process" }
+            }
+            run: .System(.Details)
+        }
+        mcp.tool.Tool {
+            name: "end_process", title: "End a process"
+            about: "Ends a process right away, like End task in a task manager. Unsaved work in it is lost. The user is asked first unless they switched that off. Processes Windows needs are refused. Give both pid and name exactly as you saw them, so a PID that was reused can't hit the wrong process."
+            risk: .Change, destroys: true
+            args: [
+                mcp.tool.int("pid", 1, MAX_PID, "The process's PID.").required()
+                mcp.tool.text("name", "The name you saw for that PID, for example chrome.exe.").required()
+                mcp.tool.flag("tree", "Also end everything it started.")
+                mcp.tool.reason().required()
+            ]
+            doing: { a => "Asked to end ${a.text_or("name", "a process")}" }
+            run: .System(.End)
+        }
+    ]
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match what {
+        .Overview => overview(cx)
+        .List => list(cx, a)
+        .Details => details(cx, a)
+        .End => ask_end(cx, a)
+    }
+}
+
+pub fn perform(move act: Act, hub: mcp.McpHub) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match act {
+        .End { snap, pid, create, tree } => {
+            let done = tasks.end(snap, pid, create, tree)
+            hub.back.ctl.refresh_now()
+            match done {
+                .Ok(m) => mcp.tool.ok(.Obj([("done", .Str(m.clone()))]))
+                .Err(e) => .Err(e.clone())
+            }
+        }
+    }
+}
+
+priv fn no_process(pid: i64) -> str { "No process has PID $pid (any more). list_processes shows what runs now." }
+
+/// A name to compare: lower case, without ".exe".
+priv fn bare(name: str) -> str { util.trim_end_matches(std.text.lower(name), ".exe") }
+
+priv fn ask_end(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let (snap, _) = mcp.tools.sample(cx)?
+    let (pid, name, tree) = ((a.int("pid") ?? 0).to_u32(), a.text_or("name", ""), a.flag("tree"))
+    let .Some(at) = snap.find(pid) else { return .Err(no_process(pid.to_i64())) }
+    let p = snap.procs[at]
+    if bare(p.name) != bare(name) { return .Err("PID $pid is ${p.name} now, not $name. Look again before you end anything.") }
+    if tasks.refusal(snap, p, tree) is .Some(why) { return .Err(why.clone()) }
+    // Positions in `snap.procs`.
+    let family: Vec<u64> = if tree { tasks.descendants(snap, pid) } else { [] }
+    let mem = p.mem
+    for i in family { mem = mem.saturating_add(snap.procs[i].mem) }
+    let title = match family.len() {
+        0 => "End ${p.name}"
+        1 => "End ${p.name} and the process it started"
+        n => "End ${p.name} and the $n processes it started"
+    }
+    let detail = "PID $pid · ${fmt.bytes(mem)}"
+    if p.user is .Some(u) { detail = "$detail · $u" }
+    let me = os.Kernel.current_process_id()
+    if pid == me || family.any({ i => snap.procs[i].pid == me }) { detail = "$detail · This closes ${brand.NAME}" }
+    let items: Vec<str> = ["${snap.procs[family[i]].name} (PID ${snap.procs[family[i]].pid})" for i in 0..std.num.min(family.len(), 12)]
+    let create = p.create
+    let ask = mcp.Ask { title: move title, detail: move detail, items: move items, cost: .Care("Unsaved work in it is lost."), always: true }
+    cx.ask(move ask, .System(.End { snap: move snap, pid, create, tree }))
+}
+
+/// The program file of the process a call means, for tools that show it.
+pub fn program_file(cx: mcp.Ctx, pid: i64) -> Result<str, str> needs { os.Host } {
+    let (snap, _) = mcp.tools.sample(cx)?
+    let .Some(at) = snap.procs.find_index({ p => p.pid.to_i64() == pid }) else { return .Err("No process has PID $pid (any more).") }
+    let p = snap.procs[at]
+    if p.exe is .Some(exe) { mcp.tools.local_path(exe) } else { .Err("Windows hides where ${p.name} is from apps without administrator rights.") }
+}

@@ -1,0 +1,12 @@
+/// Calls that only cleaning up uses: listing and opening things inside a folder that is held open, and
+/// deleting through a handle.
+namespace os
+
+pub shareable extern service Clean {
+    fn query_info(h: u64, class: u32, @ptr mut out: [u8], n: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn set_info(h: u64, class: u32, data: Option<Ptr>, n: u32) -> i32 = "SetFileInformationByHandle"
+    /// Win32 has no "open relative to a folder handle", NT does. Answers an `NTSTATUS`.
+    fn nt_create_file(mut h: u64, access: u32, attributes: Option<Ptr>, io_status: Option<Ptr>, allocation: Option<Ptr>, file_attributes: u32, share: u32, disposition: u32, options: u32, ea: Option<Ptr>, ea_len: u32) -> i32 = "NtCreateFile"
+    fn win32_error(status: i32) -> u32 = "RtlNtStatusToDosError"
+    fn temp_path(n: u32, @ptr mut out: [u16]) -> u32 = "GetTempPathW"
+}

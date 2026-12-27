@@ -1,0 +1,404 @@
+/// Setting up the AI apps on this PC to use Bloodbox, and undoing it, with one click. Port of
+/// `src/mcp/connect/mod.rs`.
+///
+/// Their settings files are full of the user's own work and secrets. So the rule is: change our own entry and
+/// not one byte more, or change nothing and say why.
+///
+/// - `apps` knows the apps: whether they are here, where their settings are, what our entry looks like in them.
+/// - `jsonc` and `toml` change that one entry in the text, and prove that nothing else changed.
+/// - `file` replaces a settings file whole or not at all.
+/// - `work` puts these together. It runs on a thread that sleeps while there is nothing to do.
+/// - `Connector` is what the window talks to.
+namespace mcp.connect
+
+/// How often the settings of the apps are looked at while the list is on screen.
+priv const LOOK_EVERY: f64 = 2.0
+/// "Restart Codex to use it." gives way to "Connected" after this.
+priv const NEXT_FOR: f64 = 600.0
+/// The user has this long to say yes in an app that asks them.
+priv const ASKS_FOR: f64 = 300.0
+
+/// An AI app that is on this PC.
+@derive(Eq, Show)
+pub struct AiApp {
+    /// Stable, for `connect` and `disconnect`.
+    pub id: str
+    pub name: str
+    pub link: Link
+}
+
+@derive(Eq, Show)
+pub enum Link {
+    /// Not set up yet.
+    Off
+    /// Set up to use this program.
+    On
+    /// Set up for a Bloodbox.exe that is somewhere else (it was moved): connecting again fixes it.
+    Moved
+    Working
+    /// Set up just now. What the user does next: "Start a new Claude Code session to use it."
+    Done(str)
+    /// What went wrong, and what the user can do.
+    Failed(str)
+}
+
+/// Why an app couldn't be set up, or be made to forget us.
+@derive(Copy, Eq, Show)
+pub enum Fail {
+    /// The app isn't on this PC any more.
+    Gone
+    /// There is no folder for its settings yet.
+    NoFolder
+    Unreadable
+    /// The settings file has a mistake in it.
+    Broken
+    /// It is written or kept in a way that can't be changed without risk.
+    Shape
+    /// The entry called by our name is somebody else's.
+    Taken
+    /// Another program has it open and doesn't let go.
+    InUse
+    /// Another program keeps changing it.
+    Restless
+    ReadOnly
+    /// Windows doesn't allow it.
+    Denied
+    /// No space left.
+    Full
+    /// This program isn't where it was started from.
+    Moved
+    /// The path of this program can't be passed on.
+    Path
+    /// The app's own command didn't do it.
+    Refused
+    /// It didn't finish in time.
+    Slow
+    /// Its link leads nowhere.
+    NoLink
+    /// An automated run: nothing is changed.
+    HandsOff
+}
+
+/// For the user: what is wrong, and what to do about it. `on`: they were connecting, not disconnecting.
+priv fn reason(f: Fail, app: mcp.connect.apps.App, on: bool) -> str {
+    let name = app.name
+    let instead = if on { "Use “Copy setup” instead." } else { "Remove “${brand.ID}” in $name instead." }
+    match f {
+        .Gone => "$name isn’t on this PC any more."
+        .NoFolder => "$name has no settings folder yet. Open it once, then try again."
+        .Unreadable => "Its settings file couldn’t be read. $instead"
+        .Broken => "There’s a mistake in its settings file, so nothing was changed. Correct it, then try again."
+        .Shape => "Its settings file is one that ${brand.NAME} can’t change safely. $instead"
+        .Taken => "It already has another “${brand.ID}” in its settings. Rename that one, then try again."
+        .InUse => "Its settings file is in use. Close $name, then try again."
+        .Restless => "Its settings file keeps changing. Close $name, then try again."
+        .ReadOnly => "Its settings file is read-only, so nothing was changed. Allow changes to it, then try again."
+        .Denied => "Windows didn’t let ${brand.NAME} change its settings file. $instead"
+        .Full => "There’s no space left for its settings file. Free some up, then try again."
+        .Moved => "${brand.EXE} was moved while it was open. Close ${brand.NAME}, open it again, then try again."
+        .Path => "$name can’t read the path of ${brand.EXE}. Move it to a folder with a simpler name, then try again."
+        .Refused => "$name didn’t accept it. $instead"
+        .Slow => "$name is taking long to answer. Try again in a minute."
+        .NoLink => "$name couldn’t be opened. $instead"
+        .HandsOff => "This is an automated run of ${brand.NAME}, so nothing is changed."
+    }
+}
+
+/// What came of a click on an app. Shown in place of what its settings say, for as long as the two agree.
+priv enum Note {
+    Working
+    /// It is set up; the user still has something to do.
+    Next(os.Instant)
+    /// The app asks the user whether they want this.
+    Asks(os.Instant)
+    /// Why; whether that was while connecting, not disconnecting; what the settings said then.
+    Failed(str, bool, Link)
+}
+
+/// Apps are called by their place in `apps.APPS`.
+priv enum Job {
+    Look
+    /// The app, and whether to connect it.
+    Set(u64, bool)
+}
+
+priv struct State {
+    view: Vec<AiApp> = []
+    /// Goes up with every change of `view` or `looked`.
+    gen: u64 = 1
+    /// What the settings of the apps say.
+    real: Vec<(u64, Link)> = []
+    notes: Vec<(u64, Note)> = []
+    jobs: Vec<Job> = []
+    /// The worker's thread is at work.
+    busy: bool = false
+    /// A look is among the jobs.
+    queued: bool = false
+    /// When the last look was done.
+    looked: Option<os.Instant> = .None
+    /// None in the demo, and while the thread has it.
+    worker: Option<mcp.connect.work.Worker> = .None
+}
+
+/// What the window keeps of it from frame to frame; see `sync`.
+pub struct AiView {
+    /// The AI apps on this PC. Empty while they are being looked for, and when there are none.
+    pub apps: Vec<AiApp> = []
+    /// The first look at what is installed isn't finished yet.
+    pub looking: bool = true
+    /// Which change of the list this is, for `sync`.
+    pub gen: u64 = 0
+}
+
+@derive(Copy)
+pub struct Connector {
+    priv waker: os.Waker
+    priv state: os.Global
+    /// The worker's thread.
+    priv crew: os.Crew
+    /// There is a worker: this isn't the demo.
+    priv real: bool
+    priv hands_off: bool
+}
+
+/// With GLASSBOX_MCP_DEMO it sees no apps at all: the made-up ones are the lab's (`LabApps`). Automated runs, which set GLASSBOX_OFFSCREEN or
+/// GLASSBOX_SNAPSHOT, look but change nothing, unless GLASSBOX_MCP_HOME names a folder to do it in (see
+/// `apps.Places.here`).
+pub fn Connector.new(waker: os.Waker) -> Connector needs { os.Host } {
+    // Without a window this is a test of the page: it never sees this PC's apps, let alone clicks on them.
+    if waker.is_none() { return made(waker, .None, [], true) }
+    if is_set("GLASSBOX_MCP_DEMO") { return made(waker, .None, [], true) }
+    let hands_off = (is_set("GLASSBOX_OFFSCREEN") || is_set("GLASSBOX_SNAPSHOT")) && !is_set("GLASSBOX_MCP_HOME")
+    made(waker, mcp.connect.apps.Places.here(), [], hands_off)
+}
+
+priv fn is_set(name: str) -> bool needs { os.Host } { mcp.connect.apps.var(name) is .Some(_) }
+
+priv fn made(waker: os.Waker, move places: Option<mcp.connect.apps.Places>, move real: Vec<(u64, Link)>, hands_off: bool) -> Connector needs { os.Host } {
+    let s = State { real: move real }
+    let there = places is .Some(_)
+    match move places {
+        .Some(p) => s.worker = .Some(mcp.connect.work.Worker.new(move p))
+        // Without places there is nothing to look for.
+        .None => s.looked = .Some(os.now())
+    }
+    let _ = settle(mut s)
+    Connector { waker, state: os.Global.new<State>(move s), crew: os.Crew.new<Connector>(), real: there, hands_off }
+}
+
+priv fn with<R>(c: Connector, body: (mut State) -> R from { body }) -> R needs { os.Host } { c.state.with<State, R>(body) }
+
+/// The AI apps on this PC. Empty while they are being looked for, and when there are none.
+pub fn Connector.view(c: Connector) -> Vec<AiApp> needs { os.Host } { with(c) { mut s => s.view.clone() } }
+
+/// The first look at what is installed isn't finished yet.
+pub fn Connector.looking(c: Connector) -> bool needs { os.Host } { with(c) { mut s => s.looked is .None } }
+
+/// Brings `v` up to date. Copies something only if it has changed; call every frame while the list is shown.
+pub fn Connector.sync(c: Connector, mut v: AiView) needs { os.Host } {
+    with(c) { mut s =>
+        if v.gen != s.gen {
+            v.gen = s.gen
+            v.apps = s.view.clone()
+            v.looking = s.looked is .None
+        }
+    }
+}
+
+/// Looks again which apps are here and how they are set up; call every frame while the list is shown.
+pub fn Connector.look(c: Connector) needs { os.Host } {
+    if !c.real { return }
+    let due = with(c) { mut s =>
+        if s.queued || (s.looked is .Some(t) && t.elapsed() < LOOK_EVERY) { return false }
+        s.queued = true
+        add(mut s, .Look)
+    }
+    if due { start(c) }
+}
+
+pub fn Connector.connect(c: Connector, id: str) needs { os.Host } { set(c, id, true) }
+pub fn Connector.disconnect(c: Connector, id: str) needs { os.Host } { set(c, id, false) }
+
+priv fn set(c: Connector, id: str, on: bool) needs { os.Host } {
+    let .Some(app) = mcp.connect.apps.index_of(id) else { return }
+    let (counts, due) = with(c) { mut s =>
+        if !is_free(s.view, id) { return (false, false) }
+        let on = on
+        // "Try again" is about what failed: after "Disconnect" that means disconnecting.
+        for (i, n) in s.notes { if i == app && n is .Failed(_, false, _) { on = false } }
+        note(mut s, app, .Some(.Working))
+        let _ = settle(mut s)
+        (true, add(mut s, .Set(app, on)))
+    }
+    if due { start(c) }
+    if counts { c.waker.wake() }
+}
+
+/// Is the app on the list, and nothing being done about it?
+priv fn is_free(list: [AiApp], id: str) -> bool {
+    for a in list { if a.id == id { return !(a.link is .Working) } }
+    false
+}
+
+/// Changes the state, and draws the list if that shows.
+priv fn edit(c: Connector, f: (mut State) -> ()) needs { os.Host } {
+    let news = with(c) { mut s =>
+        f(mut s)
+        settle(mut s)
+    }
+    if news { c.waker.wake() }
+}
+
+/// Adds a job. True if the worker has to be started: it isn't at work already.
+priv fn add(mut s: State, move job: Job) -> bool {
+    s.jobs.push(move job)
+    !std.mem.replace(mut s.busy, true)
+}
+
+priv fn start(c: Connector) needs { os.Host } {
+    if c.crew.give(c) is .None { return }
+    if os.launched(std.sys.Thread.spawn(c, os.named("${brand.ID}-connect")) { move c => while true { work_off(c); let _ = c.crew.next<Connector>() } }) { return }
+    edit(c) { mut s =>
+        s.busy = false
+        s.queued = false
+        s.gen += 1
+        s.looked = .Some(os.now())
+        for job in std.mem.take(mut s.jobs) {
+            if job is .Set(app, on) { failed(mut s, app, on, "Windows is too busy to start this. Try again in a minute.") }
+        }
+    }
+}
+
+/// Does all jobs there are; more may come in meanwhile.
+priv fn work_off(c: Connector) needs { os.Host } {
+    while next(c) is .Some(job) { if c.real { run(c, job) } else { pretend(c, job) } }
+}
+
+priv fn next(c: Connector) -> Option<Job> needs { os.Host } {
+    with(c) { mut s =>
+        let job: Option<Job> = try s.jobs.remove(0)
+        s.busy = job is .Some(_)
+        job
+    }
+}
+
+priv fn run(c: Connector, job: Job) needs { os.Host } {
+    // There is only one thread at a time, so it is always here.
+    let .Some(w) = with(c) { mut s => std.mem.replace(mut s.worker, .None) } else { return }
+    let done: Option<Result<mcp.connect.work.Done, Fail>> = .None
+    if job is .Set(i, on) {
+        done = .Some(if c.hands_off { .Err(.HandsOff) } else if on { w.connect(mcp.connect.apps.APPS[i]) } else { w.disconnect(mcp.connect.apps.APPS[i]) })
+    }
+    let real = w.look()
+    let back: Option<mcp.connect.work.Worker> = .Some(w)
+    edit(c) { mut s =>
+        if s.looked is .None { s.gen += 1 }
+        s.worker = std.mem.replace(mut back, .None)
+        s.real = std.mem.take(mut real)
+        s.looked = .Some(os.now())
+        match job {
+            .Look => s.queued = false
+            .Set(app, on) => match done {
+                .Some(.Err(e)) => failed(mut s, app, on, reason(e, mcp.connect.apps.APPS[app], on))
+                .Some(.Ok(_)) if !on => note(mut s, app, .None)
+                .Some(.Ok(.Ready)) => note(mut s, app, .Some(.Next(os.now())))
+                .Some(.Ok(.Asks)) => note(mut s, app, .Some(.Asks(os.now())))
+                .None => {}
+            }
+        }
+    }
+}
+
+/// The demo: it takes a moment, and that is all.
+priv fn pretend(c: Connector, job: Job) needs { os.Host } {
+    let .Set(app, on) = job else { return }
+    os.sleep_ms(1000)
+    edit(c) { mut s =>
+        for i in 0..s.real.len() {
+            if s.real[i].0 == app { s.real[i] = (app, if on { .Done(mcp.connect.apps.APPS[app].next) } else { .Off }) }
+        }
+        note(mut s, app, .None)
+    }
+}
+
+/// Puts `new` in the place of what is noted about `app`.
+priv fn note(mut s: State, app: u64, move new: Option<Note>) {
+    s.notes.retain() { n => n.0 != app }
+    if move new is .Some(n) { s.notes.push((app, move n)) }
+}
+
+priv fn failed(mut s: State, app: u64, on: bool, why: str) {
+    let was: Link = .Off
+    for (i, link) in s.real { if i == app { was = link.clone() } }
+    note(mut s, app, .Some(.Failed(why.clone(), on, was)))
+}
+
+/// Works out what the list shows. True if that is something new.
+priv fn settle(mut s: State) -> bool needs { os.Host } {
+    let now = os.now()
+    let old = std.mem.take(mut s.notes)
+    // What is still being worked on stays, even if the app isn't on the list just now.
+    let notes: Vec<(u64, Note)> = []
+    for (i, n) in old { if n is .Working { notes.push((i, .Working)) } }
+    let new: Vec<AiApp> = []
+    for (i, link) in s.real {
+        let app = mcp.connect.apps.APPS[i]
+        let on = link is .On
+        let shown: Option<Link> = .None
+        for (of, n) in old {
+            if of != i { continue }
+            match n {
+                .Working => shown = .Some(.Working)
+                .Next(at) if on && now.since(at) < NEXT_FOR => {
+                    shown = .Some(.Done(app.next.clone()))
+                    notes.push((i, .Next(at)))
+                }
+                .Asks(at) if !on && now.since(at) < ASKS_FOR => {
+                    shown = .Some(.Done("Confirm it in ${app.name}."))
+                    notes.push((i, .Asks(at)))
+                }
+                // They said yes.
+                .Asks(_) if on => {
+                    shown = .Some(.Done(app.next.clone()))
+                    notes.push((i, .Next(now)))
+                }
+                .Failed(why, for_on, was) if was == link => {
+                    shown = .Some(.Failed(why.clone()))
+                    notes.push((i, .Failed(why.clone(), for_on, was.clone())))
+                }
+                _ => {}
+            }
+        }
+        new.push(AiApp { id: app.id, name: app.name, link: shown ?? link.clone() })
+    }
+    s.notes = notes
+    if new == s.view { return false }
+    s.view = new
+    s.gen += 1
+    true
+}
+
+/// Made-up apps in every state, for the lab and for tests.
+priv fn demo() -> Vec<(u64, Link)> {
+    [
+        (0, .On)
+        (1, .Off)
+        (2, .Done("Restart Codex to use it."))
+        (3, .Working)
+        (4, .Moved)
+        (6, .Failed("Its settings file couldn’t be read. Use “Copy setup” instead."))
+    ]
+}
+
+/// The setup for an app that isn't on the list, to paste into its settings.
+pub fn setup_text() -> str needs { os.Host } {
+    let exe = mcp.connect.apps.this_exe() ?? os.exe_path()
+    setup(mcp.connect.apps.usual_entry(if exe == "" { brand.EXE } else { exe }))
+}
+
+/// The same for apps that connect by address.
+pub fn setup_by_address(address: str, key: str) -> str {
+    setup(.Obj([("type", .Str("http")), ("url", .Str(address.clone())), ("headers", .Obj([("Authorization", .Str("Bearer $key"))]))]))
+}
+
+priv fn setup(move entry: mcp.json.Json) -> str { mcp.connect.jsonc.pretty(.Obj([("mcpServers", .Obj([(brand.ID, move entry)]))])) }

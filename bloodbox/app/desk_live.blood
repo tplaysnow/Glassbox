@@ -1,0 +1,70 @@
+/// `desk` answered by the real hubs, for `app.main`. What may start a thread goes through the `Runner`.
+namespace desk
+
+pub layer Net.Live(hub: net.NetHub, runner: Runner): Net needs { os.Host } {
+    fn sync(mut v: net.NetView) { hub.sync(mut v) }
+    fn set_visible(page: Option<net.Page>) { runner.show_net(page) }
+    fn is_scanning() -> bool { hub.is_scanning() }
+    fn scan() { let _ = runner.run(.ScanNet) }
+    fn cancel_scan() { hub.cancel_scan() }
+    fn scan_ports(ip: std.sys.Ipv4Addr) { let _ = runner.run(.ScanPorts(ip)) }
+    fn cancel_ports() { hub.cancel_ports() }
+    fn ports_scanning(ip: std.sys.Ipv4Addr) -> bool { hub.ports_scanning(ip) }
+    fn watch(key: str, ip: Option<std.sys.Ipv4Addr>) { hub.watch(key, ip) }
+    fn wake(mac: [u8; 6]) -> Result<(), str> { hub.wake(mac) }
+    fn rename(key: str, name: Option<str>) { let _ = runner.run(.Rename(key.clone(), name.clone())) }
+    fn fetch_public_ip() { let _ = runner.run(.PublicIp) }
+    fn wifi_scan() { let _ = runner.run(.Wifi) }
+    fn close_conn(c: net.Conn) -> Result<(), str> { hub.close_conn(c) }
+}
+
+pub layer Gpu.Live(hub: gpu.GpuHub): Gpu needs { os.Host } {
+    fn sync(mut v: gpu.GpuView) { hub.sync(mut v) }
+    fn set_visible(card: bool, page: Option<gpu.Page>) { hub.set_visible(card, page) }
+    fn set_interval_ms(ms: u32) { hub.set_interval_ms(ms) }
+}
+
+pub layer Procs.Live(sampler: collector.Sampler): Procs needs { os.Host } {
+    fn take() -> collector.News { sampler.take() }
+    fn give_back(move old: collector.Snapshot) { sampler.give_back(move old) }
+    fn set_interval_ms(ms: u32) { sampler.set_interval_ms(ms) }
+    fn refresh_now() { sampler.refresh_now() }
+    fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> { tasks.end(snap, pid, create, tree) }
+}
+
+pub layer Stor.Live(hub: storage.StorHub, runner: Runner): Stor needs { os.Host } {
+    fn sync(mut v: storage.StorView) { hub.sync(mut v) }
+    fn set_visible(page: Option<storage.Page>, focused: bool) { runner.show_stor(page, focused) }
+    fn take_notices() -> Vec<storage.Notice> { hub.take_notices() }
+    fn refresh_disks() { hub.refresh_disks() }
+    fn is_analyzing() -> bool { hub.is_analyzing() }
+    fn analyze(root: str) { let _ = runner.run(.Analyze(root.clone())) }
+    fn cancel_analyze() { hub.cancel_analyze() }
+    fn tree() -> storage.TreeLoan { hub.loan() }
+    fn recycle_node(seen: u64, id: u32) { let _ = runner.run(.Recycle(seen, id)) }
+    fn scan_cleanup() { let _ = runner.run(.FindCleanup) }
+    fn run_cleanup(id: str) { let _ = runner.run(.Clean(id.clone())) }
+    fn set_sense(new: storage.StorageSense) { let _ = runner.run(.Sense(new.clone())) }
+    fn set_label(root: str, label: str) { let _ = runner.run(.Label(root.clone(), label.clone())) }
+    fn eject(letter: u8) { let _ = runner.run(.Eject(letter)) }
+    fn format_dialog(hwnd: u64, letter: u8) { let _ = runner.run(.Format(hwnd, letter)) }
+}
+
+pub layer Pc.Live(picker: storage.Picker, runner: Runner): Pc needs { os.Host } {
+    fn is_admin() -> bool { win.is_admin() }
+    fn double_click_secs() -> f32 { win.double_click_secs() }
+    fn format_start(unix: u64) -> str { win.format_start(unix) }
+    fn relaunch_as_admin() -> bool { win.relaunch_as_admin() }
+    fn set_backdrop(hwnd: u64, frosted: bool) { let _ = win.set_backdrop(hwnd, frosted) }
+    fn bring_up(hwnd: u64) { win.bring_up(hwnd) }
+    fn open(what: str) { let _ = runner.run(.Open(what.clone())) }
+    fn open_folder(path: str) { let _ = runner.run(.OpenFolder(path.clone())) }
+    fn reveal(path: str) { let _ = runner.run(.Reveal(path.clone())) }
+    fn properties(hwnd: u64, path: str) { let _ = runner.run(.Properties(hwnd, path.clone())) }
+    fn optimize_drives() { let _ = runner.run(.Optimize) }
+    fn disk_management() { let _ = runner.run(.DiskManagement) }
+    fn storage_settings() { let _ = runner.run(.StorageSettings) }
+    fn location_settings() { let _ = runner.run(.LocationSettings) }
+    fn pick_folder(hwnd: u64, start: Option<str>) -> bool { runner.run(.Pick(hwnd, start.clone())) }
+    fn picked() -> Picked { match picker.take() { .Closed => .Nothing, .Open => .Open, .Cancelled => .Cancelled, .Folder(f) => .Folder(f.clone()) } }
+}

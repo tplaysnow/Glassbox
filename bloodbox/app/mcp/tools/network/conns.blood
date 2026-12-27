@@ -1,0 +1,231 @@
+/// Who talks to whom: list_connections, close_connection. Port of the last part of src/mcp/tools/network.rs.
+namespace mcp.tools.network
+
+priv fn state(c: net.Conn) -> str { if c.state is .Some(s) { s.label() } else { "Open" } }
+
+/// The app behind `pid`: `at` says where in `snap.procs` it is.
+priv fn app(snap: collector.Snapshot, at: Map<u32, u64>, pid: u32) -> str {
+    if at.get_view(pid) is .Some(i) { return snap.procs[i].name.clone() }
+    match pid { 0 => "(closing)", 4 => "System", _ => "(exited)" }
+}
+
+priv fn connections(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let hub = cx.back.net
+    let asked = os.now()
+    let v = hub.view()
+    // Host names are looked up in the background; after a break the second reading has most of them.
+    let needed: u64 = if within(v.conns.updated, 20.0) { 1 } else { 2 }
+    hub.want(.Connections, 6.0)
+    let last = v.conns.updated
+    let reads: u64 = 0
+    let end = os.now().plus(3.0)
+    loop {
+        hub.sync(mut v)
+        if since(v.conns.updated, asked) && v.conns.updated != last {
+            last = v.conns.updated
+            reads += 1
+        }
+        if reads >= needed || !pause(cx, end) { break }
+    }
+    hub.sync(mut v)
+    if v.conns.error is .Some(e) && v.conns.conns.is_empty() { return .Err(e.clone()) }
+    let (snap, _) = mcp.tools.sample(cx)?
+    mcp.tool.ok(who_talks(v.conns.conns, snap, a))
+}
+
+priv fn who_talks(all: Vec<net.Conn>, snap: collector.Snapshot, a: mcp.tool.Args) -> mcp.json.Json {
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..snap.procs.len() { at.insert(snap.procs[i].pid, i) }
+    let show = a.text_or("show", "active")
+    let scope: Option<net.Scope> = match a.text_or("scope", "") {
+        "internet" => .Some(.Internet)
+        "local_network" => .Some(.Lan)
+        "this_pc" => .Some(.Loopback)
+        _ => .None
+    }
+    let pid = a.int("pid")
+    let q: Option<str> = if a.text("search") is .Some(s) { .Some(std.text.lower(s)) } else { .None }
+    let hits: Vec<u64> = []
+    for i in 0..all.len() {
+        let c = all[i]
+        let shown = match show {
+            "active" => c.proto == .Tcp && c.state is .Some(s) && netui.conns.is_active(s)
+            "listening" => c.state == .Some(.Listen)
+            "udp" => c.proto == .Udp
+            _ => true
+        }
+        if !shown || (pid is .Some(p) && c.pid.to_i64() != p) { continue }
+        if scope is .Some(s) && !(c.remote is .Some(_) && netui.conns.remote_scope(c) == s) { continue }
+        if q is .Some(q) && !std.text.lower(all_about(c, app(snap, at, c.pid))).contains(q) { continue }
+        hits.push(i)
+    }
+    let limit = (a.int("limit") ?? 40).to_u64()
+    let j: mcp.json.Json = .Obj([("showing", .Str(show)), ("matching", hits.len().json())])
+    if a.flag("by_app") { return by_app(move j, all, hits, snap, at, limit) }
+
+    // By app, then what has another end, then by port.
+    let order: Vec<((str, u32), (u32, u16), u64)> = [((std.text.lower(app(snap, at, all[i].pid)), all[i].pid), (if all[i].remote is .None { 1 } else { 0 }, all[i].local.port()), i) for i in hits]
+    order.sort()
+    order.truncate(limit)
+    let rows = [row(all, all[o.2], app(snap, at, all[o.2].pid)) for o in order]
+    j.with_some("more", mcp.tools.more(hits.len(), rows.len())).with("list", .Arr(move rows))
+}
+
+/// What a search looks at.
+priv fn all_about(c: net.Conn, app: str) -> str {
+    let port = if c.remote is .Some(r) { r.port() } else { c.local.port() }
+    let remote = if c.remote is .Some(r) { r.text() } else { "" }
+    "$app ${c.local} $remote ${c.remote_host ?? ""} ${net.ports.name(port) ?? ""} ${state(c)}"
+}
+
+/// Does this PC listen on `at`'s port? Then a connection to it came in; the others went out.
+priv fn listens(all: Vec<net.Conn>, at: std.sys.SocketAddr) -> bool {
+    all.any({ c => c.state == .Some(.Listen) && c.local.port() == at.port() && c.local.is_v4() == at.is_v4() })
+}
+
+priv fn row(all: Vec<net.Conn>, c: net.Conn, app: str) -> mcp.json.Json {
+    let r: mcp.json.Json = .Obj([("app", .Str(app.clone())), ("pid", c.pid.json()), ("protocol", .Str(c.proto.label())), ("local", .Str(c.local.text()))])
+    if c.remote is .Some(rem) {
+        let came = listens(all, c.local)
+        r.set("remote", .Str(rem.text()))
+        if c.remote_host is .Some(h) { r.set("host", .Str(mcp.plain(h, 120))) }
+        r = r.with_some("service", net.ports.name(if came { c.local.port() } else { rem.port() }))
+        r.set("where", .Str(netui.conns.remote_scope(c).label()))
+        r.set("direction", .Str(if came { "incoming" } else { "outgoing" }))
+    } else {
+        let (_, from) = netui.conns.reach(c.local)
+        r = r.with_some("service", net.ports.name(c.local.port())).with("reachable_from", .Str(from))
+    }
+    r.with("state", .Str(state(c)))
+}
+
+/// One app's connections, added up.
+struct Sum {
+    name: str
+    pids: Vec<u32> = []
+    open: u64 = 0
+    /// The other end of each: its site or address.
+    to: Vec<str> = []
+    listens: Vec<u16> = []
+}
+
+priv fn by_app(move j: mcp.json.Json, all: Vec<net.Conn>, hits: Vec<u64>, snap: collector.Snapshot, at: Map<u32, u64>, limit: u64) -> mcp.json.Json {
+    let sums: Vec<Sum> = []
+    for i in hits {
+        let c = all[i]
+        let name = app(snap, at, c.pid)
+        let k = sums.find_index({ s => std.text.eq_ignore_ascii_case(s.name, name) }) ?? sums.len()
+        if k == sums.len() { sums.push(Sum { name: move name }) }
+        sums[k].pids.push(c.pid)
+        if c.remote is .Some(r) {
+            sums[k].open += 1
+            sums[k].to.push(if c.remote_host is .Some(h) { netui.conns.site_of(h).to_owned() } else { r.ip().text() })
+        } else { sums[k].listens.push(c.local.port()) }
+    }
+    for s in mut sums {
+        s.pids.sort()
+        s.pids.dedup()
+        s.listens.sort()
+        s.listens.dedup()
+    }
+    // (Of equals, the one that came first.)
+    let order: Vec<u64> = [i for i in 0..sums.len()]
+    order.sort_by { (x: u64, y: u64) -> Ordering => sums[y].open.cmp(sums[x].open).then(sums[y].listens.len().cmp(sums[x].listens.len())).then(x.cmp(y)) }
+    order.truncate(limit)
+    let rows = [sum_row(sums[i]) for i in order]
+    j.with("apps", sums.len().json()).with_some("more", mcp.tools.more(sums.len(), rows.len())).with("list", .Arr(move rows))
+}
+
+priv fn sum_row(s: Sum) -> mcp.json.Json {
+    let r: mcp.json.Json = .Obj([("app", .Str(s.name.clone())), ("pids", .Arr([s.pids[i].json() for i in 0..std.num.min(s.pids.len(), 12)]))])
+    if s.open > 0 {
+        r.set("connections", s.open.json())
+        r.set("to", .Arr([.Str(if x.0 > 1 { "${mcp.plain(x.1, 80)} (${x.0})" } else { mcp.plain(x.1, 80) }) for x in counted(s.to)]))
+    }
+    if !s.listens.is_empty() { r.set("listens_on", .Arr([s.listens[i].json() for i in 0..std.num.min(s.listens.len(), 20)])) }
+    r
+}
+
+/// How often each name is in `list`: the ten most frequent, of equals by name.
+priv fn counted(list: Vec<str>) -> Vec<(u64, str)> {
+    let names = list.clone()
+    names.sort()
+    let out: Vec<(u64, str)> = []
+    for n in names {
+        let k = out.len()
+        if k > 0 && out[k - 1].1 == n { out[k - 1].0 += 1 } else { out.push((1, n.clone())) }
+    }
+    out.sort_by { (x: (u64, str), y: (u64, str)) -> Ordering => y.0.cmp(x.0).then(x.1.cmp(y.1)) }
+    out.truncate(10)
+    out
+}
+
+// ------------------------------------------------------------------ closing one
+
+/// An address with a port, read as Rust reads one: zeros in front of a port or a zone's number are fine.
+priv fn address(s: str) -> Option<std.sys.SocketAddr> {
+    let t = ""
+    // Digits follow that belong to such a number.
+    let number = false
+    let bracket = s.starts_with("[")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x80 { return .None }
+        let zero = b == '0' && number && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))
+        if b == '%' || b == ']' { number = b == '%' } else if b == ':' { number = !bracket || (i > 0 && s.byte(i - 1) == ']') } else if b != '0' { number = false }
+        if !zero { t.push(s[i..i + 1]) }
+    }
+    (try std.sys.SocketAddr.parse(t)).ok()
+}
+
+/// The end of a connection given as argument `key`.
+priv fn end(a: mcp.tool.Args, key: str) -> Result<Option<std.sys.SocketAddr>, str> {
+    let .Some(s) = a.text(key) else { return .Ok(.None) }
+    if address(s) is .Some(at) { .Ok(.Some(at)) } else { .Err("\"$key\" must be an address with a port, for example 203.0.113.24:443.") }
+}
+
+priv fn ask_close(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    if !cx.back.admin { return .Err("Closing connections needs administrator rights, which ${brand.NAME} doesn't have right now. If the user wants that, use restart_as_admin first.") }
+    let remote = match end(a, "remote") { .Ok(r) => r ?? std.sys.SocketAddr.unspecified(0), .Err(e) => return .Err(e.clone()) }
+    let local = match end(a, "local") { .Ok(l) => l, .Err(e) => return .Err(e.clone()) }
+    match net.conns.snapshot() {
+        .Ok(all) => match the_one(all, a.int("pid") ?? 0, remote, local) {
+            .Ok(c) => ask_to_close(cx, c, remote)
+            .Err(e) => .Err(e.clone())
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// The open connection of `pid` to `remote`; `local` says which one if there are several.
+priv fn the_one(all: Vec<net.Conn>, pid: i64, remote: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>) -> Result<net.Conn, str> {
+    let hits: Vec<u64> = []
+    for i in 0..all.len() {
+        let c = all[i]
+        let here = if local is .Some(l) { c.local == l } else { true }
+        if c.pid.to_i64() == pid && c.remote == .Some(remote) && here && c.state == .Some(.Established) { hits.push(i) }
+    }
+    if hits.len() == 1 { return .Ok(all[hits[0]].clone()) }
+    if hits.is_empty() { return .Err("PID $pid has no open connection to $remote (any more). list_connections shows what is open now.") }
+    let n = hits.len()
+    hits.truncate(8)
+    .Err("PID $pid has $n connections to $remote. Say which one with local: ${std.text.join([all[i].local.text() for i in hits], ", ")}.")
+}
+
+priv fn ask_to_close(cx: mcp.Ctx, c: net.Conn, remote: std.sys.SocketAddr) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    match move mcp.tools.sample(cx) {
+        .Ok(s) => {
+            let app = if s.0.find(c.pid) is .Some(i) { s.0.procs[i].name.clone() } else { "PID ${c.pid}" }
+            let v = cx.back.net.view()
+            let to = remote.text()
+            for x in v.conns.conns {
+                if x.remote != c.remote { continue }
+                if x.remote_host is .Some(h) { to = "$h ($remote)" }
+                break
+            }
+            let ask = mcp.Ask { title: "Close a connection of $app", detail: "To $to", cost: .Care("Whatever it is transferring stops."), always: true }
+            cx.ask(move ask, .Network(.Close { conn: c.clone(), app }))
+        }
+        .Err(e) => .Err(move e)
+    }
+}

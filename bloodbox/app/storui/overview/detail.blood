@@ -1,0 +1,295 @@
+/// The details of the chosen drive: a gauge, what it is, and what can be done with it. Port of src/storui/overview.rs.
+namespace storui.overview
+
+/// How long "Confirm format" stays.
+priv const CONFIRM_SECS: f32 = 4.0
+
+/// A click that confirms counts only this long after the first one, so that a double click can't do both.
+priv fn confirm_min() -> f32 needs { os.Host, desk.All } { std.f32.clamp(desk.Pc.double_click_secs(), 0.45, 1.0) }
+
+@derive(Copy, Eq)
+priv enum Act { Open, Analyze, Properties, Optimize, Eject, DiskManagement, Format }
+
+priv fn Act.label(a: Act, confirming: bool) -> str {
+    match a {
+        .Open => "Open"
+        .Analyze => "Analyze"
+        .Properties => "Properties"
+        .Optimize => "Optimize"
+        .Eject => "Eject"
+        .DiskManagement => "Disk Management"
+        .Format => if confirming { "Confirm format" } else { "Format…" }
+    }
+}
+
+/// Paints the details of `st.shown` into `rect`, in a region of their own.
+priv fn detail(mut ui: gui.Ui, rect: gui.Rect, mut st: State, sv: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let d = sv.drives
+    let .Some(shown) = index_of(d, st.shown) else { return }
+    let v = d.volumes[shown]
+    let disk = disk_of(d, v)
+    let (_, bus) = media_of(disk)
+    let inner = rect.shrink2(18.0, 16.0)
+    let badge = gui.rect_at(inner.min.add(0.0, 2.0), 40.0, 40.0)
+    if !detail_head(mut ui, inner, badge, v, disk, mut st, cx.is_admin) { return }
+
+    let can_eject = v.letter is .Some(_) && !v.is_system && (v.kind == .Removable || bus == .Usb)
+    let can_format = v.letter is .Some(_) && !v.is_system && !v.has_pagefile && (v.kind == .Fixed || v.kind == .Removable) && !is_special(d, v)
+    // How long ago the first click on "Format…" was, while a second one counts.
+    let armed: Option<f32> = .None
+    if st.armed is .Some(a) {
+        let since = age(ui, a.at)
+        if same(a.root, v.root) && since < CONFIRM_SECS { armed = .Some(since) }
+        let left = CONFIRM_SECS - since
+        if left > 0.0 { ui.request_repaint_after((left + 0.05).to_f64()) }
+    }
+    let confirming = armed is .Some(_)
+    let acts = [Act.Open, .Analyze, .Properties, .Optimize, .DiskManagement, .DiskManagement, .DiskManagement]
+    let n: u64 = 4
+    if can_eject { acts[n] = .Eject; n += 1 }
+    acts[n] = .DiskManagement
+    n += 1
+    if can_format { acts[n] = .Format; n += 1 }
+
+    let button_h: f32 = 32.0
+    let rows = (n + 1) / 2
+    let note_h: f32 = if confirming { 40.0 } else { 0.0 }
+    let top = inner.max.y - (rows.to_f32() * button_h + (rows - 1).to_f32() * 8.0)
+    let body = gui.ltrb(inner.min.x, badge.max.y + 16.0, inner.max.x + 8.0, top - 12.0 - note_h)
+    if body.height() > 20.0 {
+        ui.begin_scope(body)
+        ui.clip = body.intersect(rect)
+        ui.begin_scroll(ui.id().with("stor-ov-detail").with(v.root))
+        detail_body(mut ui, v, disk, d, mut st.line, mut cx, body.height() < 330.0)
+        let _ = ui.end_scroll()
+        let _ = ui.end_scope()
+    }
+    if confirming {
+        let g = para(mut ui, "Opens Windows’ Format dialog. Nothing is erased until you start it there.", inner.width(), gui.font(11.5), gui.rgba(255, 176, 168, 235), 2)
+        ui.galley(gui.pos2(inner.min.x, top - 8.0 - note_h + (note_h - g.size().y) / 2.0), g)
+    }
+    let half = (inner.width() - 8.0) / 2.0
+    for k in 0..n {
+        let act = acts[k]
+        let y = top + (k / 2).to_f32() * (button_h + 8.0)
+        let alone = k + 1 == n && k % 2 == 0
+        let r = if alone { gui.rect_at(gui.pos2(inner.min.x, y), inner.width(), button_h) } else { gui.rect_at(gui.pos2(inner.min.x + (k % 2).to_f32() * (half + 8.0), y), half, button_h) }
+        let format = act == .Format
+        let resp = glass.pill_button(mut ui, gui.id("stor-ov-act").with_n(k), r, act.label(confirming), if format { .Danger } else { .Glass }, format && confirming)
+        if !format { if resp.clicked { run(act, v, sv, mut cx) } } else if deliberate(ui, resp) {
+            match confirm_step(armed, confirm_min()) {
+                .Arm => { st.armed = .Some(Armed { root: v.root.clone(), at: ui.time }) }
+                .Wait => {}
+                .Go => {
+                    st.armed = .None
+                    if v.letter is .Some(l) { desk.Stor.format_dialog(cx.hwnd, l) }
+                }
+            }
+        }
+    }
+}
+
+/// The badge, the name (a click renames the drive), what kind of drive it is, and the x. False if the x was clicked.
+priv fn detail_head(mut ui: gui.Ui, inner: gui.Rect, badge: gui.Rect, v: storage.Volume, disk: Option<view storage.Disk>, mut st: State, is_admin: bool) -> bool needs { os.Host, desk.All } {
+    let (media, bus) = media_of(disk)
+    storui.glyphs.drive_badge(mut ui, badge, v.kind, media, bus)
+    let x = badge.max.x + 12.0
+    let cross = gui.rect_around(gui.pos2(inner.max.x - 8.0, inner.min.y + 10.0), 24.0, 24.0)
+    let close = ui.interact(cross, gui.id("stor-ov-close"), .Click)
+    glass.close_glyph(mut ui, cross.center(), close.hovered)
+    if close.clicked { st.sel = .None; return false }
+    let name_w = cross.min.x - 8.0 - x
+    if st.rename is .Some(_) {
+        rename_field(mut ui, gui.rect_at(gui.pos2(x - 8.0, badge.min.y - 4.0), name_w + 8.0, 28.0), v, mut st)
+        let hint = if !is_admin && v.kind == .Fixed { "Enter to rename · Esc to cancel · may need admin" } else { "Enter to rename · Esc to cancel" }
+        let g = glass.elided(mut ui, hint, inner.max.x - x, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(x, badge.min.y + 33.0 - g.size().y / 2.0), g)
+        return true
+    }
+    let free = can_rename(v)
+    st.line.clear()
+    add_name(mut st.line, v)
+    let g = glass.elided(mut ui, st.line, name_w - (if free { 22.0f32 } else { 0.0 }), gui.font_sb(17.0), glass.TEXT)
+    let name = gui.rect_at(gui.pos2(x, badge.min.y - 1.0), g.size().x, g.size().y)
+    let resp = ui.interact(name.expand2(4.0, 2.0).union(gui.rect_at(name.right_top(), 22.0, name.height())), gui.id("stor-ov-name"), if free { .Click } else { .Hover })
+    if free && resp.hovered {
+        ui.rect(name.expand2(5.0, 1.0).union(gui.rect_at(name.right_top(), 24.0, name.height())), 7.0, glass.white(12))
+        storui.glyphs.pencil(mut ui, gui.pos2(name.max.x + 12.0, name.center().y), 13.0, glass.text2())
+        ui.set_cursor(.Text)
+    }
+    ui.galley(name.min, g)
+    if free && resp.clicked { start_rename(mut st, v) }
+    say_kind(mut st.line, v, disk)
+    ui.galley(gui.pos2(x, badge.min.y + 23.0), glass.elided(mut ui, st.line, inner.max.x - x - 4.0, gui.font(12.5), glass.text2()))
+    true
+}
+
+/// What a click on "Format…" does.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    /// It asks first.
+    Arm
+    /// Too soon after the first one: it does nothing, and the first one still counts.
+    Wait
+    Go
+}
+
+/// `armed`: seconds since the first click, if it still counts.
+priv fn confirm_step(armed: Option<f32>, least: f32) -> Step { if armed is .Some(since) { if since < least { .Wait } else { .Go } } else { .Arm } }
+
+/// A click that may ask or confirm: a single one with the mouse, or a fresh Space or Enter. The further clicks of a double or
+/// triple click never count, and neither does a key that is held down.
+priv fn deliberate(ui: gui.Ui, resp: gui.Response) -> bool {
+    if !resp.clicked { return false }
+    if resp.clicked_by_mouse { return !(resp.double_clicked || resp.triple_clicked) }
+    !ui.events.any { e => match e { .Key { key, pressed, repeat, .. } => pressed && repeat && (key == .Space || key == .Enter), _ => false } }
+}
+
+priv fn run(act: Act, v: storage.Volume, sv: storage.StorView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    match act {
+        .Open => desk.Pc.open_folder(v.root)
+        .Analyze => analyze(sv, mut cx, v.root)
+        .Properties => desk.Pc.properties(cx.hwnd, v.root)
+        .Optimize => desk.Pc.optimize_drives()
+        .Eject => { if v.letter is .Some(l) { desk.Stor.eject(l) } }
+        .DiskManagement => desk.Pc.disk_management()
+        .Format => {}
+    }
+}
+
+priv fn analyze(v: storage.StorView, mut cx: pages.Cx, root: str) needs { os.Host, desk.All } {
+    if desk.Stor.is_analyzing() {
+        let busy = v.space.target ?? ""
+        if !same(busy, root) { cx.toast("Already analyzing ${bare(busy)}", false) }
+    } else { desk.Stor.analyze(root) }
+    cx.to_stor = .Some(.Space)
+}
+
+/// How many characters a drive's name may have.
+priv fn name_limit(fs: str) -> u64 {
+    if std.text.eq_ignore_ascii_case(fs, "FAT") || std.text.eq_ignore_ascii_case(fs, "FAT32") { 11 } else if std.text.eq_ignore_ascii_case(fs, "EXFAT") { 15 } else { 32 }
+}
+
+priv fn rename_field(mut ui: gui.Ui, r: gui.Rect, v: storage.Volume, mut st: State) needs { os.Host, desk.All } {
+    let id = gui.id("stor-ov-rename")
+    glass.glow(mut ui, r.expand(1.0), r.height() / 2.0 + 1.0, glass.rgba(glass.BLUE, 90), 16.0)
+    glass.capsule(mut ui, r, 0.7, .Some((glass.BLUE, 0.16)))
+    let place = gui.ltrb(r.min.x + 12.0, r.center().y - 10.0, r.max.x - 12.0, r.center().y + 10.0)
+    let text = std.mem.take(mut st.rename) ?? ""
+    let _ = ui.text_field(place, id, mut text, if v.is_system { "Windows" } else { "Drive name" }, gui.FieldStyle { font: gui.font_sb(14.5), color: glass.TEXT, hint_color: glass.text3(), limit: name_limit(v.fs) })
+    if st.rename_focus {
+        // All of the name is selected, as when Explorer renames.
+        ui.request_focus(id)
+        ui.select_all(id, text)
+        st.rename_focus = false
+    } else if ui.lost_focus(id) {
+        let new = util.trim(text).to_owned()
+        if ui.key_pressed(.Enter) && new != v.label { desk.Stor.set_label(v.root, new) }
+        return
+    }
+    st.rename = .Some(move text)
+}
+
+// ------------------------------------------------------------------ what scrolls
+
+priv fn detail_body(mut ui: gui.Ui, v: storage.Volume, disk: Option<view storage.Disk>, d: storage.Drives, mut line: str, mut cx: pages.Cx, compact: bool) needs { os.Crt } {
+    let w = ui.available_width() - 8.0
+    let has_media = v.total > 0
+    if has_media { gauge(mut ui, w, v, compact) }
+
+    let copied = ""
+    if has_media {
+        say(mut line, [if v.fs.is_empty() { "Unknown" } else { "" }])
+        line.push(v.fs)
+        if v.compressed && !v.fs.is_empty() { line.push(" · compressed") }
+        fact(mut ui, w, "File system", line)
+        fact(mut ui, w, "Capacity", size(v.total))
+        say(mut line, [size(v.used()), " (", fmt.f0(v.fill() * 100.0), "%)"])
+        fact(mut ui, w, "Used", line)
+        fact(mut ui, w, "Free", size(v.free))
+        if v.cluster > 0 { fact(mut ui, w, "Cluster size", fmt.bytes(v.cluster.to_u64())) }
+        if v.serial != 0 { copy_fact(mut ui, w, "Serial", serial_text(v.serial), mut copied) }
+    }
+    line.clear()
+    if !(v.kind == .Fixed && disk is .Some(_)) { line.push(v.kind.label()) }
+    if disk is .Some(k) {
+        if v.kind != .Fixed { line.push(" · ") }
+        line.push(k.kind_label())
+    }
+    fact(mut ui, w, "Type", line)
+    for i in 0..v.disks.len() {
+        let n = v.disks[i]
+        say(mut line, ["Disk $n"])
+        if d.disk(n) is .Some(k) && !util.trim(k.model).is_empty() { line.push(" · "); line.push(util.trim(k.model)) }
+        if netui.widgets.kv_link(mut ui, w, if i == 0 { "Physical disk" } else { "" }, line) {
+            storui.disks.show_disk(mut ui, n)
+            cx.to_stor = .Some(.Disks)
+        }
+    }
+    fact(mut ui, w, "Page file", if v.has_pagefile { "Yes" } else { "No" })
+    if v.is_system { fact(mut ui, w, "Role", "Windows is installed here") }
+    if v.read_only { fact(mut ui, w, "Access", "Read-only") }
+    copy_fact(mut ui, w, "Mounted at", v.root, mut copied)
+    if !v.guid_path.is_empty() { copy_fact(mut ui, w, "Volume ID", v.guid_path, mut copied) }
+    if has_media {
+        netui.widgets.divider(mut ui, w)
+        netui.widgets.section(mut ui, w, "Activity")
+        fact(mut ui, w, "Read", fmt.rate(v.read_ps))
+        fact(mut ui, w, "Write", fmt.rate(v.write_ps))
+        fact(mut ui, w, "Active time", fmt.percent(finite(v.active)))
+    }
+    ui.add_space(8.0)
+    if !copied.is_empty() { cx.toast(copied, false) }
+}
+
+/// What it is, and its value.
+pub fn fact(mut ui: gui.Ui, w: f32, key: str, value: str) { let _ = netui.widgets.kv(mut ui, w, key, value, false) }
+
+/// The same for a value that a click copies: then `copied` says so.
+pub fn copy_fact(mut ui: gui.Ui, w: f32, key: str, value: str, mut copied: str) {
+    let (_, clicked) = netui.widgets.kv(mut ui, w, key, value, true)
+    if clicked { ui.copy_text(value); copied = "$key copied" }
+}
+
+/// "0A1B-2C3D"
+priv fn serial_text(serial: u32) -> str {
+    let s = ""
+    std.text.push_hex_u64_upper(mut s, (serial >> 16).to_u64(), 4)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, (serial & 0xFFFF).to_u64(), 4)
+    s
+}
+
+/// The ring with how much is used, and the two sizes below it.
+priv fn gauge(mut ui: gui.Ui, w: f32, v: storage.Volume, compact: bool) needs { os.Crt } {
+    let fill = v.fill()
+    let (radius, block) = if compact { (46.0f32, 166.0f32) } else { (60.0f32, 196.0f32) }
+    let (r, _) = ui.allocate(w, block, .Hover)
+    let c = gui.pos2(r.center().x, r.min.y + radius + 14.0)
+    ring(mut ui, c, radius, if compact { 11.0 } else { 13.0 }, fill, storui.glyphs.fill_color(fill))
+    let number = ui.line_of(fmt.f0(std.f32.min(std.f32.floor(fill * 100.0), 100.0)), gui.font_sb(if compact { 26.0 } else { 32.0 }), glass.TEXT)
+    let sign = ui.line_of("%", gui.font_sb(if compact { 13.0 } else { 16.0 }), glass.text2())
+    let (nw, nh) = (number.size().x, number.size().y)
+    let at = gui.pos2(c.x - (nw + 2.0 + sign.size().x) / 2.0, c.y - nh / 2.0 - 7.0)
+    ui.galley(at, number)
+    ui.galley(gui.pos2(at.x + nw + 2.0, at.y + nh - sign.size().y - 4.0), sign)
+    let _ = ui.text(gui.pos2(c.x, at.y + nh + 4.0), .CenterTop, "used", gui.font(11.5), glass.text2())
+
+    let y = r.max.y - 42.0
+    for free in [false, true] {
+        let x = r.min.x + w * (if free { 0.75f32 } else { 0.25 })
+        let label = ui.line_of(if free { "FREE" } else { "USED" }, gui.font_sb(10.5), glass.text2())
+        ui.galley(gui.pos2(x - label.size().x / 2.0, y), label)
+        let g = ui.line_of(size(if free { v.free } else { v.used() }), gui.font_sb(16.0), if free && fill >= 0.9 { gui.rgb(255, 160, 150) } else { glass.TEXT })
+        ui.galley(gui.pos2(x - g.size().x / 2.0, y + 15.0), g)
+    }
+    ui.segment(gui.pos2(r.center().x, y + 2.0), gui.pos2(r.center().x, y + 32.0), gui.stroke(1.0, glass.white(18)))
+    if fill >= 0.9 {
+        ui.add_space(4.0)
+        let g = para(mut ui, "This drive is almost full. Windows and apps slow down when free space runs low — Analyze shows what’s using it.", w, gui.font(12.0), gui.rgba(255, 176, 168, 235), 4)
+        let (r, _) = ui.allocate(w, g.size().y + 4.0, .Hover)
+        ui.galley(r.min, g)
+    }
+    ui.add_space(6.0)
+    netui.widgets.divider(mut ui, w)
+}

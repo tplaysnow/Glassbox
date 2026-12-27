@@ -1,0 +1,66 @@
+/// What it takes to change a settings file as text, whatever language it is in. Port of `src/mcp/connect/text.rs`.
+namespace mcp.connect.text
+
+/// Where something is in a text, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// `new` in the place of what is at `at`.
+pub struct Edit { pub at: Span, pub new: str }
+
+/// White space, as JSON has it.
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// The byte at `i`; 0 after the end.
+pub fn peek(t: str, i: u64) -> u8 { if i < t.len() { t.byte(i) } else { 0 } }
+
+/// Where the white space from `at` on ends.
+pub fn after_space(t: str, at: u64) -> u64 { std.text.skip_bytes(t, at) { b => is_space(b) } }
+/// Where the white space right before `at` starts.
+pub fn before_space(t: str, at: u64) -> u64 { std.text.rskip_bytes(t, at) { b => is_space(b) } }
+/// The same for spaces and tabs only.
+pub fn after_blanks(t: str, at: u64) -> u64 { std.text.skip_bytes(t, at) { b => b == ' ' || b == '\t' } }
+pub fn before_blanks(t: str, at: u64) -> u64 { std.text.rskip_bytes(t, at) { b => b == ' ' || b == '\t' } }
+
+/// Where the text starts, after a byte order mark.
+pub fn start(t: str) -> u64 { if t.starts_with("\u{FEFF}") { 3 } else { 0 } }
+
+/// Nothing in it but white space (and byte order marks).
+pub fn blank(t: str) -> bool {
+    let from: u64 = 0
+    while std.text.matches_at(t, from, "\u{FEFF}") { from += 3 }
+    after_space(t, from) == t.len()
+}
+
+/// Where the line that `at` is on starts.
+pub fn line_start(t: str, at: u64) -> u64 { std.text.rskip_bytes(t, at) { b => b != '\n' } }
+
+/// The line ending in use around `at`.
+pub fn newline(t: str, at: u64) -> str {
+    let here = if at <= t.len() && t.is_char_boundary(at) { at } else { t.len() }
+    let from = line_start(t, here)
+    // The one before it, or if there is none, the next.
+    let end = if from > 0 { from - 1 } else { std.text.skip_bytes(t, here) { b => b != '\n' } }
+    let line = if from > 0 { 0 } else { here }
+    if end < t.len() && end > line && t.byte(end - 1) == '\r' { "\r\n" } else { "\n" }
+}
+
+/// `t` with each span replaced. The spans are in order and don't overlap.
+pub fn splice(t: str, edits: [Edit]) -> str {
+    let more: u64 = 0
+    for e in edits { more += e.new.len() }
+    let out = std.text.with_capacity(t.len() + more)
+    let at: u64 = 0
+    for e in edits {
+        out.push(part(t, at, e.at.from))
+        out.push(e.new)
+        at = e.at.to
+    }
+    out.push(part(t, at, t.len()))
+    out
+}
+
+/// `t[from..to]`, or nothing if that can't be.
+priv fn part(t: str, from: u64, to: u64) -> view str {
+    if from <= to && to <= t.len() && t.is_char_boundary(from) && t.is_char_boundary(to) { t[from..to] } else { t[0..0] }
+}

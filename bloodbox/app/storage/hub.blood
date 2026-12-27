@@ -1,0 +1,375 @@
+/// Storage: volumes, physical disks, live activity, a space analyzer and cleanup. Port of `src/storage/mod.rs`.
+///
+/// `StorHub` owns one background thread that only works while the Storage tab is on screen (or an AI app wants
+/// its data), plus short-lived threads for scans and actions. The UI keeps a copy that `sync` brings up to
+/// date, and never blocks on the disk.
+namespace storage
+
+/// A message for the user, shown as a toast.
+@derive(Eq, Show)
+pub struct Notice { pub text: str, pub error: bool }
+
+priv struct State {
+    drives: Drives = Drives {}
+    space: SpaceState = SpaceState {}
+    cleanup: CleanupState = CleanupState {}
+    /// Versions of drives, space and cleanup, as in `StorView`.
+    gens: [u64; 3] = [0; 3]
+    /// The version of `drives` in which something other than live numbers last changed.
+    facts: u64 = 0
+    /// Storage Sense as last read from the registry and shown (`cleanup.sense` may hold an optimistic edit):
+    /// what the user's edits are relative to. None until the first read.
+    sense_base: Option<StorageSense> = .None
+    /// Messages for the user, drained by the UI into toasts.
+    notices: Vec<Notice> = []
+    shown: Option<Page> = .None
+    /// The window had focus at the last `set_visible`.
+    focused: bool = false
+    /// Pages whose data an AI app asked for, by `Page.index`.
+    wanted: demand.Demand
+    worker_started: bool = false
+    disks_now: bool = false
+    /// Re-list volumes now (after a rename, format or eject).
+    vols_now: bool = false
+    cleanup_scanned: bool = false
+    /// Items a cleanup scan has yet to measure, last one first.
+    unmeasured: Vec<CleanItem> = []
+    /// Storage Sense was read since the Cleanup page was last shown (cleared when the page is left, and when
+    /// the window gets focus back).
+    sense_read: bool = false
+    /// Storage Sense writes: newest request wins, writes never interleave (reads also take `sense_lock`).
+    sense_gen: u64 = 0
+    /// The newest request that has finished (equal to `sense_gen` when no write is pending).
+    sense_done: u64 = 0
+    /// Recycle Bin re-measurements started (see `remeasure_bin`).
+    bin_epoch: u64 = 0
+}
+
+/// The analyzed tree. It has a lock of its own: drawing it takes a while, and the workers' samples shouldn't
+/// wait for that. When both locks are needed, this one is taken first.
+priv struct Scanned {
+    have: bool = false
+    tree: SpaceTree
+    /// Changes with every scan and removal.
+    version: u64 = 0
+    /// Changes with every scan: node ids are only valid within one.
+    scan: u64 = 0
+}
+
+@derive(Copy)
+pub struct StorHub {
+    priv state: os.Global
+    priv scanned: os.Global
+    /// Wakes the worker.
+    priv wake: os.Signal
+    pub waker: os.Waker
+    priv cancel: os.Flag
+    /// For work that is never cancelled.
+    priv never: os.Flag
+    priv sense_lock: os.RwLock
+    /// Moving things to the Recycle Bin (shared) never overlaps emptying it (exclusive, from the size check
+    /// on), so nothing recycled meanwhile is deleted unseen.
+    priv bin: os.RwLock
+    priv volumes: storage.volumes.Cache
+    priv health: storage.disks.Telemetry
+}
+
+priv fn with<R>(h: StorHub, body: (mut State) -> R from { body }) -> R needs { os.Host } { h.state.with<State, R>(body) }
+
+priv fn drives_changed(mut s: State, facts: bool) {
+    s.gens[0] += 1
+    if facts { s.facts = s.gens[0] }
+}
+priv fn space_changed(mut s: State) { s.gens[1] += 1 }
+priv fn cleanup_changed(mut s: State) { s.gens[2] += 1 }
+
+/// What the hub's threads do.
+priv enum Task {
+    Watch
+    ReadSense
+    WriteSense(StorageSense, u64)
+    /// Folder, bytes expected.
+    Analyze(str, u64)
+    /// Scan, node, path, name.
+    Recycle(u64, u32, str, str)
+    FindCleanup
+    Clean(CleanItem)
+    /// Root, new name.
+    Label(str, str)
+    Eject(u8)
+    /// Window, letter.
+    Format(u64, u8)
+}
+
+priv struct Job { hub: StorHub, task: Task }
+
+priv fn start(h: StorHub, name: str, move task: Task) needs { os.Host } {
+    let _ = os.launched(std.sys.Thread.spawn(Job { hub: h, task }, os.named("${brand.ID}-$name")) { move j => work(j.hub, j.task) })
+}
+
+priv fn work(h: StorHub, task: Task) needs { os.Host } {
+    match task {
+        .Watch => watch(h)
+        .ReadSense => {
+            let _ = h.sense_now()
+            h.waker.wake()
+        }
+        .WriteSense(new, generation) => write_sense(h, new, generation)
+        .Analyze(root, expected) => run_analyzer(h, root, expected)
+        .Recycle(scan, id, path, name) => {
+            match h.recycle_now(scan, id, path) {
+                .Ok(_) => {
+                    notify(h, "Moved “$name” to the Recycle Bin", false)
+                    h.remeasure_bin()
+                }
+                .Err(e) => notify(h, e, true)
+            }
+        }
+        .FindCleanup => find_cleanup(h)
+        .Clean(item) => clean(h, item)
+        .Label(root, label) => tell(h, h.rename_now(root, label), "Drive renamed")
+        .Eject(letter) => tell(h, h.eject_now(letter), "${letter_text(letter)}: can be removed safely")
+        .Format(hwnd, letter) => {
+            // The dialog is modal: it returns once the user closes it, formatted or not.
+            if storage.actions.format_dialog(hwnd, letter) is .Err(e) { notify(h, e, true) }
+            volume_changed(h, "${letter_text(letter)}:\\", true)
+        }
+    }
+}
+
+priv fn notify(h: StorHub, text: str, error: bool) needs { os.Host } {
+    with(h) { mut s => s.notices.push(Notice { text: text.clone(), error }) }
+    h.waker.wake()
+}
+
+/// Says how an action went.
+priv fn tell(h: StorHub, result: Result<(), str>, done: str) needs { os.Host } {
+    if result is .Err(e) { notify(h, e, true) } else { notify(h, done, false) }
+}
+
+pub fn StorHub.new(waker: os.Waker) -> StorHub needs { os.Host } {
+    let wake = os.Signal.new()
+    StorHub {
+        state: os.Global.new(State { wanted: demand.Demand.new(PAGES.len()) })
+        scanned: os.Global.new(Scanned { tree: SpaceTree { root_path: "", nodes: [] } })
+        wake, waker
+        cancel: os.Flag.new(), never: os.Flag.new()
+        sense_lock: os.RwLock.new(), bin: os.RwLock.new()
+        volumes: storage.volumes.Cache.new()
+        health: storage.disks.Telemetry.new(wake)
+    }
+}
+
+/// Brings the UI's copy up to date. Called every frame: it copies only what changed, and between two changes
+/// of the volumes and disks themselves only the live numbers, in place.
+pub fn StorHub.sync(h: StorHub, mut v: StorView) needs { os.Host } {
+    with(h) { mut s =>
+        if v.gens[0] != s.gens[0] {
+            if v.gens[0] < s.facts { v.drives = s.drives.clone() } else { v.drives.follow(s.drives) }
+        }
+        if v.gens[1] != s.gens[1] { v.space = s.space.clone() }
+        if v.gens[2] != s.gens[2] { v.cleanup = s.cleanup.clone() }
+        v.gens = s.gens
+    }
+}
+
+/// A copy of everything, for the AI tools.
+pub fn StorHub.view(h: StorHub) -> StorView needs { os.Host } {
+    with(h) { mut s => StorView { drives: s.drives.clone(), space: s.space.clone(), cleanup: s.cleanup.clone(), gens: s.gens } }
+}
+
+/// Takes over the live numbers of `new`, which has the same volumes and disks.
+priv fn Drives.follow(mut d: Drives, new: Drives) {
+    for i in 0..d.volumes.len() {
+        let v = new.volumes[i]
+        d.volumes[i].total = v.total
+        d.volumes[i].free = v.free
+        d.volumes[i].read_ps = v.read_ps
+        d.volumes[i].write_ps = v.write_ps
+        d.volumes[i].active = v.active
+    }
+    for i in 0..d.disks.len() {
+        let x = new.disks[i]
+        d.disks[i].active = x.active
+        d.disks[i].read_ps = x.read_ps
+        d.disks[i].write_ps = x.write_ps
+        d.disks[i].queue = x.queue
+        d.disks[i].latency_ms = x.latency_ms
+        copy_hist(mut d.disks[i].active_hist, x.active_hist)
+        copy_hist(mut d.disks[i].read_hist, x.read_hist)
+        copy_hist(mut d.disks[i].write_hist, x.write_hist)
+    }
+    copy_hist(mut d.read_hist, new.read_hist)
+    copy_hist(mut d.write_hist, new.write_hist)
+    d.updated = new.updated
+    d.disks_updated = new.disks_updated
+    d.rates_updated = new.rates_updated
+}
+
+priv fn copy_hist(mut to: Vec<f32>, from: Vec<f32>) {
+    to.clear()
+    to.append_copy(from)
+}
+
+/// Messages produced by background actions since the last call.
+pub fn StorHub.take_notices(h: StorHub) -> Vec<Notice> needs { os.Host } { with(h) { mut s => std.mem.take(mut s.notices) } }
+
+/// Call every frame: the page while the Storage tab is on screen, None otherwise, and whether the window has
+/// the focus.
+pub fn StorHub.set_visible(h: StorHub, page: Option<Page>, focused: bool) needs { os.Host } {
+    let (changed, scan, read) = with(h) { mut s =>
+        let changed = s.shown != page
+        s.shown = page
+        let refocused = focused && !s.focused
+        s.focused = focused
+        if page == .Some(.Cleanup) {
+            // Storage Sense is read whenever the page is shown anew, and again when the user comes back to the
+            // window (perhaps from Storage Sense's page in Settings, which this page links to).
+            let read = refocused || !s.sense_read
+            s.sense_read = true
+            (changed, !s.cleanup_scanned, read)
+        } else {
+            // Read again when the page is shown again: the user may change Storage Sense in Settings meanwhile.
+            s.sense_read = false
+            (changed, false, false)
+        }
+    }
+    if changed { if page is .Some(_) { ensure_worker(h) } else { h.wake.set() } }
+    if scan { h.scan_cleanup() }
+    if read { start(h, "sense", .ReadSense) }
+}
+
+/// An AI app asked for this page's data: keep it fresh for `secs`, whatever is on screen.
+pub fn StorHub.want(h: StorHub, page: Page, secs: f64) needs { os.Host } {
+    let now = os.now()
+    with(h) { mut s => s.wanted.want(page.index(), secs, now) }
+    ensure_worker(h)
+}
+
+/// Starts the worker, or has the running one look at what is asked of it now.
+priv fn ensure_worker(h: StorHub) needs { os.Host } {
+    let first = with(h) { mut s =>
+        let first = !s.worker_started
+        s.worker_started = true
+        first
+    }
+    if first { start(h, "storage", .Watch) } else { h.wake.set() }
+}
+
+/// Re-read physical disks (model, partitions, health) now.
+pub fn StorHub.refresh_disks(h: StorHub) needs { os.Host } {
+    with(h) { mut s => s.disks_now = true }
+    h.wake.set()
+}
+
+// ------------------------------------------------------------------ Storage Sense
+
+/// Reads Storage Sense and shows it. The caller holds `sense_lock`.
+priv fn read_sense(h: StorHub) -> StorageSense needs { os.Host } {
+    let generation = with(h) { mut s => s.sense_gen }
+    let now = storage.sense.read()
+    with(h) { mut s =>
+        // While a change is pending, its own write reads the settings back (and they stay the base its edit was
+        // made on).
+        if s.sense_gen == generation && s.sense_done == generation {
+            s.sense_base = .Some(now.clone())
+            s.cleanup.sense = now.clone()
+            s.cleanup.sense_loaded = true
+            cleanup_changed(mut s)
+        }
+    }
+    now
+}
+
+/// Change Storage Sense settings (writes the user's Storage Sense configuration). `new` is the settings shown
+/// with the user's edit; only the settings that differ from the last read are written, so changes made in
+/// Windows Settings since then are kept.
+pub fn StorHub.set_sense(h: StorHub, new: StorageSense) needs { os.Host } {
+    let generation = with(h) { mut s =>
+        s.sense_gen += 1
+        // Show the change at once; the read-back confirms (or corrects) it.
+        s.cleanup.sense = new.clone()
+        cleanup_changed(mut s)
+        s.sense_gen
+    }
+    h.waker.wake()
+    start(h, "sense", .WriteSense(new.clone(), generation))
+}
+
+priv fn write_sense(h: StorHub, new: StorageSense, generation: u64) needs { os.Host } {
+    h.sense_lock.write()
+    defer h.sense_lock.end_write()
+    // `new` holds every edit made since the base was read (a superseded write doesn't move the base).
+    let (current, base) = with(h) { mut s => (s.sense_gen == generation, s.sense_base.clone()) }
+    if !current { return } // A newer change is queued behind us and carries the user's latest intent.
+    let res: Result<(), str> = if base is .Some(b) { storage.sense.write(b, new) } else { .Err("Storage Sense settings are still being read; try again in a moment.") }
+    let now = storage.sense.read()
+    with(h) { mut s =>
+        let current = s.sense_gen == generation
+        // A write that reached the registry moves the base even when a newer edit superseded it: the next write
+        // is diffed against what is really stored (else undoing this edit is lost).
+        if current || res is .Ok(_) { s.sense_base = .Some(now.clone()) }
+        if current {
+            s.cleanup.sense = now.clone()
+            s.cleanup.sense_loaded = true
+            cleanup_changed(mut s)
+        }
+        s.sense_done = std.num.max(s.sense_done, generation)
+    }
+    if res is .Err(e) { notify(h, e, true) } else { h.waker.wake() }
+}
+
+/// Storage Sense as Windows has it now. Blocks while it is read.
+pub fn StorHub.sense_now(h: StorHub) -> StorageSense needs { os.Host } {
+    h.sense_lock.write()
+    defer h.sense_lock.end_write()
+    read_sense(h)
+}
+
+/// Changes Storage Sense and waits for it: `edit` changes the settings as they are now. Returns them as
+/// Windows has them afterwards.
+pub fn StorHub.change_sense(h: StorHub, edit: (mut StorageSense) -> ()) -> Result<StorageSense, str> needs { os.Host } {
+    h.sense_lock.write()
+    defer h.sense_lock.end_write()
+    let base = storage.sense.read()
+    let new = base.clone()
+    edit(mut new)
+    let res = storage.sense.write(base, new)
+    let now = read_sense(h)
+    h.waker.wake()
+    if res is .Err(e) { .Err(e.clone()) } else { .Ok(now) }
+}
+
+// ------------------------------------------------------------------ drive actions
+
+/// Renames a drive and waits for it.
+pub fn StorHub.rename_now(h: StorHub, root: str, label: str) -> Result<(), str> needs { os.Host } {
+    let res = storage.actions.set_label(root, label)
+    volume_changed(h, root, true)
+    res
+}
+
+/// Ejects a drive and waits for it.
+pub fn StorHub.eject_now(h: StorHub, letter: u8) -> Result<(), str> needs { os.Host } {
+    let res = storage.actions.eject(letter)
+    volume_changed(h, "${letter_text(letter)}:\\", false)
+    res
+}
+
+pub fn StorHub.set_label(h: StorHub, root: str, label: str) needs { os.Host } { start(h, "label", .Label(root.clone(), label.clone())) }
+
+pub fn StorHub.eject(h: StorHub, letter: u8) needs { os.Host } { start(h, "eject", .Eject(letter)) }
+
+/// Open Windows' own Format dialog for a drive (refused for the system drive).
+pub fn StorHub.format_dialog(h: StorHub, hwnd: u64, letter: u8) needs { os.Host } { start(h, "format", .Format(hwnd, letter)) }
+
+/// A volume's label, file system or media may have changed: re-read its facts and list volumes now, and the
+/// disks too if `disks`.
+priv fn volume_changed(h: StorHub, root: str, disks: bool) needs { os.Host } {
+    h.volumes.invalidate(root)
+    with(h) { mut s =>
+        s.vols_now = true
+        if disks { s.disks_now = true }
+    }
+    h.wake.set()
+}

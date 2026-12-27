@@ -1,0 +1,44 @@
+/// Text on the clipboard, the way arboard (egui's clipboard) does it.
+namespace gui.platform
+
+priv const CF_UNICODETEXT: u32 = 13
+
+/// Another program may have the clipboard open for a moment: six tries, 5 ms apart.
+priv fn open_clipboard() -> bool needs { os.Host } {
+    for n in 0..6u64 {
+        if n > 0 { os.sleep_ms(5) }
+        if os.User.open_clipboard(0) != 0 { return true }
+    }
+    false
+}
+
+/// The text on the clipboard with plain line ends, as egui pastes it. `.None` if there isn't any.
+pub fn clipboard_text() -> Option<str> needs { os.Host } {
+    if !open_clipboard() { return .None }
+    defer { let _ = os.User.close_clipboard() }
+    if os.User.has_clipboard(CF_UNICODETEXT) == 0 { return .None }
+    let mem = os.User.get_clipboard(CF_UNICODETEXT)
+    if mem == 0 { return .None }
+    let at = os.User.global_lock(mem)
+    if at == 0 { return .None }
+    let s = os.wide_n_at(at, os.User.global_size(mem).to_u64() / 2).replace("\r\n", "\n")
+    let _ = os.User.global_unlock(mem)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Puts `s` on the clipboard. False if Windows wouldn't have it.
+pub fn set_clipboard_text(s: str) -> bool needs { os.Host } {
+    if !open_clipboard() { return false }
+    defer { let _ = os.User.close_clipboard() }
+    let units = os.wide(s)
+    // GMEM_MOVEABLE: the clipboard owns it afterwards.
+    let mem = os.User.global_alloc(2, std.ffi.CSize.from_u64(units.len() * 2))
+    if mem == 0 { return false }
+    let at = os.User.global_lock(mem)
+    let _ = os.Kernel.copy_in_wide(os.ptr(at), units, std.ffi.CSize.from_u64(units.len() * 2))
+    let _ = os.User.global_unlock(mem)
+    let _ = os.User.empty_clipboard()
+    if os.User.set_clipboard(CF_UNICODETEXT, mem) != 0 { return true }
+    let _ = os.User.global_free(mem)
+    false
+}

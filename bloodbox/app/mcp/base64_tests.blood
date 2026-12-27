@@ -1,0 +1,21 @@
+/// Port of the tests in src/mcp/base64.rs.
+namespace mcp.base64
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(s)
+    v
+}
+
+test "known values and round trips" {
+    let known: Vec<(str, str)> = [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+    for (plain, coded) in known {
+        assert encode(plain) == coded
+        assert decode(coded) == .Some(bytes_of(plain))
+        assert decode(util.trim_end_matches(coded, "=")) == .Some(bytes_of(plain))
+    }
+    assert decode("-_8") == decode("+/8=")
+    assert decode("a") is .None && decode("ab*d") is .None && decode("é") is .None
+    let all: Vec<u8> = [i.to_u8() for i in 0..256u64]
+    assert decode(encode(all)) == .Some(all.clone())
+}

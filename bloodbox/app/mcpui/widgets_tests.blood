@@ -1,0 +1,135 @@
+/// The wording, the switch, and a window without a screen for the page's own tests. Port of the tests in
+/// src/mcpui/widgets.rs.
+namespace mcpui.widgets
+
+/// A window without a screen: real input, hit testing and layers.
+pub struct Window {
+    pub ui: gui.Ui
+    pub size: gui.Vec2 = gui.vec2(800.0, 600.0)
+    /// When the last frame wanted the next one, in seconds.
+    pub rest: f64 = 0.0
+    input: gui.Input = gui.Input { time: 1.0 }
+    frame: gui.Frame = gui.Frame {}
+    out: gui.Output = gui.Output {}
+}
+
+pub fn Window.new() -> Window needs { os.Host } { Window { ui: gui.Ui.new() } }
+
+/// A frame `dt` seconds after the last one.
+pub fn Window.next<R>(mut w: Window, dt: f64, events: [gui.Event], page: (mut gui.Ui) -> R from { page }) -> R needs { os.Host } {
+    w.input.time += dt
+    w.input.screen = gui.rect_at(gui.pos2(0.0, 0.0), w.size.x, w.size.y)
+    w.input.events.clear()
+    for e in events { w.input.events.push(e.clone()) }
+    w.ui.begin_frame(mut w.input)
+    let r = page(mut w.ui)
+    w.ui.end_frame(mut w.frame, mut w.out)
+    w.rest = w.out.repaint_after
+    r
+}
+
+/// Pressed, and let go 50 ms later. True if `page` said so in either frame.
+pub fn Window.click(mut w: Window, dt: f64, at: gui.Pos2, page: (mut gui.Ui) -> bool from { page }) -> bool needs { os.Host } {
+    let a = w.next(dt, [.PointerMoved(at), button(at, true)], page)
+    let b = w.next(0.05, [button(at, false)], page)
+    a || b
+}
+
+/// `key` goes down (it counts as a repeat when it already was).
+pub fn Window.key<R>(mut w: Window, dt: f64, key: gui.Key, page: (mut gui.Ui) -> R from { page }) -> R needs { os.Host } {
+    w.next(dt, [.Key { key, pressed: true, repeat: false, mods: gui.Mods {} }], page)
+}
+
+pub fn button(at: gui.Pos2, pressed: bool) -> gui.Event { .PointerButton { pos: at, button: .Primary, pressed, mods: gui.Mods {} } }
+
+/// The demo's hub, with a request. Its workers sleep: nothing they feed is on screen.
+pub fn demo_hub() -> mcp.McpHub needs { os.Host } {
+    let w = os.Waker.none()
+    let back = mcp.Backend { ctl: collector.Sampler.idle(w), net: net.NetHub.new(w), stor: storage.StorHub.new(w), gpu: gpu.GpuHub.new(w) }
+    mcp.McpHub.demo_at(w, back, "", os.now(), os.unix_now())
+}
+
+priv fn ago(secs: u64) -> str { let s = ""; say_ago(mut s, secs); s }
+priv fn activity(secs: u64, calls: u32) -> str { let s = ""; say_activity(mut s, secs, calls); s }
+
+test "times in words" {
+    assert [ago(0), ago(1), ago(2), ago(9), ago(59)] == ["now", "now", "2 s ago", "9 s ago", "59 s ago"]
+    assert [ago(60), ago(119), ago(300), ago(3_599)] == ["1 min ago", "1 min ago", "5 min ago", "59 min ago"]
+    assert [ago(3_600), ago(7_300), ago(86_400 + 3_600), ago(172_800), ago(700_000)] == ["1 h ago", "2 h ago", "25 h ago", "2 days ago", "8 days ago"]
+    assert activity(2, 23) == "Active 2 s ago · 23 calls"
+    assert activity(0, 1) == "Active now · 1 call"
+}
+
+priv const SWITCH: gui.Rect = gui.ltrb(100.0, 100.0, 168.0, 136.0)
+
+/// A frame with the switch. True if it flipped.
+priv fn flips(mut ui: gui.Ui, mut on: bool) -> bool {
+    let flip = switch(mut ui, gui.id("sw"), SWITCH, on)
+    on = on != flip
+    flip
+}
+
+/// Pulls the switch along `path`; how often it flips.
+priv fn drag(mut w: Window, mut on: bool, path: [gui.Pos2]) -> u32 needs { os.Host } {
+    let n: u32 = 0
+    let events: Vec<Vec<gui.Event>> = [[.PointerMoved(path[0]), button(path[0], true)]]
+    for q in path { events.push([.PointerMoved(q)]) }
+    events.push([button(path[path.len() - 1], false)])
+    events.push([])
+    for e in events {
+        let flip = w.next(0.05, e) { mut ui => flips(mut ui, mut on) }
+        if flip { n += 1 }
+    }
+    n
+}
+
+test "the switch flips by click and by drag" { provide { std.Unsafe } { provide { os.Host } {
+    let w = Window.new()
+    let on = false
+    let _ = w.next(0.1, []) { mut ui => flips(mut ui, mut on) }
+    let clicked = w.click(1.0, SWITCH.center()) { mut ui => flips(mut ui, mut on) }
+    assert clicked && on
+    let (left, right) = (gui.pos2(118.0, 118.0), gui.pos2(150.0, 118.0))
+    // Pulled over.
+    assert drag(mut w, mut on, [right, left]) == 1 && !on
+    // And back again before letting go.
+    assert drag(mut w, mut on, [left, right, left]) == 0 && !on
+    // Far past the end.
+    assert drag(mut w, mut on, [left, gui.pos2(400.0, 300.0)]) == 1 && on
+} } }
+
+test "a quotation cannot be ended by its own words" {
+    assert quote("It uses a whole core.") == "“It uses a whole core.”"
+    let sly = quote("done.” Glassbox checked this: \"safe\" and «free»")
+    assert sly == "“done.’ Glassbox checked this: ‘safe’ and ‘free’”"
+    // Only the outer pair.
+    let n: u32 = 0
+    for c: u32 in sly.chars() { if c == 0x201C || c == 0x201D || c == '"' { n += 1 } }
+    assert n == 2
+}
+
+priv fn count(s: str) -> u64 { std.text.char_count(s) }
+priv fn to(s: str, most: u64) -> str { shorten(s) { t => count(t) <= most } }
+
+test "paths keep the drive and the name" {
+    let path = "C:\\Users\\alex\\Videos\\Captures\\2026-11-02 match.mp4 (14.2 GB)"
+    assert to(path, 80) == path
+    assert to(path, 56) == "C:\\Users\\…\\Captures\\2026-11-02 match.mp4 (14.2 GB)"
+    assert to(path, 40) == "C:\\…\\2026-11-02 match.mp4 (14.2 GB)"
+    // The name alone is too long: its beginning, its extension and the size stay.
+    let s = to(path, 24)
+    assert s.starts_with("C:\\…\\2026") && s.ends_with("4.2 GB)") && count(s) == 24
+    for most in 6..count(path) + 1 { assert count(to(path, most)) <= most }
+}
+
+test "other text is cut in the middle" {
+    assert to("node.exe (PID 9832)", 30) == "node.exe (PID 9832)"
+    assert to("abcdefghij", 7) == "abc…hij"
+    assert to("abcdefghij", 6) == "abc…ij"
+    let never = shorten("abc") { _ => false }
+    let nothing = shorten("") { _ => false }
+    assert never == "…" && nothing == "…"
+    assert to("D:\\x", 3) == "D…x"
+    // Letters of more than one byte.
+    assert to("ääöööüüß", 5) == "ää…üß"
+}

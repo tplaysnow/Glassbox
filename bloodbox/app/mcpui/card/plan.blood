@@ -1,0 +1,260 @@
+/// What is on the request card: a request laid out for the card's width and the window's height, and painted.
+namespace mcpui.card
+
+priv const TEXT_X: f32 = PAD + TILE + 14.0
+priv const ITEM: f32 = 24.0
+priv const BUTTON_H: f32 = 36.0
+priv const WANTS: str = " wants to"
+
+/// A request, with the texts its card needs, so that they aren't made in every frame.
+struct Asked {
+    r: mcp.Request
+    /// "Claude Code wants to", whole.
+    who: str
+    /// The same as it fits, for this much room (and points per pixel), and whether the name had to be cut.
+    line: gui.Job = gui.Job {}
+    line_for: Option<(f32, f32)> = .None
+    cut: bool = false
+    /// "1 of 3", and the 3.
+    of: str = ""
+    n: u64 = 0
+    /// The reason as a quotation, what it costs, and what "Always allow" means.
+    quoted: str = ""
+    cost: str = ""
+    note: str
+    /// The things it is about as they fit, for this much room. "" is one nobody has seen yet.
+    lines: Vec<str> = []
+    lines_for: Option<(f32, f32)> = .None
+}
+
+fn Asked.of(r: mcp.Request, name: str) -> Asked {
+    Asked {
+        r: r.clone(), who: "${r.client}$WANTS"
+        quoted: if r.reason is .Some(s) { mcpui.widgets.quote(s) } else { "" }
+        cost: match r.cost { .Free => "", .Care(what) => what.clone(), .Permanent(what) => "This can’t be undone. $what" }
+        note: "Always allow lasts until you close $name."
+    }
+}
+
+/// All positions are from the card's top left.
+@derive(Copy)
+struct Plan {
+    who: gui.Galley
+    program: Option<gui.Galley>
+    /// Width of the "1 of 3", or 0 without one.
+    of_w: f32
+    title: gui.Galley
+    detail: Option<gui.Galley>
+    title_y: f32
+    detail_y: f32
+    /// The list of things it would touch.
+    items: Option<gui.Rect> = .None
+    words: Option<(gui.Rect, gui.Galley)> = .None
+    /// Where it stands, its text, its colour, and that colour for text.
+    cost: Option<(gui.Rect, gui.Galley, gui.Color, gui.Color)> = .None
+    /// The first `count` of them, for `answers`.
+    buttons: [gui.Rect; 3] = [gui.ZERO_RECT; 3]
+    count: u64 = 0
+    note_y: Option<f32> = .None
+    h: f32 = 0.0
+}
+
+/// What the buttons mean, from the left.
+priv fn answers(always: bool) -> [mcp.Answer; 3] { if always { [.Deny, .Always, .Allow] } else { [.Deny, .Allow, .Allow] } }
+
+/// "Claude Code wants to": the name is the app's own, so it gives way when it is too long; the rest stays.
+fn Asked.who_line(mut s: Asked, mut ui: gui.Ui, room: f32) -> gui.Galley {
+    if s.line_for != .Some((room, ui.ppp)) {
+        s.line_for = .Some((room, ui.ppp))
+        let tail_w = mcpui.widgets.width(mut ui, WANTS, gui.font(12.5))
+        let name = glass.elided(mut ui, s.r.client, std.f32.max(room - tail_w, 40.0), gui.font_sb(12.5), glass.TEXT)
+        s.cut = name.elided
+        s.line = gui.Job {}
+        // Of a name that was cut, the letters that were kept and the "…" show.
+        s.line.append(if name.elided { "${first_chars(s.r.client, ui.fonts.chars(name).saturating_sub(1))}…" } else { s.r.client.clone() }, gui.font_sb(12.5), glass.white(238))
+        s.line.append(WANTS, gui.font(12.5), glass.text2())
+    }
+    ui.layout(s.line)
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        out.push(std.text.from_scalar(c))
+        left -= 1
+    }
+    out
+}
+
+/// A block as wide as the card's inside.
+priv fn block(w: f32, y: f32, h: f32) -> gui.Rect { gui.rect_at(gui.pos2(PAD, y), w - 2.0 * PAD, h) }
+
+/// What gives way first in a low window: rows of the list (it scrolls), then lines of the reason and of the detail (there
+/// in full on hover). The title and the cost always stay.
+priv const TRIES: [(f32, u64, u64); 7] = [(4.5, 6, 3), (3.5, 6, 3), (2.5, 6, 3), (2.5, 4, 3), (2.5, 3, 2), (1.5, 3, 2), (1.5, 2, 1)]
+
+/// The request on a card `w` wide and, if that is possible, not higher than `most`. `of`: how many wait, if it says so.
+fn Plan.new(mut ui: gui.Ui, mut s: Asked, w: f32, most: f32, of: Option<u64>) -> Plan {
+    let plan = Plan.with(mut ui, mut s, w, of, TRIES[0])
+    for i in 1..TRIES.len() {
+        if plan.h <= most { break }
+        plan = Plan.with(mut ui, mut s, w, of, TRIES[i])
+    }
+    plan
+}
+
+fn Plan.with(mut ui: gui.Ui, mut s: Asked, w: f32, of: Option<u64>, room: (f32, u64, u64)) -> Plan {
+    let (list, reason_rows, detail_rows) = room
+    if of is .Some(n) && n != s.n {
+        s.n = n
+        s.of = "1 of $n"
+    }
+    let of_w: f32 = if of is .Some(_) { mcpui.widgets.quiet_chip_w(mut ui, s.of) } else { 0.0 }
+    let text_w = w - TEXT_X - PAD
+    let line_w = text_w - (if of is .Some(_) { of_w + 10.0 } else { 0.0 })
+    let program: Option<gui.Galley> = if s.r.program is .Some(p) { .Some(glass.elided(mut ui, p, 150.0, gui.font(12.0), glass.text3())) } else { .None }
+    if program is .Some(g) { line_w -= g.size().x + 8.0 }
+    let who = s.who_line(mut ui, line_w)
+    // A long title gets smaller type and a third line rather than losing its end.
+    let title = glass.wrapped(mut ui, s.r.title, text_w, gui.font_sb(20.0), glass.TEXT, 2)
+    if title.elided { title = glass.wrapped(mut ui, s.r.title, text_w, gui.font_sb(16.5), glass.TEXT, 3) }
+    let detail: Option<gui.Galley> = if s.r.detail.is_empty() { .None } else { .Some(glass.wrapped(mut ui, s.r.detail, text_w, gui.font(12.5), glass.text2(), detail_rows)) }
+
+    let y = 20.0 + who.size().y + 1.0
+    let p = Plan { who, program, of_w, title, detail, title_y: y, detail_y: y + title.size().y + 2.0 }
+    y += title.size().y
+    if detail is .Some(g) { y = p.detail_y + g.size().y }
+    y = std.f32.max(y, 20.0 + TILE)
+
+    if s.r.items.len() > 0 {
+        let b = block(w, y + 14.0, std.f32.min(s.r.items.len().to_f32(), list) * ITEM + 10.0)
+        y = b.bottom()
+        p.items = .Some(b)
+    }
+    if s.r.reason is .Some(_) {
+        // An AI app's reason, in a voice of its own.
+        let g = glass.wrapped(mut ui, s.quoted, w - 2.0 * PAD - 30.0, gui.font(13.0), gui.rgb(222, 214, 240), reason_rows)
+        let b = block(w, y + 14.0, g.size().y + 16.0)
+        y = b.bottom()
+        p.words = .Some((b, g))
+    }
+    if !(s.r.cost is .Free) {
+        let (color, light) = if s.r.cost is .Permanent(_) { (glass.RED, mcpui.widgets.BAD_TEXT) } else { (glass.ORANGE, mcpui.widgets.CARE_TEXT) }
+        let g = glass.wrapped(mut ui, s.cost, w - 2.0 * PAD - 52.0, gui.font_sb(12.5), light, 3)
+        let b = block(w, y + (if p.words is .Some(_) { 10.0 } else { 14.0 }), g.size().y + 16.0)
+        y = b.bottom()
+        p.cost = .Some((b, g, color, light))
+    }
+
+    y += 18.0
+    p.count = if s.r.always { 3 } else { 2 }
+    let gap: f32 = 10.0
+    let bw = (w - 2.0 * PAD - gap * (p.count - 1).to_f32()) / p.count.to_f32()
+    for i in 0..p.count { p.buttons[i] = gui.rect_at(gui.pos2(PAD + i.to_f32() * (bw + gap), y), bw, BUTTON_H) }
+    y += BUTTON_H
+    if s.r.always { p.note_y = .Some(y + 9.0) }
+    p.h = std.f32.round(if s.r.always { y + 9.0 + 15.0 + 14.0 } else { y + PAD })
+    p
+}
+
+/// Paints the request on the card at `card`, and returns the answer if a button was clicked. `lit`: 0 = the buttons are
+/// dimmed, 1 = they are ready.
+fn Plan.paint(p: Plan, mut ui: gui.Ui, card: gui.Rect, mut s: Asked, lit: f32, live: bool, mut guard: Guard) -> Option<mcp.Answer> {
+    let o = card.min
+    let id = gui.id("ai-ask").with_n(s.r.id)
+    mcpui.widgets.sparkle_tile(mut ui, gui.rect_at(gui.pos2(PAD, 21.0), TILE, TILE).translate(o.x, o.y))
+
+    let line_y = o.y + 20.0 + p.who.size().y / 2.0
+    let wr = mcpui.widgets.put(mut ui, o.x + TEXT_X, line_y, p.who)
+    mcpui.widgets.full_on_hover(mut ui, wr, id.with("who"), gui.Galley { elided: s.cut, ..p.who }, s.who)
+    if p.program is .Some(g) {
+        let pr = mcpui.widgets.put(mut ui, wr.right() + 8.0, line_y + 0.5, g)
+        if s.r.program is .Some(name) { mcpui.widgets.full_on_hover(mut ui, pr, id.with("program"), g, name) }
+    }
+    if p.of_w > 0.0 { let _ = mcpui.widgets.quiet_chip(mut ui, gui.pos2(card.right() - PAD + 4.0 - p.of_w, line_y), s.of) }
+    let tr = gui.rect_at(gui.pos2(TEXT_X - 0.5 + o.x, p.title_y + o.y), p.title.size().x, p.title.size().y)
+    ui.galley(tr.min, p.title)
+    mcpui.widgets.full_on_hover(mut ui, tr, id.with("title"), p.title, s.r.title)
+    if p.detail is .Some(g) {
+        let dr = gui.rect_at(gui.pos2(TEXT_X + o.x, p.detail_y + o.y), g.size().x, g.size().y)
+        ui.galley(dr.min, g)
+        mcpui.widgets.full_on_hover(mut ui, dr, id.with("detail"), g, s.r.detail)
+    }
+    if p.items is .Some(b) { items(mut ui, b.translate(o.x, o.y), id.with("items"), mut s) }
+    if p.words is .Some((at, g)) {
+        let b = at.translate(o.x, o.y)
+        glass.gradient_rrect(mut ui, b, 12.0, glass.rgba(ACCENT, 30), glass.rgba(ACCENT, 16))
+        glass.rim_tinted(mut ui, b, 12.0, 0.28, .Some((ACCENT, 0.5)))
+        ui.rect(gui.rect(b.min.add(8.0, 8.0), gui.pos2(b.left() + 11.0, b.bottom() - 8.0)), 1.5, glass.rgba(glass.lerp_color(ACCENT, gui.WHITE, 0.25), 235))
+        ui.galley(b.min.add(20.0, 8.0), g)
+        mcpui.widgets.full_on_hover(mut ui, b, id.with("reason"), g, s.quoted)
+    }
+    if p.cost is .Some((at, g, color, light)) {
+        let b = at.translate(o.x, o.y)
+        glass.gradient_rrect(mut ui, b, 12.0, glass.rgba(color, 40), glass.rgba(color, 24))
+        glass.rim_tinted(mut ui, b, 12.0, 0.45, .Some((color, 0.6)))
+        mcpui.widgets.warning(mut ui, gui.pos2(b.left() + 20.0, b.center().y - 0.5), 7.5, light)
+        ui.galley(gui.pos2(b.left() + 38.0, b.center().y - g.size().y / 2.0), g)
+    }
+    if p.note_y is .Some(y) { let _ = ui.text(gui.pos2(card.center().x, o.y + y), .CenterTop, s.note, gui.font(11.5), mcpui.widgets.small_print()) }
+
+    // A disabled button doesn't take the press at all: the card itself gets it, and the release later can't become a
+    // click on the button.
+    let alpha = ui.fade * (0.40 + 0.60 * lit)
+    ui.begin_region(card)
+    if !live || !guard.reacts(s.r.id) { ui.disable() }
+    ui.set_opacity(alpha)
+    let answer: Option<mcp.Answer> = .None
+    let meant = answers(s.r.always)
+    for i in 0..p.count {
+        let (label, tone, strong): (str, glass.Tone, bool) = match meant[i] {
+            .Deny => ("Don’t allow", .Glass, false)
+            .Always => ("Always allow", .Glass, false)
+            .Allow => ("Allow", if s.r.cost is .Permanent(_) { .Danger } else { .Accent }, true)
+        }
+        let resp = glass.pill_button(mut ui, id.with(label), p.buttons[i].translate(o.x, o.y), label, tone, strong)
+        if live && clicked(resp) && guard.takes(s.r.id) { answer = .Some(meant[i]) }
+    }
+    let _ = ui.end_region()
+    answer
+}
+
+/// A single click with the pointer. Not Space or Enter on a button that got the focus somehow.
+priv fn clicked(r: gui.Response) -> bool { r.clicked_by_mouse && !r.double_clicked && !r.triple_clicked }
+
+/// The things a request is about: a small list that scrolls, each line cut in the middle and whole on hover.
+priv fn items(mut ui: gui.Ui, r: gui.Rect, id: gui.Id, mut s: Asked) {
+    ui.rect(r, 12.0, gui.black(58))
+    glass.rim(mut ui, r, 12.0, 0.30)
+    let inner = gui.rect(r.min.add(0.0, 1.0), r.max.add(0.0, -1.0))
+    ui.begin_scope(inner)
+    ui.begin_scroll(id)
+    let (all, _) = ui.allocate(inner.width(), s.r.items.len().to_f32() * ITEM + 8.0, .Hover)
+    let x = all.left() + 26.0
+    let room = all.right() - 14.0 - x
+    if s.lines_for != .Some((room, ui.ppp)) {
+        s.lines_for = .Some((room, ui.ppp))
+        s.lines = ["" for _ in s.r.items]
+    }
+    for i in 0..s.r.items.len() {
+        let row = gui.rect_at(gui.pos2(all.left(), all.top() + 4.0 + i.to_f32() * ITEM), all.width(), ITEM)
+        if !ui.is_visible(row) { continue }
+        let fade = ui.fade
+        let part = mcpui.widgets.in_view(row, ui.clip)
+        let font = gui.font(12.5)
+        if s.lines[i].is_empty() { s.lines[i] = mcpui.widgets.shorten(s.r.items[i], { t => mcpui.widgets.width(mut ui, t, font) <= room }) }
+        let resp = ui.interact(row, id.with_n(i), .Hover)
+        ui.hover_text(resp, s.r.items[i])
+        ui.multiply_opacity(part)
+        if resp.hovered { ui.rect(row.shrink2(5.0, 1.0), 7.0, glass.white(13)) }
+        let y = row.center().y
+        ui.disc(gui.pos2(row.left() + 15.0, y), 2.0, glass.rgba(glass.lerp_color(ACCENT, gui.WHITE, 0.4), 200))
+        let g = ui.line_of(s.lines[i], font, glass.white(222))
+        let _ = mcpui.widgets.put(mut ui, x, y - 0.5, g)
+        ui.fade = fade
+    }
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}

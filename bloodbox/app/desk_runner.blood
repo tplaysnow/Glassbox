@@ -1,0 +1,126 @@
+/// The thread that starts threads for the window.
+///
+/// Blood doesn't let a layer's operation start a thread, whatever that thread does ("a dedicated thread cannot reach a
+/// layer with state"). So the operations of `desk` that may start one hand their call to this thread and wait until it
+/// is made: the same calls in the same order as if the window had made them. That takes some microseconds, on a click.
+namespace desk
+
+/// A call to make.
+priv enum Errand {
+    Nothing
+    ShowNet(Option<net.Page>)
+    ScanNet
+    ScanPorts(std.sys.Ipv4Addr)
+    Rename(str, Option<str>)
+    PublicIp
+    Wifi
+    ShowStor(Option<storage.Page>, bool)
+    Analyze(str)
+    /// Scan, node.
+    Recycle(u64, u32)
+    FindCleanup
+    Clean(str)
+    Sense(storage.StorageSense)
+    /// Root, new name.
+    Label(str, str)
+    Eject(u8)
+    /// Window, letter.
+    Format(u64, u8)
+    Open(str)
+    OpenFolder(str)
+    Reveal(str)
+    /// Window, path.
+    Properties(u64, str)
+    Optimize
+    DiskManagement
+    StorageSettings
+    LocationSettings
+    /// Window, first folder.
+    Pick(u64, Option<str>)
+}
+
+priv struct Desk {
+    errand: Errand = .Nothing
+    /// What the call answered (`Pick`).
+    said: bool = false
+    /// What the hubs were told last: telling them the same again changes nothing.
+    net: Option<net.Page> = .None
+    stor: Option<storage.Page> = .None
+    focused: bool = false
+}
+
+@derive(Copy)
+pub struct Runner { priv desk: os.Global, priv news: os.Signal, priv done: os.Signal, priv runs: bool = false }
+
+/// Everything the thread works with.
+@derive(Copy)
+priv struct Staff { runner: Runner, net: net.NetHub, stor: storage.StorHub, picker: storage.Picker }
+
+/// Call it before the layers are there.
+pub fn Runner.start(net: net.NetHub, stor: storage.StorHub, picker: storage.Picker) -> Runner needs { os.Host } {
+    let r = Runner { desk: os.Global.new<Desk>(Desk {}), news: os.Signal.new(), done: os.Signal.new() }
+    r.runs = os.launched(std.sys.Thread.spawn(Staff { runner: r, net, stor, picker }, os.small("${brand.ID}-desk")) { move s => serve(s) })
+    r
+}
+
+priv fn serve(s: Staff) needs { os.Host } {
+    while true {
+        s.runner.news.wait_forever()
+        let errand = s.runner.desk.with<Desk, Errand> { mut d => std.mem.replace(mut d.errand, .Nothing) }
+        let said = call(s, errand)
+        s.runner.desk.with<Desk, ()> { mut d => d.said = said }
+        s.runner.done.set()
+    }
+}
+
+priv fn call(s: Staff, e: Errand) -> bool needs { os.Host } {
+    match e {
+        .Nothing => {}
+        .ShowNet(page) => s.net.set_visible(page)
+        .ScanNet => s.net.scan()
+        .ScanPorts(ip) => s.net.scan_ports(ip)
+        .Rename(key, name) => s.net.rename(key, name)
+        .PublicIp => s.net.fetch_public_ip()
+        .Wifi => s.net.wifi_scan()
+        .ShowStor(page, focused) => s.stor.set_visible(page, focused)
+        .Analyze(root) => s.stor.analyze(root)
+        .Recycle(seen, id) => s.stor.recycle_node(seen, id)
+        .FindCleanup => s.stor.scan_cleanup()
+        .Clean(id) => s.stor.run_cleanup(id)
+        .Sense(new) => s.stor.set_sense(new)
+        .Label(root, label) => s.stor.set_label(root, label)
+        .Eject(letter) => s.stor.eject(letter)
+        .Format(hwnd, letter) => s.stor.format_dialog(hwnd, letter)
+        .Open(what) => if what.contains("://") { storage.actions.open_address(what) } else { storage.actions.open(what) }
+        .OpenFolder(path) => storage.actions.open(path)
+        .Reveal(path) => storage.actions.reveal(path)
+        .Properties(hwnd, path) => storage.actions.properties(hwnd, path)
+        .Optimize => storage.actions.optimize()
+        .DiskManagement => storage.actions.disk_management()
+        .StorageSettings => storage.actions.storage_settings()
+        .LocationSettings => storage.actions.open_address("ms-settings:privacy-location")
+        .Pick(hwnd, start) => return s.picker.open(hwnd, start)
+    }
+    true
+}
+
+/// Has the call made and returns its answer. For the window's thread only.
+fn Runner.run(r: Runner, e: Errand) -> bool needs { os.Host } {
+    if !r.runs { return false }
+    r.desk.with<Desk, ()> { mut d => d.errand = e.clone() }
+    r.news.set()
+    r.done.wait_forever()
+    r.desk.with<Desk, bool> { mut d => d.said }
+}
+
+/// Every frame: which page of the Network tab is on screen.
+fn Runner.show_net(r: Runner, page: Option<net.Page>) needs { os.Host } {
+    let news = r.desk.with<Desk, bool> { mut d => let news = d.net != page; d.net = page; news }
+    if news { let _ = r.run(.ShowNet(page)) }
+}
+
+/// Every frame: which page of the Storage tab is on screen, and whether the window has the focus.
+fn Runner.show_stor(r: Runner, page: Option<storage.Page>, focused: bool) needs { os.Host } {
+    let news = r.desk.with<Desk, bool> { mut d => let news = d.stor != page || d.focused != focused; d.stor = page; d.focused = focused; news }
+    if news { let _ = r.run(.ShowStor(page, focused)) }
+}

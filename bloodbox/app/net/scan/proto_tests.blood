@@ -1,0 +1,99 @@
+namespace net.scan.proto
+
+fn bytes(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s)) }
+
+test "dns round trip and garbage" {
+    let q = dns_query(7, ["_services._dns-sd._udp.local"])
+    assert q[0] == 0 && q[1] == 7
+    // Response: one PTR answer with a compressed pointer back to the question name.
+    let r = std.bytes.Bytes.from_vec(q.clone())
+    r.set(2, 0x84)
+    r.put_u16_be(6, 1)
+    r.push_bytes([0xC0, 12, 0, 12, 0, 1, 0, 0, 0, 10])
+    let rd = std.bytes.Bytes.new()
+    rd.push_byte(8)
+    rd.push_str("_airplay")
+    rd.push_byte(4)
+    rd.push_str("_tcp")
+    // ".local" of the question.
+    rd.push_bytes([0xC0, 12 + (1 + 9) + (1 + 7) + (1 + 4)])
+    r.push_u16_be(rd.len().to_u16())
+    r.push_bytes(rd)
+    let recs = dns_records(r) ?? []
+    assert recs.len() == 1
+    assert recs[0].data == RData.Ptr(["_airplay", "_tcp", "local"])
+    // Truncations and pointer loops never trap.
+    for n in 0..r.len() {
+        let _ = dns_records(r.view_range(0, n))
+        let _ = netbios_name(r.view_range(0, n))
+    }
+    let l = r.len()
+    r.set(l - 2, 0xC0)
+    r.set(l - 1, (l - 2).to_u8())
+    let looped = dns_records(r) ?? []
+    assert looped.len() == 1 && looped[0].data == RData.Other
+}
+
+test "a NetBIOS node status" {
+    let r = std.bytes.Bytes.new()
+    r.push_bytes([0, 1, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 32])
+    for _i in 0..32u64 { r.push_byte('A') }
+    r.push_bytes([0, 0, 0x21, 0, 1, 0, 0, 0, 0])
+    let names = std.bytes.Bytes.new()
+    names.push_byte(2)
+    names.push_bytes(b"WORKGROUP      \x00\x80\x00")
+    names.push_bytes(b"DESKTOP-ABC    \x00\x04\x00")
+    names.push_bytes([0, 0, 0, 0, 0, 0])
+    r.push_u16_be(names.len().to_u16())
+    r.push_bytes(names)
+    assert netbios_name(r) == .Some("DESKTOP-ABC")
+    assert netbios_query(0x4701).len() == 50
+}
+
+test "UPnP descriptions and addresses" {
+    let xml = r#"<?xml version="1.0"?><root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>Living Room &amp; Den</friendlyName><manufacturer>Sonos, Inc.</manufacturer><modelName>Sonos One</modelName><modelNumber>1.0</modelNumber><deviceList><device><friendlyName>inner</friendlyName></device></deviceList></device></root>"#
+    let u = upnp_info(xml) ?? net.UpnpInfo {}
+    assert u.friendly_name == .Some("Living Room & Den")
+    assert u.model == .Some("Sonos One")
+    assert parse_http_url("http://192.168.1.1:1900/x.xml") == .Some((std.sys.Ipv4Addr.from_octets([192, 168, 1, 1]), 1900, "/x.xml"))
+    assert parse_http_url("http://example.com/x.xml") is .None
+    assert dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n") == std.bytes.of_str("Wikipedia")
+}
+
+test "HTTP answers" {
+    assert http_body(bytes("HTTP/1.1 200 OK\r\nServer: x\r\n\r\nhello")) == .Some(std.bytes.of_str("hello"))
+    assert http_body(bytes("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")) == .Some(std.bytes.of_str("abc"))
+    assert http_body(bytes("HTTP/1.1 404 Not Found\r\n\r\nno")) is .None
+    assert http_body(bytes("HTTP/1.1 200 OK\r\nServer: x\r\n")) is .None
+}
+
+test "text as Rust reads it" {
+    assert trim("\u{a0} a b\u{3000}\n") == "a b" && trim(" \u{2003}") == "" && trim("") == ""
+    assert number("+42", 10, 65535) == .Some(42) && number("65536", 10, 65535) is .None && number("+", 10, 9) is .None
+    assert number("fF", 16, 255) == .Some(255) && number("100", 16, 255) is .None && number("12x", 10, 999) is .None
+    assert number("18446744073709551615", 10, std.u64.MAX) == .Some(std.u64.MAX) && number("18446744073709551616", 10, std.u64.MAX) is .None
+    assert xml_unescape("a &lt;b&gt; &#39;&#x27; &nope; & &amp;amp;") == "a <b> '' &nope; & &amp;"
+}
+
+/// A description of `n` bytes that says `s` again and again.
+fn repeated(open: str, s: str, n: u64) -> str {
+    let doc = open.clone()
+    while doc.len() < n { doc.push(s) }
+    doc
+}
+
+// The first took five seconds in a release build, and the whole scan waited for it.
+@timeout(ms: 5000)
+test "a hostile UPnP description is read at once" {
+    assert upnp_info(repeated("<device>", "<", 65_000)) is .None
+    assert upnp_info("${repeated("<device>", "<", 65_000)} ") is .None
+    assert upnp_info("${repeated("<device><modelName><modelNumber><roomName><friendlyName><manufacturer><deviceType>", "&", 65_000)}</") is .None
+}
+
+test "XML names and entities" {
+    assert xml_tag("<a<b:modelName x='1'>One</b:modelName>", "modelName") == .Some("One")
+    assert xml_tag("<modelName<x>One</x>", "modelName") is .None && xml_tag("<modelName/><modelName>Two</modelName>", "modelName") == .Some("Two")
+    assert xml_tag("<<modelName>Three</modelName>", "modelName") == .Some("Three") && xml_tag("<modelName", "modelName") is .None
+    // An entity is at most nine characters long.
+    assert xml_unescape("&#x0000041;&#x00000041;&") == "A&#x00000041;&"
+}

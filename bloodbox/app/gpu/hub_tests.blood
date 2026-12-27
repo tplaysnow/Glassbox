@@ -1,0 +1,117 @@
+namespace gpu
+
+/// The first `updated` other than `after` (within 10 s).
+priv fn next_update(h: GpuHub, after: Option<os.Instant>) -> Option<os.Instant> needs { os.Host } {
+    let start = os.now()
+    while start.elapsed() < 10.0 {
+        let u = h.view().updated
+        if u is .Some(_) && u != after { return u }
+        os.sleep_ms(5)
+    }
+    .None
+}
+
+/// Worker scheduling end to end: idles without a timeout, wakes on set_visible, freezes when paused.
+/// Reads the real GPUs.
+test "the hub wakes and idles" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = GpuHub.new(os.Waker.none())
+        os.sleep_ms(200)
+        assert h.view().updated is .None
+        h.set_visible(true, .None)
+        let first = next_update(h, .None)
+        let real = next_update(h, first)
+        let .Some(a) = first else { assert false; return }
+        let .Some(b) = real else { assert false; return }
+        // The real sample comes soon after the baseline.
+        assert b.since(a) < 0.9
+        h.set_visible(false, .None)
+        os.sleep_ms(1500)
+        let frozen = h.view().updated
+        os.sleep_ms(1500)
+        // Nothing is sampled while hidden.
+        assert h.view().updated == frozen
+        assert frozen >= real
+        // Paused: values freeze, on screen or not.
+        h.set_interval_ms(0)
+        h.set_visible(true, .None)
+        os.sleep_ms(600)
+        assert h.view().updated == frozen
+        // The UI's copy follows, and is left alone when nothing changed.
+        let v = GpuView {}
+        h.sync(mut v)
+        assert v.updated == frozen && v.gen == h.view().gen
+        v.run = 12345
+        h.sync(mut v)
+        assert v.run == 12345
+        h.set_visible(false, .None)
+
+        // Paused before anything was measured: the first values still come (a baseline, then a real sample),
+        // then nothing.
+        let p = GpuHub.new(os.Waker.none())
+        p.set_interval_ms(0)
+        p.set_visible(true, .None)
+        let start = next_update(p, .None)
+        let once = next_update(p, start)
+        assert start is .Some(_) && once is .Some(_)
+        os.sleep_ms(1300)
+        assert p.view().updated == once
+        p.set_visible(false, .None)
+    } }
+}
+
+/// An AI app's wish keeps the worker going while nothing is on screen, and it stops by itself.
+test "data an AI app asks for is kept fresh for a while" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = GpuHub.new(os.Waker.none())
+        h.want(.Overview, 0.8)
+        let first = next_update(h, .None)
+        let real = next_update(h, first)
+        assert first is .Some(_) && real is .Some(_)
+        os.sleep_ms(1500)
+        let last = h.view().updated
+        os.sleep_ms(1200)
+        assert h.view().updated == last
+    } }
+}
+
+/// Seconds of CPU this process has used (Windows counts it in steps of 1/64 s).
+priv fn cpu_secs() -> f64 needs { os.Host } {
+    let (created, exited, kernel, user) = (os.FileTime {}, os.FileTime {}, os.FileTime {}, os.FileTime {})
+    // The last handle value means this process (GetCurrentProcess).
+    let ok = os.Kernel.process_times(std.u64.MAX, mut created, mut exited, mut kernel, mut user)
+    assert ok != 0
+    (kernel.ticks() + user.ticks()).to_f64() / 1.0e7
+}
+
+/// The worker's CPU use while nothing is visible and while sampling, and how soon values come back.
+/// Read-only. Run it on its own: other tests at the same time would count too.
+@skip("takes 45 s and measures this PC's real GPUs")
+@timeout(ms: 90000)
+test "idle cost" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let h = GpuHub.new(os.Waker.none())
+        h.set_visible(true, .Some(.Overview))
+        os.sleep_ms(2000)
+        let modes: [(bool, Option<Page>, f64); 4] = [(false, .None, 0.0016), (true, .None, 0.005), (true, .Some(.Overview), 0.005), (false, .Some(.Processes), 0.005)]
+        for (card, page, most) in modes {
+            h.set_visible(card, page)
+            os.sleep_ms(500)
+            let c = cpu_secs()
+            os.sleep_ms(10000)
+            assert (cpu_secs() - c) / 10.0 <= most
+        }
+        assert h.view().procs_ready && !h.view().procs.is_empty()
+        // Hidden long enough for the worker to stop, then shown again: fresh values soon.
+        h.set_visible(false, .None)
+        os.sleep_ms(300)
+        let before = h.view().updated
+        let t = os.now()
+        h.set_visible(true, .None)
+        let base = next_update(h, before)
+        assert t.elapsed() < 0.1
+        let real = next_update(h, base)
+        assert real is .Some(_) && t.elapsed() < 0.45
+        h.set_visible(false, .None)
+    } }
+}

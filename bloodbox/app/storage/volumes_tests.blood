@@ -1,0 +1,129 @@
+/// Tests of `volumes.blood`.
+namespace storage.volumes
+
+/// Waits (up to 10 s) until no probe is running or queued.
+priv fn settle(c: Cache) needs { os.Host } {
+    let start = os.now()
+    while start.elapsed() < 10.0 {
+        if with(c, { mut s => s.batch is .None && !s.entries.any({ e => e.probing || e.queued }) }) { return }
+        os.sleep_ms(5)
+    }
+}
+
+priv fn facts_at(c: Cache, key: str) -> Option<os.Instant> needs { os.Host } {
+    with(c) { mut s =>
+        for e in s.entries { if e.key == key { return e.facts_at } }
+        .None
+    }
+}
+
+/// After a rename / format / eject the volume's facts are re-read on the next `refresh`, not up to 30 s later;
+/// a probe that was already running when that happened doesn't count as fresh. Only looks at the volume that
+/// holds Windows; the other two don't exist.
+test "invalidate forces fresh facts" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let c = Cache.new()
+        let l = Lister.new(c)
+        let system = l.system.clone()
+        assert is_guid(system)
+        let win = os.env("SystemDrive") ?? "C:"
+        let root = "$win\\"
+        let gone = "\\\\?\\Volume{00000000-0000-4000-8000-0000000000aa}\\"
+        l.found = [
+            Found { key: system.clone(), path: os.wide(system), letter: .Some(root.byte(0)), root: root.clone(), drive: DRIVE_FIXED }
+            Found { key: gone.clone(), path: os.wide(gone), letter: .None, root: gone.clone(), drive: DRIVE_FIXED }
+        ]
+        let _ = ask(mut l, true, os.now())
+        settle(c)
+        assert facts_at(c, system) is .Some(_)
+        let other = facts_at(c, gone)
+        assert other is .Some(_)
+
+        // Found by its root (drive letter), only that volume is invalidated.
+        c.invalidate(root)
+        assert facts_at(c, system) is .None
+        assert facts_at(c, gone) == other
+
+        // The next round reads its facts again.
+        let _ = ask(mut l, false, os.now())
+        settle(c)
+        assert facts_at(c, system) is .Some(_)
+        let _ = ask(mut l, false, os.now())
+        assert l.list.len() == 2
+        assert l.list[0].is_system && l.list[0].total > 0 && !l.list[0].fs.is_empty() && !l.list[0].disks.is_empty()
+        assert !l.list[1].is_system && l.list[1].total == 0
+        settle(c)
+
+        // Invalidated while a probe is in flight: that probe's result isn't taken as fresh.
+        with(c) { mut s => s.entries[0].want_facts = true }
+        let id = with(c) { mut s => s.entries[0].id }
+        let .Some(p) = with(c) { mut s => claim_id(mut s, id) } else { assert false; return }
+        c.invalidate(root)
+        probe(c, move p)
+        assert with(c) { mut s => s.entries[0].facts is .Some(_) && s.entries[0].facts_at is .None && !s.entries[0].recheck }
+
+        // A root that no longer resolves (an ejected drive) invalidates every volume.
+        let _ = ask(mut l, false, os.now())
+        settle(c)
+        c.invalidate("Q:\\glassbox-no-such-mount\\")
+        assert with(c) { mut s => !s.entries.any({ e => e.facts_at is .Some(_) }) }
+    } }
+}
+
+/// A round in which nothing changed says so.
+test "a quiet round changes nothing" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let c = Cache.new()
+        let l = Lister.new(c)
+        let gone = "\\\\?\\Volume{00000000-0000-4000-8000-0000000000bb}\\"
+        l.found = [Found { key: gone.clone(), path: os.wide(gone), letter: .None, root: "X:\\mnt\\", drive: DRIVE_FIXED }]
+        assert ask(mut l, true, os.now()) is .All
+        settle(c)
+        let _ = ask(mut l, false, os.now())
+        settle(c)
+        assert ask(mut l, false, os.now()) is .Same
+        assert l.list.len() == 1 && l.list[0].root == "X:\\mnt\\" && l.list[0].disks.is_empty()
+    } }
+}
+
+test "mount points" {
+    let list: Vec<u16> = os.wide("X:\\mnt\\one\\")
+    list.append_copy(os.wide("e:\\"))
+    list.push(0)
+    assert texts_len(list) == list.len() - 1
+    // The letter wins, wherever it is.
+    assert root_in(list[0..texts_len(list)]) == .Some((.Some('E'), "E:\\"))
+    assert root_in(os.wide("X:\\mnt\\one\\")) == .Some((.None, "X:\\mnt\\one\\"))
+    assert root_in([]) is .None
+}
+
+test "names of mapped drives" {
+    assert share_name("\\\\server\\share") == .Some("share (\\\\server)")
+    assert share_name("\\\\server\\share\\deep\\") == .Some("share\\deep (\\\\server)")
+    assert share_name("server") == .Some("server")
+    assert share_name("") is .None
+}
+
+test "extents" {
+    let b: [u8; 56] = [0; 56]
+    std.bytes.store_u32_le_slice(mut b, 0, 2)
+    std.bytes.store_u32_le_slice(mut b, 8, 3)
+    std.bytes.store_u32_le_slice(mut b, 16, 1024)
+    std.bytes.store_u32_le_slice(mut b, 24, 4096)
+    std.bytes.store_u32_le_slice(mut b, 32, 5)
+    assert parse_extents(b) == [Extent { disk: 3, offset: 1024, length: 4096 }, Extent { disk: 5, offset: 0, length: 0 }]
+    // Never more than arrived.
+    assert parse_extents(b[0..40]).len() == 1
+    assert parse_extents([]).is_empty()
+}
+
+test "sorted by letter, then by folder" {
+    let list: Vec<storage.Volume> = [
+        storage.Volume { root: "x:\\b\\" }
+        storage.Volume { letter: .Some('E'), root: "E:\\" }
+        storage.Volume { root: "X:\\a\\" }
+        storage.Volume { letter: .Some('C'), root: "C:\\" }
+    ]
+    list.sort_by { a, b => by_letter(a, b) }
+    assert [x.root.clone() for x in list] == ["C:\\", "E:\\", "X:\\a\\", "x:\\b\\"]
+}

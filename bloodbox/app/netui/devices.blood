@@ -1,0 +1,458 @@
+/// Network ▸ Devices: who is on your network. A sortable list and a map of every device the scan found, and a panel
+/// with a device's live latency, identity, services, open ports and actions. Port of src/netui/devices.rs; the rest of
+/// it is in devices/.
+///
+/// Test hooks, read once: GLASSBOX_DEVVIEW=map, GLASSBOX_DEVSELECT=<ip|name>, GLASSBOX_DEVHOVER=<ip>,
+/// GLASSBOX_DEVSEARCH=<text>, GLASSBOX_DEVRENAME=1 (opens rename on the selected device).
+namespace netui.devices
+
+/// List rows hold two lines (name, and "vendor · kind"), so they are taller than the process table's.
+priv const ROW: f32 = 46.0
+priv const SEARCH_ID: str = "dev-search"
+priv const RENAME_ID: str = "dev-rename"
+priv const AMBER: gui.Color = gui.rgb(255, 179, 64)
+/// Position of the devices in `NetView.gens`.
+priv const DEVICES: u64 = 1
+
+@derive(Copy, Eq)
+priv enum View { List, Map }
+
+@derive(Copy, Eq)
+priv enum SortKey { Name, Ip, Mac, Latency, Ports, Status }
+
+priv struct Rename {
+    key: str
+    text: str
+    /// Focus and selecting everything are still to come (first frame).
+    fresh: bool = true
+}
+
+/// What the list and the map write about a device, worked out when it is first needed and kept until the table changes.
+priv struct Texts {
+    known: bool = false
+    lowered: bool = false
+    name: str = ""
+    /// `name` in lower case, for searching and sorting.
+    lower: str = ""
+    ip: str = ""
+    /// "Vendor · kind".
+    line: str = ""
+    mac: str = ""
+    /// What its open ports are for, each once.
+    ports: Vec<str> = []
+}
+
+pub struct State {
+    priv search: str = ""
+    priv view: View = .List
+    priv sort: SortKey = .Status
+    priv desc: bool = false
+    /// Selected device's key.
+    priv selected: Option<str> = .None
+    /// Device in the detail panel; outlives `selected` while the panel slides out.
+    priv shown: Option<str> = .None
+    priv rename: Option<Rename> = .None
+    /// Positions of the devices after searching and sorting, and what they were worked out for.
+    priv order: Vec<u64> = []
+    priv order_for: Option<(u64, u64, SortKey, bool)> = .None
+    priv order_text: str = ""
+    priv texts: Vec<Texts> = []
+    priv texts_for: Option<u64> = .None
+    priv facts: Facts = Facts {}
+    priv scroll_to: Option<u64> = .None
+    /// The list's scroll offset and height.
+    priv offset: f32 = 0.0
+    priv view_h: f32 = 0.0
+    priv map: MapState = MapState {}
+    priv pending_select: Option<str> = .None
+    priv pending_rename: bool = false
+    priv force_hover: Option<str> = .None
+    /// Scratch space, so that a frame doesn't allocate.
+    priv text: str = ""
+    priv line: Vec<f32> = []
+    priv job: gui.Job = gui.Job { sections: [gui.Section { from: 0, to: 0, font: gui.font(12.0), color: gui.CLEAR }] }
+}
+
+/// Reads the page's test hooks.
+pub fn State.new() -> State needs { os.Host } {
+    let view: View = .List
+    if hook("GLASSBOX_DEVVIEW") is .Some(s) && std.text.eq_ignore_ascii_case(s, "map") { view = .Map }
+    State {
+        search: hook("GLASSBOX_DEVSEARCH") ?? "", view, pending_select: hook("GLASSBOX_DEVSELECT")
+        pending_rename: hook("GLASSBOX_DEVRENAME") is .Some(_), force_hover: hook("GLASSBOX_DEVHOVER")
+    }
+}
+
+priv fn hook(name: str) -> Option<str> needs { os.Host } {
+    let .Some(raw) = os.env(name) else { return .None }
+    let s = raw.trim().clone()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Selects this device (its key, address or name) as soon as the table has it.
+pub fn State.pick(mut st: State, which: str) {
+    st.search.clear()
+    st.pending_select = .Some(which.clone())
+}
+
+pub fn State.find(mut st: State, text: str) { st.search = text.clone() }
+pub fn State.search_text(st: State) -> str { util.trim(st.search).to_owned() }
+/// Key of the selected device.
+pub fn State.picked(st: State) -> Option<str> { st.selected.clone() }
+
+// ------------------------------------------------------------------ toolbar
+
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    refresh(mut st, v)
+    handle_keys(mut ui, mut st, v.devices)
+
+    let narrow = rect.width() < 470.0
+    let sw: f32 = if narrow { 132.0 } else { std.f32.clamp(rect.width() * 0.3, 150.0, 250.0) }
+    let sr = gui.rect_at(rect.min, sw, rect.height())
+    let hint = if sw < 200.0 { "Search devices" } else { "Search name, IP or MAC" }
+    if netui.widgets.search_field(mut ui, gui.id(SEARCH_ID), sr, mut st.search, hint) { refresh(mut st, v) }
+    let vw: f32 = if narrow { 100.0 } else { 116.0 }
+    let vr = gui.rect_at(gui.pos2(sr.right() + 10.0, rect.top() + 3.0), vw, rect.height() - 6.0)
+    let i: u64 = if st.view == .List { 0 } else { 1 }
+    if glass.segmented(mut ui, gui.id("dev-view"), vr, ["List", "Map"], mut i) { st.view = if i == 0 { .List } else { .Map } }
+
+    let left = scan_control(mut ui, rect, vr.right() + 12.0, v.devices)
+    summary(mut ui, rect, vr.right() + 16.0, left - 16.0, v.devices, mut st.text)
+}
+
+/// "Scan network", or while scanning a progress capsule with the phase, and Cancel. At the right end of `rect`, never
+/// left of `min_left`. Returns its left edge.
+priv fn scan_control(mut ui: gui.Ui, rect: gui.Rect, min_left: f32, t: net.DeviceTable) -> f32 needs { os.Host, desk.All } {
+    let right = rect.right()
+    let avail = right - min_left
+    if !(desk.Net.is_scanning() || t.scanning()) {
+        let (label, w): (str, f32) = if avail >= 132.0 { ("Scan network", 126.0) } else { ("Scan", 72.0) }
+        let r = gui.rect_at(gui.pos2(right - w, rect.top() + 2.0), w, rect.height() - 4.0)
+        if glass.pill_button(mut ui, gui.id("dev-scan"), r, label, .Accent, false).clicked { desk.Net.scan() }
+        return r.left()
+    }
+    let full = avail >= 290.0
+    let cancel_w: f32 = if full { 78.0 } else { 30.0 }
+    let prog_w = if full { std.f32.min(avail - cancel_w - 8.0, 236.0) } else { std.f32.max(avail - cancel_w - 6.0, 56.0) }
+    let cr = gui.rect_at(gui.pos2(right - cancel_w, rect.top() + 2.0), cancel_w, rect.height() - 4.0)
+    let pr = gui.rect_at(gui.pos2(cr.left() - (if full { 8.0 } else { 6.0 }) - prog_w, rect.top() + 3.0), prog_w, rect.height() - 6.0)
+    netui.widgets.progress(mut ui, pr, overall_progress(t), glass.BLUE)
+    let label = if full || prog_w >= 150.0 { phase_text(t) } else { "${fmt.f0(overall_progress(t) * 100.0)}%" }
+    let g = glass.elided(mut ui, label, pr.width() - 20.0, gui.font_sb(12.0), glass.TEXT)
+    ui.galley(pr.center().minus(g.size().over(2.0)), g)
+    let id = gui.id("dev-cancel")
+    let clicked = if full { glass.pill_button(mut ui, id, cr, "Cancel", .Glass, false).clicked } else {
+        let resp = ui.interact(cr, id, .Click)
+        glass.close_glyph(mut ui, cr.center(), resp.hovered)
+        if resp.hovered { ui.set_cursor(.PointingHand) }
+        ui.hover_text(resp, "Cancel scan")
+        resp.clicked
+    }
+    if clicked { desk.Net.cancel_scan() }
+    pr.left()
+}
+
+/// Both phases as one bar from 0 to 1: discovery is most of the work.
+priv fn overall_progress(t: net.DeviceTable) -> f32 {
+    let p = std.f32.clamp(t.progress, 0.0, 1.0)
+    match t.phase { .Discovering => p * 0.75, .Identifying => 0.75 + p * 0.25, _ => 0.0 }
+}
+
+priv fn phase_text(t: net.DeviceTable) -> str {
+    let p = std.f32.clamp(t.progress, 0.0, 1.0)
+    match t.phase {
+        .Discovering => if t.hosts_total > 0 { "Discovering… ${std.f32.round(p * t.hosts_total.to_f32()).to_u32()}/${t.hosts_total}" } else { "Discovering…" }
+        .Identifying => {
+            let n = t.devices.len()
+            if n == 0 { "Identifying…" } else { "Identifying… ${std.num.min(std.f32.round(p * n.to_f32()).to_u64(), n)}/$n" }
+        }
+        _ => "Starting…"
+    }
+}
+
+/// "23 online · 2 new · 192.168.1.0/22 · scanned 2 min ago", shortened to fit.
+priv fn summary(mut ui: gui.Ui, rect: gui.Rect, x0: f32, x1: f32, t: net.DeviceTable, mut text: str) needs { os.Host } {
+    let w = x1 - x0
+    if w < 60.0 { return }
+    let cy = rect.center().y
+    let id = gui.id("dev-summary")
+    if t.error is .Some(e) && !t.devices.is_empty() && !t.scanning() {
+        let g = glass.elided(mut ui, e, w, gui.font(12.5), glass.rgba(AMBER, 230))
+        let r = gui.rect_at(gui.pos2(x1 - g.size().x, cy - g.size().y / 2.0), g.size().x, g.size().y)
+        ui.galley(r.min, g)
+        let resp = ui.interact(r, id, .Hover)
+        ui.hover_text(resp, e)
+        return
+    }
+    if t.devices.is_empty() { return }
+    let online = t.online()
+    let new: u64 = 0
+    for d in t.devices { if d.is_new { new += 1 } }
+    // Everything, then without the network, then without the time, then only who is there.
+    for short in 0..4u64 {
+        text.clear()
+        std.text.push_u64(mut text, online)
+        text.push(" online")
+        if short < 3 && new > 0 {
+            text.push(" · ")
+            std.text.push_u64(mut text, new)
+            text.push(" new")
+        }
+        if short == 0 && t.subnet is .Some(s) { text.push(" · "); push_subnet(mut text, s) }
+        if short < 2 && !t.scanning() && t.finished is .Some(at) { text.push(" · scanned "); text.push(fmt.ago(at)) }
+        let g = ui.line_of(text, gui.font(12.5), glass.text2())
+        if g.size().x > w { continue }
+        let r = gui.rect_at(gui.pos2(x1 - g.size().x, cy - g.size().y / 2.0), g.size().x, g.size().y)
+        ui.galley(r.min, g)
+        if t.note is .Some(note) {
+            let resp = ui.interact(r, id, .Hover)
+            ui.hover_text(resp, note)
+        }
+        return
+    }
+}
+
+/// Adds "192.168.1.0/24".
+priv fn push_subnet(mut text: str, s: (std.sys.Ipv4Addr, u8)) {
+    text.push(s.0.text())
+    text.push("/")
+    std.text.push_u64(mut text, s.1.to_u64())
+}
+
+// ------------------------------------------------------------------ what is shown, and in what order
+
+priv fn index_of(t: net.DeviceTable, key: Option<str>) -> Option<u64> {
+    if key is .Some(k) { for i in 0..t.devices.len() { if t.devices[i].key == k { return .Some(i) } } }
+    .None
+}
+
+/// Where device `i` is in the list.
+priv fn place_of(order: [u64], i: u64) -> Option<u64> {
+    for k in 0..order.len() { if order[k] == i { return .Some(k) } }
+    .None
+}
+
+/// Forgets the texts of an older table. Their memory is used again.
+priv fn texts_begin(mut st: State, v: net.NetView) {
+    let n = v.devices.devices.len()
+    if st.texts_for == .Some(v.gens[DEVICES]) && st.texts.len() == n { return }
+    st.texts_for = .Some(v.gens[DEVICES])
+    st.texts.truncate(n)
+    for x in mut st.texts { x.known = false; x.lowered = false }
+    while st.texts.len() < n { st.texts.push(Texts {}) }
+}
+
+/// Fills in what is written about a device, if that hasn't been done.
+priv fn describe(mut x: Texts, d: net.Device) {
+    if x.known { return }
+    x.known = true
+    x.name = d.display_name()
+    x.ip = d.ip.text()
+    x.line = secondary(d)
+    x.mac = if d.mac is .Some(m) { net.mac_str(m) } else { "" }
+    x.ports.clear()
+    for p in d.ports {
+        let label = port_tag(p)
+        if !x.ports.contains(label) { x.ports.push(move label) }
+    }
+}
+
+/// Searches and sorts again if something changed, and settles selections that were waiting for a device.
+priv fn refresh(mut st: State, v: net.NetView) {
+    let t = v.devices
+    texts_begin(mut st, v)
+    let now = (v.gens[DEVICES], t.devices.len(), st.sort, st.desc)
+    if st.order_for != .Some(now) || st.order_text != st.search {
+        st.order_for = .Some(now)
+        st.order_text = st.search.clone()
+        sort_devices(mut st, t)
+    }
+
+    if st.pending_select is .Some(_) && !(st.pending_rename && t.scanning()) {
+        let want = st.pending_select.clone() ?? ""
+        let hit: Option<u64> = .None
+        for i in 0..t.devices.len() {
+            describe(mut st.texts[i], t.devices[i])
+            if t.devices[i].key == want || st.texts[i].ip == want || std.text.eq_ignore_ascii_case(st.texts[i].name, want) { hit = .Some(i); break }
+        }
+        if hit is .Some(i) {
+            st.selected = .Some(t.devices[i].key.clone())
+            st.pending_select = .None
+            st.scroll_to = place_of(st.order, i)
+            if std.mem.take(mut st.pending_rename) { st.rename = .Some(Rename { key: t.devices[i].key.clone(), text: st.texts[i].name.clone() }) }
+        }
+    }
+    if st.selected is .Some(_) && index_of(t, st.selected) is .None { st.selected = .None }
+    let elsewhere = if st.rename is .Some(r) { if st.selected is .Some(k) { k != r.key } else { true } } else { false }
+    if elsewhere { st.rename = .None }
+}
+
+priv fn sort_devices(mut st: State, t: net.DeviceTable) {
+    let q = std.text.lower(util.trim(st.search))
+    let named = !q.is_empty() || st.sort == .Name
+    if named {
+        for i in 0..t.devices.len() {
+            describe(mut st.texts[i], t.devices[i])
+            if st.texts[i].lowered { continue }
+            st.texts[i].lower = std.text.lower(st.texts[i].name)
+            st.texts[i].lowered = true
+        }
+    }
+    st.order.clear()
+    for i in 0..t.devices.len() { if q.is_empty() || matches(t.devices[i], st.texts[i].lower, q) { st.order.push(i) } }
+    let (sort, desc) = (st.sort, st.desc)
+    let texts = std.mem.take(mut st.texts)
+    st.order.sort_by { (a: u64, b: u64) -> Ordering => compare(sort, desc, t.devices[a], t.devices[b], if named { texts[a].lower } else { "" }, if named { texts[b].lower } else { "" }) }
+    st.texts = move texts
+}
+
+/// The search finds this device. `name` and `q` are in lower case.
+pub fn matches(d: net.Device, name: str, q: str) -> bool {
+    if name.contains(q) || d.ip.text().contains(q) || util.contains_fold(d.kind.label(), q) { return true }
+    if d.mac is .Some(m) {
+        let s = std.text.lower(net.mac_str(m))
+        if s.contains(q) { return true }
+        // "aabbcc" and "aa-bb-cc" are found, too.
+        let bare = q.replace(":", "").replace("-", "").replace(".", "")
+        let hex = bare.len() >= 4
+        for i in 0..bare.len() { if !std.text.is_ascii_hexdigit(bare.byte(i)) { hex = false } }
+        if hex && s.replace(":", "").contains(bare) { return true }
+    }
+    if d.randomized_mac && q.len() >= 4 && "private".contains(q) { return true }
+    if says(d.vendor, q) || says(d.hostname, q) || says(d.mdns, q) || says(d.netbios, q) || says(d.os_hint, q) { return true }
+    if d.upnp is .Some(u) { says(u.model, q) || says(u.manufacturer, q) || says(u.friendly_name, q) } else { false }
+}
+
+priv fn says(s: Option<str>, q: str) -> bool { if s is .Some(x) { util.contains_fold(x, q) } else { false } }
+
+priv fn compare(sort: SortKey, desc: bool, a: net.Device, b: net.Device, name_a: str, name_b: str) -> Ordering {
+    let ip = a.ip.bits().cmp(b.ip.bits())
+    // What is missing (no MAC, latency of a device that is offline) always comes last.
+    let o = match sort {
+        .Name => flip(name_a.cmp(name_b), desc)
+        .Ip => flip(ip, desc)
+        .Mac => match (a.mac, b.mac) { (.Some(x), .Some(y)) => flip(mac_cmp(x, y), desc), (.Some(_), .None) => Ordering.Less, (.None, .Some(_)) => Ordering.Greater, _ => Ordering.Equal }
+        .Latency => match (latency(a), latency(b)) { (.Some(x), .Some(y)) => flip(util.total_cmp_f32(x, y), desc), (.Some(_), .None) => Ordering.Less, (.None, .Some(_)) => Ordering.Greater, _ => Ordering.Equal }
+        .Ports => flip(a.ports.len().cmp(b.ports.len()), desc)
+        // Upwards means online first, then who was seen last.
+        .Status => flip(if a.online != b.online { if a.online { .Less } else { .Greater } } else if a.online { .Equal } else { b.last_seen.cmp(a.last_seen) }, desc)
+    }
+    if o == .Equal { ip } else { o }
+}
+
+priv fn flip(o: Ordering, desc: bool) -> Ordering { if !desc { o } else { match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } }
+
+priv fn mac_cmp(a: [u8; 6], b: [u8; 6]) -> Ordering {
+    for i in 0..6u64 { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    .Equal
+}
+
+priv fn latency(d: net.Device) -> Option<f32> { if d.online && d.rtt_ms is .Some(v) && std.f32.is_finite(v) { .Some(v) } else { .None } }
+
+priv fn handle_keys(mut ui: gui.Ui, mut st: State, t: net.DeviceTable) {
+    let (search_id, rename_id) = (gui.id(SEARCH_ID), gui.id(RENAME_ID))
+    let (up, down, home, end) = (ui.key_pressed(.ArrowUp), ui.key_pressed(.ArrowDown), ui.key_pressed(.Home), ui.key_pressed(.End))
+    // Escape has already taken the focus away, so look at the last frame's.
+    let (search_had, rename_had, search_has) = (ui.had_focus(search_id), ui.had_focus(rename_id), ui.has_focus(search_id))
+    let typing = ui.wants_keyboard()
+    if ui.mods.ctrl && ui.key_pressed(.Char('F')) { ui.request_focus(search_id) }
+    if ui.key_pressed(.Escape) {
+        if rename_had || st.rename is .Some(_) { st.rename = .None } else if search_had && !st.search.is_empty() { st.search.clear() } else if st.selected is .Some(_) { st.selected = .None } else { st.search.clear() }
+    }
+    let nav = (up || down) && (!typing || search_has) || !typing && (home || end)
+    if !nav || st.rename is .Some(_) || st.order.is_empty() { return }
+    let n = st.order.len()
+    let cur: Option<u64> = if index_of(t, st.selected) is .Some(i) { place_of(st.order, i) } else { .None }
+    let next: u64 = if home && !typing { 0 } else if end && !typing { n - 1 } else {
+        match cur { .None => 0, .Some(c) => if up { c.saturating_sub(1) } else { std.num.min(c + 1, n - 1) } }
+    }
+    let i = st.order[next]
+    st.selected = if i < t.devices.len() { .Some(t.devices[i].key.clone()) } else { .None }
+    st.scroll_to = .Some(next)
+}
+
+// ------------------------------------------------------------------ body
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    refresh(mut st, v)
+    let t = v.devices
+    let sel = index_of(t, st.selected)
+    if sel is .Some(i) {
+        desk.Net.watch(t.devices[i].key, .Some(t.devices[i].ip))
+        if st.shown != st.selected { st.shown = st.selected.clone() }
+    } else { desk.Net.watch("", .None) }
+
+    // The panel slides in from the right, like the one of the Processes tab.
+    let target: f32 = if sel is .Some(_) { std.f32.min(netui.widgets.DETAIL_W, rect.width() * 0.45) } else { 0.0 }
+    let dw = ui.animate_value(gui.id("dev-detail-w"), target, 0.2)
+    let gap = 12.0 * std.f32.min(dw / netui.widgets.DETAIL_W, 1.0)
+    let main = gui.rect(rect.min, gui.pos2(rect.right() - dw - gap, rect.bottom()))
+    netui.widgets.panel(mut ui, main)
+    if t.devices.is_empty() { empty(mut ui, main, t, mut st) } else {
+        match st.view { .List => list(mut ui, main, mut st, t, sel), .Map => map(mut ui, main, mut st, t, sel) }
+    }
+
+    if dw > 1.0 {
+        let visible = gui.rect(gui.pos2(rect.right() - dw, rect.top()), rect.max)
+        netui.widgets.panel(mut ui, visible)
+        let full = gui.rect_at(visible.min, std.f32.max(target, dw), rect.height())
+        if index_of(t, st.shown) is .Some(i) {
+            ui.begin_scope(full)
+            ui.clip = visible
+            detail(mut ui, full, mut st, v, i, mut cx, sel is .Some(_))
+            let _ = ui.end_scope()
+        }
+    } else if sel is .None { st.shown = .None }
+}
+
+/// No devices yet: the first scan runs, it isn't possible, or it found nothing.
+priv fn empty(mut ui: gui.Ui, rect: gui.Rect, t: net.DeviceTable, mut st: State) needs { os.Host, desk.All } {
+    let c = rect.center().add(0.0, -46.0)
+    if desk.Net.is_scanning() || t.scanning() {
+        // Radar pulses around the router while discovery runs.
+        for j in 0..3 {
+            let x = ui.time / 2.6 + j.to_f64() / 3.0
+            let ph = (x % 1.0).to_f32()
+            let r = 40.0 + ph * 120.0
+            let a = ((1.0 - ph) * (1.0 - ph) * 80.0).to_u8()
+            ui.ring(c, r, gui.stroke(1.4, glass.rgba(glass.TEAL, a)))
+        }
+        glass.glow(mut ui, gui.rect_around(c, 84.0, 84.0), 42.0, glass.rgba(glass.TEAL, 50), 40.0)
+        netui.glyphs.device_badge(mut ui, c, 76.0, .Router, true)
+        let _ = ui.text(c.add(0.0, 74.0), .Center, "Looking for devices…", gui.font_sb(16.0), glass.TEXT)
+        let bar = gui.rect_around(c.add(0.0, 102.0), std.f32.clamp(rect.width() - 80.0, 160.0, 300.0), 8.0)
+        netui.widgets.progress(mut ui, bar, overall_progress(t), glass.BLUE)
+        st.text.clear()
+        st.text.push(phase_text(t))
+        if t.subnet is .Some(s) { st.text.push("  ·  "); push_subnet(mut st.text, s) }
+        let _ = ui.text(c.add(0.0, 126.0), .Center, st.text, gui.font(12.5), glass.text2())
+        if t.note is .Some(note) {
+            let g = words(mut ui, mut st.job, note, std.f32.clamp(rect.width() - 60.0, 120.0, 420.0), gui.font(12.0), glass.text3(), 2, true)
+            ui.galley(gui.pos2(c.x - g.rect.center().x, c.y + 142.0), g)
+        }
+        ui.request_repaint_after(0.033)
+        return
+    }
+    let failed = t.error is .Some(_)
+    let (title, button) = if failed { ("Can't scan this network", "Try again") } else { ("No devices yet", "Scan network") }
+    if failed { netui.glyphs.link_badge(mut ui, c.add(0.0, 10.0), 64.0, .Other, AMBER, false) } else { netui.glyphs.device_badge(mut ui, c.add(0.0, 10.0), 64.0, .Router, false) }
+    let _ = ui.text(c.add(0.0, 66.0), .Center, title, gui.font_sb(16.0), glass.TEXT)
+    let width = std.f32.clamp(rect.width() - 60.0, 120.0, 440.0)
+    let g = if t.error is .Some(e) { words(mut ui, mut st.job, e, width, gui.font(12.5), glass.text2(), 4, true) } else {
+        words(mut ui, mut st.job, "Scan your network to see everything that's connected to it.", width, gui.font(12.5), glass.text2(), 4, true)
+    }
+    ui.galley(gui.pos2(c.x - g.rect.center().x, c.y + 84.0), g)
+    let br = gui.rect_around(gui.pos2(c.x, c.y + 84.0 + g.size().y + 30.0), 140.0, 32.0)
+    if glass.pill_button(mut ui, gui.id("dev-empty-scan"), br, button, .Accent, true).clicked { desk.Net.scan() }
+}
+
+/// Text on up to `rows` lines that break between words. `center` puts each line in the middle. `j` is its memory.
+priv fn words(mut ui: gui.Ui, mut j: gui.Job, text: str, max_w: f32, f: gui.Font, color: gui.Color, rows: u64, center: bool) -> gui.Galley {
+    j.text.clear()
+    j.text.push(text)
+    j.sections[0] = gui.Section { from: 0, to: text.len(), font: f, color }
+    j.max_width = std.f32.max(max_w, 8.0)
+    j.max_rows = rows
+    j.halign = if center { .Center } else { .Min }
+    ui.layout(j)
+}

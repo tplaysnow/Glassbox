@@ -1,0 +1,209 @@
+/// The app's fonts and the glyphs drawn from them. Port of epaint 0.33.3's `font.rs` and `fonts.rs`.
+///
+/// The Rust app carries four fallback fonts (1.4 MB) for characters Windows' fonts lack. Here only the
+/// glyphs of them that can show on Windows 11 are built in (`symbols.blood`, 0.3 MB).
+namespace gui
+
+/// A character in one of the faces.
+@derive(Copy, Eq, Show)
+struct Info {
+    /// Position in `Fonts.faces`.
+    pub face: u32 = 0
+    /// 0 for characters that take part in layout but have no glyph.
+    pub glyph: u32 = 0
+    /// The glyph's number for kerning. egui looks up pairs also where the font changes between two
+    /// letters, so for a built-in glyph this is its number in the whole font.
+    pub pair: u32 = 0
+    /// In font units. Negative while the character hasn't been looked up.
+    pub advance: f32 = 0.0
+}
+priv const UNKNOWN: Info = Info { face: 0, glyph: 0, pair: 0, advance: -1.0 }
+
+/// A glyph in the atlas (`UvRect`), or nothing if `u0 == u1`.
+@derive(Copy, Eq, Show)
+struct Ink {
+    /// Its top left corner from the pen, and its size, in points.
+    pub offset: Vec2 = Vec2 {}
+    pub size: Vec2 = Vec2 {}
+    pub u0: u16 = 0
+    pub v0: u16 = 0
+    pub u1: u16 = 0
+    pub v1: u16 = 0
+}
+
+@derive(Copy, Eq, Hash)
+struct GlyphKey { ppp: u32, px: u32, glyph: u32, place: u32 }
+
+/// Text layout and the font atlas. One per window, used for every text of every frame.
+pub struct Fonts {
+    faces: Vec<Face>
+    /// Which faces Regular, Semibold and Mono look through, in order.
+    families: Vec<Vec<u32>>
+    /// What a family shows for a character that none of its faces has.
+    missing: [Info; 3]
+    /// The first 128 characters of the three families, then all others by family and character.
+    common: [Info; 384]
+    others: Map<u64, Info>
+
+    ppp: f32
+    atlas: Atlas
+    /// Glyphs in the atlas, by scale, size, glyph, and face and sub-pixel position in one.
+    drawn: Map<GlyphKey, Ink>
+    outline: Outline
+    raster: Raster
+
+    plan: Plan
+    store: Store
+}
+
+/// Loads the fonts that `setup_fonts` of the Rust app loads, in its order.
+pub fn Fonts.new() -> Fonts needs { os.Host } { Fonts.with_atlas(ATLAS_WIDTH) }
+
+pub fn Fonts.with_atlas(width: u64) -> Fonts needs { os.Host } {
+    let folder = "${os.env("WINDIR") ?? "C:\\Windows"}\\Fonts\\"
+    let faces: Vec<Face> = []
+    // Ubuntu Light, Noto Emoji, emoji-icon-font and Hack, in the order of `SPARE_FONTS`. egui draws the emoji smaller
+    // (`FontTweak`), so that they go with the letters around them.
+    let tweaks: [f32; 4] = [1.0, 0.81, 0.9, 1.0]
+    for i in 0..4u64 { faces.push(Face.built_in(i, tweaks[i])) }
+    let regular: Vec<u32> = []
+    let mono: Vec<u32> = []
+    if add_face(mut faces, load_font("${folder}segoeui.ttf"), 1.0) { regular.push(faces.len().to_u32() - 1) }
+    for i in 0..3u32 { regular.push(i) }
+    let semibold: Vec<u32> = []
+    if add_face(mut faces, load_font("${folder}seguisb.ttf"), 1.0) { semibold.push(faces.len().to_u32() - 1) }
+    for i in regular { semibold.push(i) }
+    if add_face(mut faces, load_font("${folder}CascadiaMono.ttf"), 1.0) || add_face(mut faces, load_font("${folder}consola.ttf"), 1.0) {
+        mono.push(faces.len().to_u32() - 1)
+    }
+    for i in [3u32, 0, 1, 2] { mono.push(i) }
+    let f = Fonts {
+        faces, families: [regular, semibold, mono], missing: [UNKNOWN; 3], common: [UNKNOWN; 384], others: Map.new()
+        ppp: 0.0, atlas: Atlas.new(width), drawn: Map.new(), outline: Outline {}, raster: Raster {}, plan: Plan {}, store: Store {}
+    }
+    for i in 0..3u64 { f.missing[i] = f.find(i, 0x25FB) ?? f.find(i, '?') ?? Info {} }
+    f
+}
+
+/// Adds the font in `file` if there is one.
+priv fn add_face(mut faces: Vec<Face>, move file: Option<FontBytes>, tweak: f32) -> bool {
+    let .Some(bytes) = move file else { return false }
+    let .Some(face) = Face.parse(move bytes, tweak) else { return false }
+    faces.push(face)
+    true
+}
+
+/// Starts a frame at `ppp` pixels per point: forgets the texts that the last frame didn't show, and
+/// starts a new atlas when the old one is nearly full. (Glyphs of another scale stay in it, as in egui.)
+pub fn Fonts.begin_frame(mut f: Fonts, ppp: f32) {
+    let moved = ppp != f.ppp && f.ppp != 0.0
+    f.ppp = ppp
+    let full = f.atlas.fill_ratio() > 0.8
+    if full {
+        f.atlas = Atlas.new(f.atlas.w)
+        f.drawn.clear()
+    }
+    if moved || full { f.store.forget_all() }
+    f.store.next_frame()
+}
+
+/// The height of a row of text, in points.
+pub fn Fonts.row_height(mut f: Fonts, font: Font) -> f32 { f.main_face(font).row_height }
+
+/// The circles in the atlas, for `Tess.circle`.
+pub fn Fonts.discs(f: Fonts) -> [Disc] { f.atlas.discs }
+
+/// What changed in the atlas since the last call.
+pub fn Fonts.take_updates(mut f: Fonts, mut out: Vec<TextureUpdate>) { f.atlas.take(mut out) }
+
+priv fn family_index(f: Family) -> u64 { match f { .Regular => 0, .Semibold => 1, .Mono => 2 } }
+
+/// The sizes of a family's first face, which its rows get their height from.
+fn Fonts.main_face(f: Fonts, font: Font) -> Scaled { f.faces[f.families[family_index(font.family)][0].to_u64()].scaled(f.ppp, font.size) }
+
+/// `Font::glyph_info`: the face and glyph for a character, or the box if there is none.
+fn Fonts.info(mut f: Fonts, family: Family, c: u32) -> Info {
+    let i = family_index(family)
+    if c < 128 {
+        let at = i * 128 + c.to_u64()
+        let known = f.common[at]
+        if known.advance >= 0.0 { return known }
+        let found = f.find(i, c) ?? f.missing[i]
+        f.common[at] = found
+        return found
+    }
+    let key = (i << 32) | c.to_u64()
+    if f.others.get_view(key) is .Some(known) { return known.to_owned() }
+    let found = f.find(i, c) ?? f.missing[i]
+    f.others.insert(key, found)
+    found
+}
+
+/// Looks a character up in the faces of family `i`.
+priv fn Fonts.find(mut f: Fonts, i: u64, c: u32) -> Option<Info> {
+    for k in 0..f.families[i].len() {
+        let found = f.info_in(f.families[i][k], c)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// `FontImpl::glyph_info`: a character in one face. A tab is four spaces wide, a thin space at most half
+/// a space.
+fn Fonts.info_in(mut f: Fonts, at: u32, c: u32) -> Option<Info> {
+    let face = f.faces[at.to_u64()]
+    if c == 9 || c == 0x2009 {
+        let space = face.glyph_id(' ')
+        if space != 0 {
+            let advance = face.advance(space)
+            return .Some(Info { face: at, glyph: space, pair: space, advance: if c == 9 { 4.0 * advance } else { std.f32.min(face.upem / 6.0, advance * 0.5) } })
+        }
+    }
+    if is_invisible(c) { return .Some(Info { face: at }) }
+    if f.faces[at.to_u64()].bytes is .BuiltIn {
+        let (glyph, pair) = f.faces[at.to_u64()].spare.glyph_id(c)
+        return if glyph == 0 { .None } else { .Some(Info { face: at, glyph, pair, advance: f.faces[at.to_u64()].spare.advance(glyph) }) }
+    }
+    let glyph = face.glyph_id(c)
+    if glyph == 0 { .None } else { .Some(Info { face: at, glyph, pair: glyph, advance: face.advance(glyph) }) }
+}
+
+/// `SubpixelBin::new`: the pixel left of `x`, and how many quarters of a pixel right of it.
+priv fn quarter_pixel(x: f32) -> (i32, u32) {
+    let whole = x.to_i32()
+    let part = x - whole.to_f32()
+    if (x.to_bits() >> 31) != 0 {
+        if part > -0.125 { (whole, 0) } else if part > -0.375 { (whole - 1, 3) } else if part > -0.625 { (whole - 1, 2) } else if part > -0.875 { (whole - 1, 1) } else { (whole - 1, 0) }
+    } else if part < 0.125 { (whole, 0) } else if part < 0.375 { (whole, 1) } else if part < 0.625 { (whole, 2) } else if part < 0.875 { (whole, 3) } else { (whole + 1, 0) }
+}
+
+/// `FontImpl::allocate_glyph`: the glyph for a pen at pixel `x`, drawn into the atlas if it isn't there
+/// yet, and the whole pixel it goes to.
+fn Fonts.ink(mut f: Fonts, info: Info, px: f32, c: u32, x: f32) -> (Ink, i32) {
+    if info.glyph == 0 { return (Ink {}, x.to_i32()) }
+    let (at, bin) = if is_cjk(c) { (std.f32.round(x).to_i32(), 0u32) } else { quarter_pixel(x) }
+    let key = GlyphKey { ppp: f.ppp.to_bits(), px: px.to_bits(), glyph: info.glyph, place: info.face * 4 + bin }
+    if f.drawn.get_view(key) is .Some(known) { return (known.to_owned(), at) }
+    let ink = f.draw(info, px, bin.to_f32() * 0.25)
+    f.drawn.insert(key, ink)
+    (ink, at)
+}
+
+/// Draws a glyph `shift` pixels to the right of a whole pixel.
+priv fn Fonts.draw(mut f: Fonts, info: Info, px: f32, shift: f32) -> Ink {
+    if !f.faces[info.face.to_u64()].outline(info.glyph, mut f.outline) { return Ink {} }
+    let left = std.f32.floor(f.outline.min_x * px + shift)
+    let top = std.f32.floor(f.outline.max_y * -px)
+    let w = std.f32.ceil(f.outline.max_x * px + shift) - left
+    let h = std.f32.ceil(f.outline.min_y * -px) - top
+    if w.to_u64() == 0 || h.to_u64() == 0 { return Ink {} }
+    f.raster.reset(w.to_u64(), h.to_u64())
+    f.raster.draw(f.outline, px, shift - left, 0.0 - top)
+    let (u, v) = f.atlas.allocate(w.to_u64(), h.to_u64())
+    f.atlas.put(f.raster, u, v)
+    Ink {
+        offset: Vec2 { x: left / f.ppp, y: top / f.ppp }
+        size: Vec2 { x: w / f.ppp, y: h / f.ppp }
+        u0: u.to_u16(), v0: v.to_u16(), u1: (u + w.to_u64()).to_u16(), v1: (v + h.to_u64()).to_u16()
+    }
+}

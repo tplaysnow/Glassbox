@@ -1,0 +1,163 @@
+namespace net.info
+
+priv fn v4(o: [u8; 4]) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets(o) }
+
+/// An adapter as `poll` would classify it.
+fn nic(index: u32, name: str, description: str, if_type: u32, hw: bool, ip: Option<([u8; 4], u8)>, gateway: Option<[u8; 4]>) -> net.Adapter {
+    let a = net.Adapter { index, name: name.clone(), description: description.clone(), up: true, metric: 25 }
+    if ip is .Some(x) { a.ipv4.push((v4(x.0), x.1)) }
+    if gateway is .Some(g) { a.gateways.push(.V4(v4(g))) }
+    classify(mut a, if_type, .Some(hw))
+    a
+}
+
+/// A busy PC (made-up addresses): the Ethernet card carries the LAN; ZeroTier (with its dummy public gateway),
+/// VirtualBox, VMware and WSL adapters are up but must never become primary.
+fn busy_pc() -> Vec<net.Adapter> {
+    [
+        nic(12, "Ethernet 3", "VirtualBox Host-Only Ethernet Adapter", IF_ETHERNET, false, .Some(([192, 168, 56, 1], 24)), .None)
+        nic(8, "VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter for VMnet8", IF_ETHERNET, false, .Some(([192, 168, 80, 1], 24)), .None)
+        nic(6, "ZeroTier One [00000000000000a1]", "ZeroTier Virtual Port", IF_ETHERNET, false, .Some(([192, 168, 192, 10], 24)), .Some([25, 255, 255, 254]))
+        nic(5, "ZeroTier One [00000000000000b2]", "ZeroTier Virtual Port #2", IF_ETHERNET, false, .Some(([169, 254, 10, 20], 16)), .Some([25, 255, 255, 254]))
+        nic(3, "Ethernet", "Contoso 2.5G Ethernet Controller", IF_ETHERNET, true, .Some(([192, 168, 1, 20], 24)), .Some([192, 168, 1, 1]))
+        nic(15, "vEthernet (WSL (Hyper-V firewall))", "Hyper-V Virtual Ethernet Adapter", IF_ETHERNET, false, .Some(([172, 20, 0, 1], 20)), .None)
+        nic(11, "OpenVPN Data Channel Offload", "OpenVPN Data Channel Offload", IF_PROP_VIRTUAL, false, .Some(([10, 8, 0, 6], 24)), .Some([10, 8, 0, 5]))
+    ]
+}
+
+fn kind(all: Vec<net.Adapter>, index: u32) -> (net.LinkKind, bool) {
+    for a in all { if a.index == index { return (a.kind, a.hardware) } }
+    (.Other, false)
+}
+
+test "adapters: a busy PC is classified" {
+    let a = busy_pc()
+    assert kind(a, 3) == (net.LinkKind.Ethernet, true)
+    assert kind(a, 6) == (net.LinkKind.Vpn, false)
+    assert kind(a, 11) == (net.LinkKind.Vpn, false)
+    assert kind(a, 15) == (net.LinkKind.Virtual, false)
+    assert kind(a, 12) == (net.LinkKind.Virtual, false)
+    assert kind(a, 8) == (net.LinkKind.Virtual, false)
+}
+
+fn of(name: str, description: str, if_type: u32, hw: bool) -> (net.LinkKind, bool) {
+    let a = nic(1, name, description, if_type, hw, .None, .None)
+    (a.kind, a.hardware)
+}
+
+test "adapters: every other kind" {
+    assert of("Bluetooth Network Connection", "Bluetooth Device (Personal Area Network)", IF_ETHERNET, true) == (net.LinkKind.Bluetooth, true)
+    assert of("Loopback Pseudo-Interface 1", "Software Loopback Interface 1", IF_LOOPBACK, false) == (net.LinkKind.Loopback, false)
+    assert of("Wi-Fi", "Made-up Wi-Fi 7 Card", IF_WIFI, true) == (net.LinkKind.WiFi, true)
+    assert of("Local Area Connection* 1", "Microsoft Wi-Fi Direct Virtual Adapter", IF_WIFI, false) == (net.LinkKind.Virtual, false)
+    assert of("Cellular", "Made-up Modem", IF_CELLULAR2, true) == (net.LinkKind.Cellular, true)
+    assert of("Work", "PPP", IF_PPP, false) == (net.LinkKind.Vpn, false)
+    assert of("Tunnel", "Something", IF_TUNNEL, false) == (net.LinkKind.Virtual, false)
+    assert of("Odd", "Something", 999, true) == (net.LinkKind.Other, true)
+    // Short words count only on their own: "stapler" is no TAP, "TUN-1" is a tunnel.
+    assert of("Stapler", "Tuning fork", IF_ETHERNET, true) == (net.LinkKind.Ethernet, true)
+    assert of("x", "ACME TUN-1", IF_ETHERNET, true) == (net.LinkKind.Vpn, false)
+    // Nobody could say whether it is hardware: the type decides.
+    let a = net.Adapter { name: "Ethernet", description: "Made-up NIC" }
+    classify(mut a, IF_ETHERNET, .None)
+    assert a.hardware && a.kind is .Ethernet
+}
+
+test "primary: a busy PC" {
+    let a = busy_pc()
+    assert pick_primary(a, .Some(3)) == .Some(3)
+    // The default route through an overlay or VPN: still the LAN NIC.
+    assert pick_primary(a, .Some(6)) == .Some(3)
+    assert pick_primary(a, .Some(11)) == .Some(3)
+    assert pick_primary(a, .None) == .Some(3)
+    // Cable out: nothing left is a LAN (ZeroTier's gateway is public, the VPN is a VPN, WSL has no gateway).
+    for x in mut a { if x.index == 3 { x.up = false } }
+    for best in [6u32, 5, 11, 15] { assert pick_primary(a, .Some(best)) is .None }
+    assert pick_primary(a, .None) is .None
+}
+
+test "primary: behind a virtual switch" {
+    let ext = busy_pc()
+    ext.retain() { a => a.index != 3 }
+    // Hyper-V external switch: the physical NIC is bound to the switch and has no IPv4 of its own.
+    ext.push(nic(3, "Ethernet", "Contoso 2.5G Ethernet Controller", IF_ETHERNET, true, .None, .None))
+    ext.push(nic(40, "vEthernet (External)", "Hyper-V Virtual Ethernet Adapter #2", IF_ETHERNET, false, .Some(([192, 168, 1, 50], 24)), .Some([192, 168, 1, 1])))
+    assert kind(ext, 40) == (net.LinkKind.Virtual, false)
+    assert pick_primary(ext, .Some(40)) == .Some(40)
+    // …also when an overlay grabs the default route.
+    assert pick_primary(ext, .Some(6)) == .Some(40)
+    assert pick_primary(ext, .Some(11)) == .Some(40)
+    // A physical adapter with a gateway still wins.
+    ext.push(nic(13, "Wi-Fi", "Contoso Wi-Fi 7 Card", IF_WIFI, true, .Some(([10, 0, 0, 7], 24)), .Some([10, 0, 0, 1])))
+    assert pick_primary(ext, .Some(40)) == .Some(13)
+
+    // Network Bridge / NIC team: Ethernet that Windows says isn't hardware.
+    let bridge: Vec<net.Adapter> = [
+        nic(5, "Ethernet", "Realtek PCIe GbE Family Controller", IF_ETHERNET, true, .None, .None)
+        nic(9, "Network Bridge", "MAC Bridge Miniport", IF_ETHERNET, false, .Some(([192, 168, 0, 20], 24)), .Some([192, 168, 0, 1]))
+    ]
+    assert bridge[1].kind is .Virtual
+    assert pick_primary(bridge, .Some(9)) == .Some(9)
+
+    // Gateway off the adapter's subnet, or public: not a LAN.
+    let odd: Vec<net.Adapter> = [nic(9, "vEthernet (X)", "Hyper-V Virtual Ethernet Adapter", IF_ETHERNET, false, .Some(([192, 168, 0, 20], 24)), .Some([192, 168, 7, 1]))]
+    assert pick_primary(odd, .Some(9)) is .None
+    let public: Vec<net.Adapter> = [nic(9, "vEthernet (X)", "Hyper-V Virtual Ethernet Adapter", IF_ETHERNET, false, .Some(([25, 1, 2, 3], 8)), .Some([25, 255, 255, 254]))]
+    assert pick_primary(public, .Some(9)) is .None
+    // VPNs and overlays with a private on-link gateway are still never primary.
+    let vpns: Vec<net.Adapter> = [
+        nic(3, "Tailscale", "Tailscale Tunnel", IF_PROP_VIRTUAL, false, .Some(([10, 0, 0, 2], 24)), .Some([10, 0, 0, 1]))
+        nic(4, "WireGuard", "WireGuard Tunnel", IF_PROP_VIRTUAL, false, .Some(([10, 1, 0, 2], 24)), .Some([10, 1, 0, 1]))
+        nic(6, "Local Area Connection", "TAP-Windows Adapter V9", IF_ETHERNET, false, .Some(([10, 8, 0, 6], 24)), .Some([10, 8, 0, 5]))
+        nic(7, "ZeroTier One [x]", "ZeroTier Virtual Port", IF_ETHERNET, false, .Some(([192, 168, 9, 2], 24)), .Some([192, 168, 9, 1]))
+        nic(8, "Surfshark", "Surfshark Tunnel", IF_PROP_VIRTUAL, false, .Some(([10, 14, 0, 2], 16)), .Some([10, 14, 0, 1]))
+    ]
+    for a in vpns { assert a.kind is .Vpn && pick_primary(vpns, .Some(a.index)) is .None }
+}
+
+fn ip(s: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(s) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+test "adapters: Windows' stand-in DNS servers don't count" {
+    assert is_placeholder_dns(ip("fec0:0:0:ffff::1")) && is_placeholder_dns(ip("fec0:0:0:ffff::3"))
+    assert !is_placeholder_dns(ip("fec0:0:0:ffff::4")) && !is_placeholder_dns(ip("fec0:0:0:fffe::1")) && !is_placeholder_dns(ip("10.0.0.1"))
+}
+
+test "adapters: this PC, read twice" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let p = Poller.new()
+        assert p.notified
+        p.poll()
+        assert !p.adapters.is_empty() && p.adapters.len() == p.extra.len() && !p.hostname.is_empty()
+        // Everything known at the start comes from one list; it stays that list while nothing changes.
+        assert p.version >= 1
+        let loopback: u64 = 0
+        for a in p.adapters {
+            assert a.index != 0 && a.luid != 0 && !a.name.is_empty() && a.rx_ps == 0.0
+            if a.kind is .Loopback && a.up { loopback += 1; assert a.ipv4.contains((std.sys.Ipv4Addr.LOCALHOST, 8)) }
+        }
+        assert loopback >= 1
+        if p.primary is .Some(i) { assert i == 0 && p.adapters[0].up }
+        os.sleep_ms(120)
+        let bytes = p.adapters[0].rx_bytes
+        p.poll()
+        assert p.adapters[0].rx_bytes >= bytes && p.adapters[0].rx_ps >= 0.0
+        // A list with the same texts is taken over in place.
+        let (version, n) = (p.version, p.adapters.len())
+        assert p.read_adapters()
+        assert p.version == version && p.adapters.len() == n
+    } }
+}
+
+test "leases: only sensible ones" {
+    // Two IP_ADAPTER_INFO, at a made-up address.
+    let b: Vec<u8> = Vec.filled(1408, 0u8)
+    std.bytes.store_u64_le_slice(mut b, 0, 5000 + 704)
+    std.bytes.store_u64_le_slice(mut b, 416, 7)
+    b[424] = 1
+    std.bytes.store_u64_le_slice(mut b, 688, 100)
+    std.bytes.store_u64_le_slice(mut b, 696, 200)
+    std.bytes.store_u64_le_slice(mut b, 704 + 416, 8)
+    b[704 + 424] = 1
+    std.bytes.store_u64_le_slice(mut b, 704 + 688, 300)
+    assert leases_in(Block { at: 5000, bytes: b }) == [(7u32, 100u64, 200u64)]
+}

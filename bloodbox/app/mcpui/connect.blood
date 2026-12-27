@@ -1,0 +1,372 @@
+/// "Connect your AI": the AI apps on this PC with one button each, and the setup to copy for any other app. Port of
+/// src/mcpui/connect.rs.
+namespace mcpui.connect
+
+priv const PAD: f32 = mcpui.widgets.PAD
+priv const TILE: f32 = 30.0
+/// A row's height as it likes it, and what it can be squeezed or stretched to.
+priv const ROW: f32 = 50.0
+priv const ROW_MIN: f32 = 42.0
+priv const ROW_MAX: f32 = 59.0
+/// Another line of small text.
+priv const LINE: f32 = 15.0
+/// Air above and below the rows.
+priv const LIST_TOP: f32 = 2.0
+priv const LIST_END: f32 = 6.0
+priv const FOOT: f32 = 72.0
+priv const BUTTON: f32 = 98.0
+/// "Click again" goes back to "New key" after this.
+priv const ARMED: f32 = 4.0
+priv const KEY_ASK: str = "Click again: apps connected by address need the new one"
+
+/// An app, and when something began for it.
+struct Since { id: str, at: os.Instant }
+
+pub struct State {
+    /// The apps on this PC. They are looked for once the page is shown.
+    apps: Option<mcp.connect.Connector> = .None
+    list: mcp.connect.AiView = mcp.connect.AiView {}
+    /// "New key" was clicked once, and when.
+    armed: Option<os.Instant> = .None
+    /// Apps that were just set up, and since when: once one of them calls, it is simply connected.
+    fresh: Vec<Since> = []
+    /// The same for apps that are being set up.
+    busy: Vec<Since> = []
+    plan: Plan = Plan {}
+}
+
+/// What `track` looks for.
+@derive(Copy, Eq)
+priv enum Stage { Done, Working }
+
+priv fn Stage.is_at(s: Stage, link: mcp.connect.Link) -> bool { match s { .Done => link is .Done(_), .Working => link is .Working } }
+
+/// Keeps `list` to the apps that are at `stage`, each with the time that began.
+priv fn track(mut list: Vec<Since>, apps: [mcp.connect.AiApp], stage: Stage) needs { os.Host } {
+    list.retain { s => apps.any({ a => a.id == s.id && stage.is_at(a.link) }) }
+    for a in apps { if stage.is_at(a.link) && since(list, a.id) is .None { list.push(Since { id: a.id.clone(), at: os.now() }) } }
+}
+
+priv fn since(list: [Since], id: str) -> Option<os.Instant> {
+    for s in list { if s.id == id { return .Some(s.at) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+enum Mood { Quiet, On, Done, Care, Bad }
+
+@derive(Copy, Eq, Show)
+enum Button { Connect, Disconnect, Fix, Retry }
+
+fn Button.label(b: Button) -> str {
+    match b {
+        .Connect => "Connect"
+        .Disconnect => "Disconnect"
+        .Fix => "Fix"
+        .Retry => "Try again"
+    }
+}
+
+/// What a row says, added to `s`, and what it offers. `used`: this app has called since it was set up (seconds ago,
+/// number of calls).
+priv fn describe(mut s: str, link: mcp.connect.Link, used: Option<(u64, u32)>) -> (Mood, Option<Button>) {
+    if used is .Some(u) && (link is .Done(_) || link is .On) {
+        mcpui.widgets.say_activity(mut s, u.0, u.1)
+        return (.On, .Some(.Disconnect))
+    }
+    match link {
+        .Off => (.Quiet, .Some(.Connect))
+        .Working => { s.push("Setting it up…"); (.Quiet, .None) }
+        .Done(next) => { s.push(next); (.Done, .Some(.Disconnect)) }
+        .On => { s.push("Connected"); (.On, .Some(.Disconnect)) }
+        .Moved => { s.push("Set up for a "); s.push(brand.EXE); s.push(" in another place"); (.Care, .Some(.Fix)) }
+        .Failed(why) => { s.push(why); (.Bad, .Some(.Retry)) }
+    }
+}
+
+/// The next letter or digit of `s` from `at` on, as a small letter. 0 at the end.
+priv fn next_bare(s: str, mut at: u64) -> u32 {
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if std.text.is_alphanumeric(d.c) { return std.text.lower_char(d.c) }
+    }
+    0
+}
+
+/// The same app under the name it gives itself: "opencode" is OpenCode.
+priv fn same_name(a: str, b: str) -> bool {
+    let (i, j) = (0u64, 0u64)
+    loop {
+        let (x, y) = (next_bare(a, mut i), next_bare(b, mut j))
+        if x != y { return false }
+        if x == 0 { return true }
+    }
+}
+
+/// A row of the list; its app is the one at the same place in `State.list`.
+struct Row {
+    mood: Mood = .Quiet
+    button: Option<Button> = .None
+    text: Option<gui.Galley> = .None
+    full: str = ""
+}
+
+/// The panel's content for this frame, laid out for its width.
+struct Plan {
+    /// Only the first `count` count: the others keep their memory for later.
+    rows: Vec<Row> = []
+    /// Height of each row on top of the common one, for small text that takes more than one line.
+    more: Vec<f32> = []
+    looking: bool = false
+    under: gui.Galley = gui.Galley { rect: gui.ZERO_RECT }
+    head: f32 = 0.0
+}
+
+/// Height that shows everything.
+pub fn Plan.height(p: Plan) -> f32 { p.head + p.rows_h(ROW) + FOOT }
+
+/// Below this the panel is no use: a list needs room for two rows and a half.
+pub fn Plan.least(p: Plan) -> f32 { std.f32.min(p.height(), p.head + LIST_TOP + 2.5 * ROW_MIN + FOOT) }
+
+pub fn Plan.rows_h(p: Plan, row: f32) -> f32 {
+    let n: u64 = if p.more.len() > 0 { p.more.len() } else if p.looking { 3 } else { 1 }
+    LIST_TOP + n.to_f32() * row + sum(p.more) + LIST_END
+}
+
+priv fn sum(v: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for x in v { s += x }
+    s
+}
+
+/// Lays `st.plan` out for a panel `w` wide.
+pub fn plan(mut ui: gui.Ui, w: f32, mut st: State, v: mcp.McpView, cx: mcpui.Cx) needs { os.Host } {
+    let link = st.apps ?? mcp.connect.Connector.new(cx.hub.waker)
+    st.apps = .Some(link)
+    link.look()
+    link.sync(mut st.list)
+    track(mut st.fresh, st.list.apps, .Done)
+    track(mut st.busy, st.list.apps, .Working)
+    let text_w = w - 2.0 * PAD - TILE - 12.0 - BUTTON - 14.0
+    st.plan.more.clear()
+    for i in 0..st.list.apps.len() {
+        if i == st.plan.rows.len() { st.plan.rows.push(Row {}) }
+        let app = st.list.apps[i]
+        let used: Option<(u64, u32)> = .None
+        for c in v.clients {
+            if !same_name(c.name, app.name) { continue }
+            if since(st.fresh, app.id) is .Some(t) && !(c.last > t) { break }
+            used = .Some((mcpui.widgets.secs_since(c.last), c.calls))
+            break
+        }
+        st.plan.rows[i].full.clear()
+        let (mood, button) = describe(mut st.plan.rows[i].full, app.link, used)
+        let color = match mood {
+            .Quiet | .On => glass.text2()
+            .Done => mcpui.widgets.GOOD_TEXT
+            .Care => mcpui.widgets.CARE_TEXT
+            .Bad => mcpui.widgets.BAD_TEXT
+        }
+        let lead: f32 = if mood is .On | .Done { 14.0 } else { 0.0 }
+        // A reason has to be read whole; everything else fits on one line anyway.
+        let text: Option<gui.Galley> = if st.plan.rows[i].full.is_empty() { .None } else {
+            .Some(glass.wrapped(mut ui, st.plan.rows[i].full, text_w - lead, gui.font(11.5), color, if mood == .Bad { 3 } else { 2 }))
+        }
+        st.plan.more.push(if text is .Some(g) { (std.num.max(g.rows, 1) - 1).to_f32() * LINE } else { 0.0 })
+        st.plan.rows[i].mood = mood
+        st.plan.rows[i].button = button
+        st.plan.rows[i].text = text
+    }
+    // Where one line isn't enough, each sentence gets its own.
+    let under = small(mut ui, "One click for apps on this PC. Any other app that speaks MCP works too.", w)
+    if under.rows != 1 { under = small(mut ui, "One click for apps on this PC.\nAny other app that speaks MCP works too.", w) }
+    st.plan.under = under
+    st.plan.head = 14.0 + 21.0 + under.size().y + 8.0
+    st.plan.looking = st.list.looking
+}
+
+priv fn small(mut ui: gui.Ui, s: str, w: f32) -> gui.Galley { glass.wrapped(mut ui, s, w - 2.0 * PAD, gui.font(12.0), mcpui.widgets.small_print(), 3) }
+
+pub fn show(mut ui: gui.Ui, r: gui.Rect, mut st: State, mut settle: mcpui.page.Settle, mut cx: mcpui.Cx) needs { os.Host, desk.Pc } {
+    netui.widgets.panel(mut ui, r)
+    let _ = mcpui.widgets.heading(mut ui, r, "Connect your AI", .Some(st.plan.under))
+    // "Another app" comes right after the others, and stays in place below them when they have to scroll.
+    let room = r.height() - st.plan.head - FOOT
+    let row = if st.plan.more.is_empty() { ROW } else { row_height(room, st.plan.more) }
+    let list = gui.rect_at(gui.pos2(r.left(), r.top() + st.plan.head), r.width(), std.f32.min(st.plan.rows_h(row), room))
+    let foot = gui.rect_at(list.left_bottom(), r.width(), FOOT)
+    if st.plan.more.len() > 0 { rows(mut ui, list, row, st, mut settle) } else if st.plan.looking { looking(mut ui, list) } else {
+        let _ = ui.text(list.center().add(0.0, -2.0), .Center, "No AI apps found on this PC", gui.font_sb(13.0), glass.text2())
+    }
+    mcpui.widgets.hairline(mut ui, r.left() + PAD, r.right() - PAD, foot.top())
+    another(mut ui, foot, mut st, mut settle, mut cx)
+}
+
+/// Rows as they will look, while the first look at what is installed goes on.
+priv fn looking(mut ui: gui.Ui, list: gui.Rect) {
+    for i in 0..3u64 {
+        let mid = list.top() + (i.to_f32() + 0.5) * ROW
+        if mid + 16.0 > list.bottom() { break }
+        let k: f32 = if i == 0 { 1.0 } else if i == 1 { 0.65 } else { 0.35 }
+        let t = gui.rect_around(gui.pos2(list.left() + PAD + TILE / 2.0, mid), TILE, TILE)
+        ui.rect(t, 9.0, glass.white((14.0 * k).to_u8()))
+        let x = t.right() + 12.0
+        if i == 0 {
+            let g = ui.line_of("Looking for AI apps…", gui.font(12.5), glass.text2())
+            let _ = mcpui.widgets.put(mut ui, x, mid, g)
+        } else {
+            ui.rect(gui.rect_at(gui.pos2(x, mid - 11.0), 96.0, 9.0), 4.5, glass.white((13.0 * k).to_u8()))
+            ui.rect(gui.rect_at(gui.pos2(x, mid + 4.0), 150.0, 7.0), 3.5, glass.white((9.0 * k).to_u8()))
+        }
+        ui.rect(gui.rect_at(gui.pos2(list.right() - PAD - BUTTON, mid - 14.0), BUTTON, 28.0), 14.0, glass.white((9.0 * k).to_u8()))
+    }
+}
+
+priv fn rows(mut ui: gui.Ui, list: gui.Rect, row: f32, st: State, mut settle: mcpui.page.Settle) needs { os.Host, desk.Pc } {
+    ui.begin_scope(list)
+    ui.begin_scroll(ui.id().with("ai-apps"))
+    let (all, _) = ui.allocate(list.width(), st.plan.rows_h(row), .Hover)
+    let y = all.top() + LIST_TOP
+    for i in 0..st.plan.more.len() {
+        let r = gui.rect_at(gui.pos2(all.left(), y), all.width(), row + st.plan.more[i])
+        y = r.bottom()
+        if !ui.is_visible(r) { continue }
+        if i > 0 { mcpui.widgets.hairline(mut ui, r.left() + PAD + TILE + 12.0, r.right() - PAD, r.top()) }
+        ui.begin_region(r)
+        ui.multiply_opacity(mcpui.widgets.in_view(r, ui.clip))
+        app_row(mut ui, r, i, st, mut settle)
+        let _ = ui.end_region()
+    }
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+/// The common height of the rows in a list `room` high; `more` is what each needs on top of it. They fill the list
+/// within reason. If they don't fit, the last one in view is cut in the middle, so it is plain that there are more.
+priv fn row_height(room: f32, more: [f32]) -> f32 {
+    let fill = (room - LIST_TOP - LIST_END - sum(more)) / std.num.max(more.len(), 1).to_f32()
+    if fill >= ROW_MIN { return std.f32.min(fill, ROW_MAX) }
+    let (best, least) = (ROW, std.f32.INFINITY)
+    for i in 0..35 {
+        let row = ROW_MIN + i.to_f32() / 2.0
+        let o = off(row, room, more)
+        if o < least { least = o; best = row }
+    }
+    best
+}
+
+/// How far the edge of the list is from the middle of the row it cuts, as a part of that row.
+priv fn off(row: f32, room: f32, more: [f32]) -> f32 {
+    let y = LIST_TOP
+    for m in more {
+        let h = row + m
+        if y + h > room { return std.f32.abs((room - y) / h - 0.5) }
+        y += h
+    }
+    1.0
+}
+
+priv fn app_row(mut ui: gui.Ui, r: gui.Rect, i: u64, st: State, mut settle: mcpui.page.Settle) needs { os.Host, desk.Pc } {
+    let app = st.list.apps[i]
+    let it = st.plan.rows[i]
+    let id = gui.id("ai-app").with(app.id)
+    let mid = r.center().y
+    let t = gui.rect_around(gui.pos2(r.left() + PAD + TILE / 2.0, mid), TILE, TILE)
+    // By id: the colours tell apart what starts with the same letter.
+    glass.monogram(mut ui, t, app.id)
+    let x = t.right() + 12.0
+    let name = ui.line_of(app.name, gui.font_sb(13.5), glass.TEXT)
+    let small: f32 = if it.text is .Some(g) { g.size().y } else { 0.0 }
+    let name_h = name.size().y
+    let top = mid - (name_h + small) / 2.0
+    ui.galley(gui.pos2(x, top), name)
+    if it.text is .Some(g) {
+        let tx = x
+        let line = top + name_h + ui.fonts.first_row(g) / 2.0
+        if it.mood == .On {
+            mcpui.widgets.dot(mut ui, gui.pos2(x + 4.0, line + 0.5), glass.GREEN)
+            tx += 14.0
+        }
+        if it.mood == .Done {
+            mcpui.widgets.check(mut ui, gui.pos2(x + 5.0, line + 0.5), mcpui.widgets.GOOD_TEXT)
+            tx += 14.0
+        }
+        let tr = gui.rect_at(gui.pos2(tx, top + name_h), g.size().x, g.size().y)
+        ui.galley(tr.min, g)
+        mcpui.widgets.full_on_hover(mut ui, tr, id.with("text"), g, it.full)
+    }
+    let br = gui.rect_around(gui.pos2(r.right() - PAD - BUTTON / 2.0, mid), BUTTON, 28.0)
+    let .Some(b) = it.button else {
+        mcpui.widgets.busy_dots(mut ui, br.center(), glass.BLUE, if since(st.busy, app.id) is .Some(t) { mcpui.widgets.age_of(t) } else { 0.0 })
+        return
+    }
+    let tone: glass.Tone = if b is .Connect | .Fix { .Accent } else { .Glass }
+    let resp = mcpui.widgets.small_button(mut ui, id.with("do"), br, b.label(), 12.5, tone, false)
+    if !settle.takes(ui, resp) { return }
+    if st.apps is .Some(c) { if b == .Disconnect { c.disconnect(app.id) } else { c.connect(app.id) } }
+    ui.request_repaint()
+}
+
+/// The button `label`, which ends at `right`. Whether it was clicked, and where the next one ends.
+priv fn copy_button(mut ui: gui.Ui, right: f32, top: f32, label: str) -> (bool, f32) {
+    let w = mcpui.widgets.width(mut ui, label, gui.font_sb(12.5)) + 26.0
+    let br = gui.rect_at(gui.pos2(right - w, top + 8.0), w, 27.0)
+    (mcpui.widgets.small_button(mut ui, gui.id("ai-copy").with(label), br, label, 12.5, .Glass, false).clicked, br.left() - 7.0)
+}
+
+/// The last row, always there: the setup for any other app, and a new key.
+priv fn another(mut ui: gui.Ui, r: gui.Rect, mut st: State, mut settle: mcpui.page.Settle, mut cx: mcpui.Cx) needs { os.Host, desk.Pc } {
+    let right = r.right() - PAD
+    let mid = r.top() + 34.0
+    let t = gui.rect_around(gui.pos2(r.left() + PAD + TILE / 2.0, mid), TILE, TILE)
+    mcpui.widgets.tile(mut ui, t, mcpui.widgets.NEUTRAL, .Plus)
+    let x = t.right() + 12.0
+    let name = ui.line_of("Another app", gui.font_sb(13.5), glass.TEXT)
+    let _ = mcpui.widgets.put(mut ui, x, mid - 9.5, name)
+
+    let (address, next) = copy_button(mut ui, right, r.top(), "Copy address")
+    let (all, _) = copy_button(mut ui, next, r.top(), "Copy setup")
+    if all {
+        ui.copy_text(mcp.connect.setup_text())
+        cx.toast("Setup copied")
+    }
+    if address {
+        let (at, key) = cx.hub.address()
+        ui.copy_text(mcp.connect.setup_by_address(at, key))
+        cx.toast("Address and key copied. Treat the key like a password.")
+    }
+
+    // "New key" grows over the small text while it asks for the second click.
+    let left: f32 = if st.armed is .Some(t) { ARMED - mcpui.widgets.age_of(t) } else { 0.0 }
+    let asking = left > 0.0
+    if asking { ui.request_repaint_after((left + 0.03).to_f64()) } else { st.armed = .None }
+    let size: f32 = 12.0
+    if asking {
+        size = 10.0
+        for s in [12.0f32, 11.5, 11.0, 10.5] { if ask_w(mut ui, s) <= right - x + 4.0 { size = s; break } }
+    }
+    let label = if asking { KEY_ASK } else { "New key" }
+    let want = if asking { ask_w(mut ui, size) } else { mcpui.widgets.width(mut ui, label, gui.font_sb(12.0)) + 24.0 }
+    let id = gui.id("ai-new-key")
+    let w = ui.animate_value(id.with("w"), want, 0.16)
+    let kr = gui.rect_at(gui.pos2(right - w, r.top() + 39.0), w, 22.0)
+
+    let g = glass.elided(mut ui, "Paste the setup into its MCP settings.", right - x, gui.font(11.5), glass.text2())
+    let solid = ui.fade
+    ui.multiply_opacity(std.f32.clamp((kr.left() - x - g.size().x) / 18.0, 0.0, 1.0))
+    let _ = mcpui.widgets.put(mut ui, x, mid + 8.5, g)
+    ui.fade = solid
+
+    let resp = mcpui.widgets.small_button(mut ui, id, kr, label, size, if asking { .Danger } else { .Glass }, asking)
+    if !settle.takes(ui, resp) { return }
+    if asking {
+        st.armed = .None
+        cx.hub.new_key()
+        cx.toast("New key made. Copy the address again for apps that use it.")
+    } else { st.armed = .Some(os.now()) }
+    ui.request_repaint()
+}
+
+/// Width of the "New key" button while it asks.
+priv fn ask_w(mut ui: gui.Ui, size: f32) -> f32 { mcpui.widgets.width(mut ui, KEY_ASK, gui.font_sb(size)) + 22.0 }

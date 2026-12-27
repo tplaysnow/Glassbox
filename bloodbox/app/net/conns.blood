@@ -1,0 +1,271 @@
+/// This PC's TCP and UDP endpoints with their owning processes (like netstat -ano / TCPView). Port of
+/// `src/net/conns.rs`.
+namespace net.conns
+
+/// How often this PC's own addresses and on-link prefixes are re-read, in seconds.
+priv const LOCAL_REFRESH: f64 = 20.0
+
+priv const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+priv const TCP_TABLE_OWNER_PID_ALL: i32 = 5
+priv const UDP_TABLE_OWNER_PID: i32 = 1
+
+/// Reads the table again and again, keeping its buffer and what it knows about this PC's own addresses.
+pub struct Reader {
+    /// One buffer reused for all four tables (grows to the largest, never shrinks).
+    priv buf: Vec<u8> = []
+    priv local: Local = Local {}
+}
+
+pub fn Reader.new() -> Reader { Reader {} }
+
+/// This PC's own addresses and the prefixes it is directly attached to.
+struct Local {
+    addrs: Vec<std.sys.IpAddr> = []
+    nets: Vec<(std.sys.IpAddr, u8)> = []
+    at: Option<os.Instant> = .None
+}
+
+/// All TCP (v4+v6) connections and listeners and UDP (v4+v6) endpoints. `remote_host` is left None.
+/// For a single look; a worker that looks every second keeps a `Reader`.
+pub fn snapshot() -> Result<Vec<net.Conn>, str> needs { os.Host } {
+    let r = Reader {}
+    let out: Vec<net.Conn> = []
+    match r.read(mut out) { .Ok(_) => .Ok(out), .Err(e) => .Err(e) }
+}
+
+/// Puts the table of this moment into `out`, sorted by process, protocol and addresses.
+pub fn Reader.read(mut r: Reader, mut out: Vec<net.Conn>) -> Result<(), str> needs { os.Host } {
+    out.clear()
+    let stale = if r.local.at is .Some(t) { t.elapsed() >= LOCAL_REFRESH } else { true }
+    if stale { r.local = read_local() }
+
+    // IPv4 TCP is the core table: failing to read it is an error. The others count as empty when
+    // their stack is absent (e.g. IPv6 disabled reports "not supported").
+    let e = fetch(mut r.buf, true, os.AF_INET)
+    if e != 0 { return .Err("Couldn't read the TCP connection table (error $e).") }
+    let n = rows(r.buf, 24)
+    out.reserve(n * 2 + 64)
+    for i in 0..n {
+        let at = 4 + i * 24
+        let local = std.sys.SocketAddr.V4 { ip: os.ipv4_in(r.buf, at + 4), port: port(r.buf, at + 8) }
+        let remote = std.sys.SocketAddr.V4 { ip: os.ipv4_in(r.buf, at + 12), port: port(r.buf, at + 16) }
+        out.push(tcp(local, remote, std.bytes.load_u32_le(r.buf, at), std.bytes.load_u32_le(r.buf, at + 20), r.local))
+    }
+
+    e = fetch(mut r.buf, true, os.AF_INET6)
+    if missing(e) { return .Err("Couldn't read the IPv6 TCP connection table (error $e).") }
+    if e == 0 {
+        for i in 0..rows(r.buf, 56) {
+            let at = 4 + i * 56
+            let (local, remote) = (v6sock(r.buf, at, at + 20, at + 16), v6sock(r.buf, at + 24, at + 44, at + 40))
+            out.push(tcp(local, remote, std.bytes.load_u32_le(r.buf, at + 48), std.bytes.load_u32_le(r.buf, at + 52), r.local))
+        }
+    }
+
+    e = fetch(mut r.buf, false, os.AF_INET)
+    if missing(e) { return .Err("Couldn't read the UDP endpoint table (error $e).") }
+    if e == 0 {
+        for i in 0..rows(r.buf, 12) {
+            let at = 4 + i * 12
+            out.push(udp(.V4 { ip: os.ipv4_in(r.buf, at), port: port(r.buf, at + 4) }, std.bytes.load_u32_le(r.buf, at + 8)))
+        }
+    }
+
+    e = fetch(mut r.buf, false, os.AF_INET6)
+    if missing(e) { return .Err("Couldn't read the IPv6 UDP endpoint table (error $e).") }
+    if e == 0 {
+        for i in 0..rows(r.buf, 28) {
+            let at = 4 + i * 28
+            out.push(udp(v6sock(r.buf, at, at + 20, at + 16), std.bytes.load_u32_le(r.buf, at + 24)))
+        }
+    }
+
+    out.sort_by() { a, b => order(a, b) }
+    .Ok(())
+}
+
+/// By process, then TCP before UDP, then local and remote address.
+pub fn order(a: net.Conn, b: net.Conn) -> std.Ordering {
+    let by_pid = std.Ord.cmp(a.pid, b.pid)
+    if !(by_pid is .Equal) { return by_pid }
+    let by_proto = std.Ord.cmp(a.proto is .Udp, b.proto is .Udp)
+    if !(by_proto is .Equal) { return by_proto }
+    let by_local = std.Ord.cmp(a.local, b.local)
+    if by_local is .Equal { std.Ord.cmp(a.remote, b.remote) } else { by_local }
+}
+
+/// Moves the names found earlier from `old` to the same connections in `new` (both sorted), so that a steady
+/// table makes no new text.
+pub fn carry_names(mut old: Vec<net.Conn>, mut new: Vec<net.Conn>) {
+    let i: u64 = 0
+    for j in 0..new.len() {
+        while i < old.len() && order(old[i], new[j]) is .Less { i += 1 }
+        if i == old.len() { return }
+        if old[i].remote_host is .Some(_) && order(old[i], new[j]) is .Equal {
+            new[j].remote_host = std.mem.take(mut old[i].remote_host)
+            i += 1
+        }
+    }
+}
+
+/// Makes `to` the same as `from`, creating only the texts that are new.
+pub fn copy_into(mut to: Vec<net.Conn>, from: Vec<net.Conn>) {
+    let same = to.len() == from.len()
+    for i in 0..from.len() {
+        if !same { break }
+        same = order(to[i], from[i]) is .Equal
+    }
+    if same {
+        // Nothing came or went, as most of the time.
+        for i in 0..from.len() {
+            to[i].state = from[i].state
+            to[i].scope = from[i].scope
+            if to[i].remote_host != from[i].remote_host { to[i].remote_host = from[i].remote_host.clone() }
+        }
+        return
+    }
+    let next: Vec<net.Conn> = Vec.with_capacity(from.len())
+    for c in from {
+        next.push(net.Conn { proto: c.proto, local: c.local, remote: c.remote, state: c.state, pid: c.pid, scope: c.scope })
+    }
+    carry_names(mut to, mut next)
+    for i in 0..from.len() {
+        if next[i].remote_host != from[i].remote_host { next[i].remote_host = from[i].remote_host.clone() }
+    }
+    to = move next
+}
+
+/// Reset an established IPv4 TCP connection (SetTcpEntry DELETE_TCB). Needs administrator rights.
+pub fn close(c: net.Conn) -> Result<(), str> needs { os.Host } {
+    let row = match row_of(c) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    match os.Net.set_tcp_entry(row) {
+        0 => .Ok(())
+        5 | 317 => .Err("Closing connections needs administrator rights. Use Run as administrator on the Processes tab.")
+        1168 => .Err("That connection has already closed.")
+        87 => .Err("Windows couldn't find that connection (error 87); it may have just closed.")
+        e => .Err("Windows couldn't close the connection (error $e).")
+    }
+}
+
+/// What to tell Windows to delete, or why that can't be.
+fn row_of(c: net.Conn) -> Result<os.TcpRow, str> {
+    let .V4 { ip, port } = c.local else { return .Err("Only IPv4 TCP connections can be closed.") }
+    if c.proto is .Udp { return .Err("Only IPv4 TCP connections can be closed.") }
+    match c.remote {
+        // 12: MIB_TCP_STATE_DELETE_TCB
+        .Some(.V4 { ip: to, port: to_port }) => .Ok(os.TcpRow {
+            state: 12, local: ip.bits().swap_bytes(), local_port: port.swap_bytes().to_u32()
+            remote: to.bits().swap_bytes(), remote_port: to_port.swap_bytes().to_u32()
+        })
+        .Some(.V6 { .. }) => .Err("Only IPv4 TCP connections can be closed.")
+        .None => .Err("A listening port can't be closed; end its process instead.")
+    }
+}
+
+// ------------------------------------------------------------------ table plumbing
+
+/// Reads one table into `buf`, growing it when it is too small. Answers Windows' error, 0 when all is well.
+priv fn fetch(mut buf: Vec<u8>, is_tcp: bool, family: u32) -> u32 needs { os.Host } {
+    if buf.is_empty() { buf = Vec.filled(16 * 1024, 0u8) }
+    for _i in 0..6u64 {
+        let size = buf.len().to_u32()
+        let e = if is_tcp { os.Net.tcp_table(mut buf, mut size, 0, family, TCP_TABLE_OWNER_PID_ALL, 0) } else { os.Net.udp_table(mut buf, mut size, 0, family, UDP_TABLE_OWNER_PID, 0) }
+        if e != ERROR_INSUFFICIENT_BUFFER { return e }
+        // Headroom so a table that grows between the two calls doesn't need a third.
+        let want = std.num.max(size.to_u64(), buf.len() + 4)
+        buf = Vec.filled(want + want / 8 + 4096, 0u8)
+    }
+    ERROR_INSUFFICIENT_BUFFER
+}
+
+/// A real failure, not a protocol that this PC doesn't have.
+priv fn missing(e: u32) -> bool { e != 0 && e != os.ERROR_NOT_SUPPORTED && e != os.ERROR_INVALID_PARAMETER }
+
+/// How many rows of `size` bytes the table in `buf` holds: the entry count, then the rows at byte offset 4.
+priv fn rows(buf: Vec<u8>, size: u64) -> u64 { std.num.min(std.bytes.load_u32_le(buf, 0).to_u64(), (buf.len() - 4) / size) }
+
+/// Port in network byte order in the low 16 bits.
+priv fn port(b: Vec<u8>, at: u64) -> u16 { std.bytes.load_u16_be(b, at) }
+
+priv fn v6sock(b: Vec<u8>, ip_at: u64, port_at: u64, scope_at: u64) -> std.sys.SocketAddr {
+    .V6 { ip: os.ipv6_in(b, ip_at), port: port(b, port_at), scope_id: std.bytes.load_u32_le(b, scope_at) }
+}
+
+fn tcp_state(s: u32) -> net.TcpState {
+    match s {
+        1 => .Closed
+        2 => .Listen
+        3 => .SynSent
+        4 => .SynReceived
+        5 => .Established
+        6 => .FinWait1
+        7 => .FinWait2
+        8 => .CloseWait
+        9 => .Closing
+        10 => .LastAck
+        11 => .TimeWait
+        12 => .DeleteTcb
+        _ => .Unknown
+    }
+}
+
+fn tcp(local: std.sys.SocketAddr, remote: std.sys.SocketAddr, state: u32, pid: u32, me: Local) -> net.Conn {
+    let s = tcp_state(state)
+    let no_peer = s is .Listen || (net.addr.is_unspecified(remote.ip()) && remote.port() == 0)
+    net.Conn {
+        proto: .Tcp, local, remote: if no_peer { .None } else { .Some(remote) }, state: .Some(s), pid
+        scope: if no_peer { bound_scope(local.ip()) } else { remote_scope(remote.ip(), me) }
+    }
+}
+
+priv fn udp(local: std.sys.SocketAddr, pid: u32) -> net.Conn { net.Conn { proto: .Udp, local, pid, scope: bound_scope(local.ip()) } }
+
+// ------------------------------------------------------------------ scope
+
+/// Who can reach a listener / UDP endpoint, judged by the address it is bound to.
+fn bound_scope(at: std.sys.IpAddr) -> net.Scope {
+    let ip = net.addr.unmap(at)
+    if net.addr.is_unspecified(ip) { .Any } else if net.addr.is_loopback(ip) { .Loopback } else if private_ip(ip) { .Lan } else { .Internet }
+}
+
+/// Where the other end of a connection is.
+fn remote_scope(at: std.sys.IpAddr, me: Local) -> net.Scope {
+    let ip = net.addr.unmap(at)
+    if net.addr.is_unspecified(ip) { return .Any }
+    // A connection to one of this PC's own addresses never leaves the machine.
+    if net.addr.is_loopback(ip) || me.addrs.contains(ip) { return .Loopback }
+    if private_ip(ip) { return .Lan }
+    for n in me.nets { if net.addr.in_prefix(ip, n.0, n.1) { return .Lan } }
+    .Internet
+}
+
+/// RFC 1918, link-local, ULA and multicast/broadcast: never routed past the local network.
+fn private_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => net.is_private(v) || net.is_link_local(v) || net.addr.is_multicast(v) || net.addr.is_broadcast(v)
+        .V6(v) => net.addr.is_local6(v) || net.addr.is_link_local6(v) || net.addr.is_multicast6(v)
+    }
+}
+
+/// This PC's unicast addresses and the on-link prefixes narrow enough to be a real link
+/// (so a public IPv6 /64 or a directly attached public subnet counts as the local network).
+priv fn read_local() -> Local needs { os.Host } {
+    let local = Local { at: .Some(os.now()) }
+    let table: u64 = 0
+    if os.Net.unicast_table(os.AF_UNSPEC, mut table) != 0 || table == 0 { return local }
+    // MIB_UNICASTIPADDRESS_ROW: 80 bytes, the address first, OnLinkPrefixLength at 60, DadState at 64.
+    let n = os.load_u32(table).to_u64()
+    let all = os.bytes_at(table + 8, n * 80)
+    os.Net.free_table(table)
+    for i in 0..n {
+        let row = all.view_of()[i * 80..(i + 1) * 80]
+        let .Some(ip) = os.sock_ip(row) else { continue }
+        if net.addr.is_loopback(ip) || net.addr.is_unspecified(ip) { continue }
+        local.addrs.push(ip)
+        let len = row[60]
+        let real_link = if ip is .V4(_) { len >= 8 && len < 32 } else { len >= 48 && len < 128 }
+        // 4: IpDadStatePreferred
+        if std.bytes.load_u32_le(row, 64) == 4 && real_link && !private_ip(ip) { local.nets.push((ip, len)) }
+    }
+    local
+}

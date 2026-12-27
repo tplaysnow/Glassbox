@@ -1,0 +1,379 @@
+/// Text fields of one line. Port of egui's widgets/text_edit (builder.rs, text_buffer.rs, state.rs),
+/// text_selection (cursor_range.rs, visuals.rs) and util/undoer.rs, for what the app uses:
+/// `TextEdit::singleline(..).frame(false).margin(Margin::ZERO)` put into a rectangle.
+namespace gui
+
+/// A selection: from where it started to where the cursor is. Counted in characters.
+@derive(Copy, Eq)
+priv struct Selection { from: u64 = 0, cursor: u64 = 0 }
+
+priv fn lower(s: Selection) -> u64 { std.num.min(s.from, s.cursor) }
+priv fn upper(s: Selection) -> u64 { std.num.max(s.from, s.cursor) }
+priv fn caret(at: u64) -> Selection { Selection { from: at, cursor: at } }
+
+@derive(Eq)
+priv struct Version { sel: Selection, text: str }
+
+/// What was typed, in steps: a step ends when nothing changes for a second, or after half a minute.
+priv struct Undoer {
+    undos: Vec<Version> = []
+    redos: Vec<Version> = []
+    /// A text that hasn't settled yet, since when it changes and when it changed last.
+    fresh: Option<Version> = .None
+    since: f64 = 0.0
+    changed: f64 = 0.0
+}
+priv const MAX_UNDOS: u64 = 100
+
+priv fn is_version(v: Version, sel: Selection, text: str) -> bool { v.sel == sel && v.text == text }
+priv fn on_top(v: Vec<Version>, sel: Selection, text: str) -> bool { v.len() > 0 && is_version(v[v.len() - 1], sel, text) }
+
+priv fn add_undo(mut u: Undoer, sel: Selection, text: str) {
+    if !on_top(u.undos, sel, text) { u.undos.push(Version { sel, text: text.clone() }) }
+    if u.undos.len() > MAX_UNDOS { u.undos.drop_front(u.undos.len() - MAX_UNDOS) }
+    u.fresh = .None
+}
+
+/// Tells how things are now, twice a frame.
+priv fn feed(mut u: Undoer, now: f64, sel: Selection, text: str) {
+    if u.undos.len() == 0 { add_undo(mut u, sel, text); return }
+    if on_top(u.undos, sel, text) { u.fresh = .None; return }
+    u.redos.clear()
+    let same = match u.fresh { .None => { u.since = now; false }, .Some(v) => is_version(v, sel, text) }
+    if same {
+        if (now - u.changed).to_f32() >= 1.0 { add_undo(mut u, sel, text) }
+        return
+    }
+    if u.fresh is .Some(_) && (now - u.since).to_f32() >= 30.0 { add_undo(mut u, sel, text); return }
+    u.changed = now
+    u.fresh = .Some(Version { sel, text: text.clone() })
+}
+
+/// Moves the last step from `from` to `to`.
+priv fn move_top(mut from: Vec<Version>, mut to: Vec<Version>) { if from.try_pop() is .Some(v) { to.push(v) } }
+
+priv fn undo(mut u: Undoer, mut sel: Selection, mut text: str) -> bool {
+    let known = on_top(u.undos, sel, text)
+    if u.undos.len() == 0 || u.undos.len() == 1 && known { return false }
+    u.fresh = .None
+    if known { move_top(mut u.undos, mut u.redos) } else { u.redos.push(Version { sel, text: text.clone() }) }
+    go_to_top(u.undos, mut sel, mut text)
+    true
+}
+
+priv fn redo(mut u: Undoer, mut sel: Selection, mut text: str) -> bool {
+    if u.undos.len() > 0 && !on_top(u.undos, sel, text) { u.redos.clear(); return false }
+    if u.redos.len() == 0 { return false }
+    move_top(mut u.redos, mut u.undos)
+    go_to_top(u.undos, mut sel, mut text)
+    true
+}
+
+priv fn go_to_top(v: Vec<Version>, mut sel: Selection, mut text: str) {
+    sel = v[v.len() - 1].sel
+    text = v[v.len() - 1].text.clone()
+}
+
+/// What a field remembers between frames.
+priv struct FieldState {
+    sel: Option<Selection> = .None
+    /// How far a long text is scrolled to the left.
+    offset: f32 = 0.0
+    /// When something happened last: the cursor blinks from then on.
+    used: f64 = 0.0
+    undoer: Undoer = Undoer {}
+    /// An input method is at work, and what was selected before its last text.
+    ime: bool = false
+    ime_sel: Selection = Selection {}
+}
+
+/// How a text field looks.
+pub struct FieldStyle {
+    pub font: Font
+    /// The hint's.
+    pub hint_color: Color = TEXT_COLOR
+    pub color: Color = TEXT_COLOR
+    /// The most characters that fit in.
+    pub limit: u64 = 0xFFFF_FFFF_FFFF
+}
+
+priv fn field_line(mut ui: Ui, text: str, f: Font, color: Color) -> Galley {
+    if !text.contains("\n") { return ui.fonts.simple(text, f, color) }
+    let j = job(text, f, color)
+    j.break_on_newline = false
+    ui.layout(j)
+}
+
+/// A field for one line of text that fills `r`. `hint` shows while it is empty. `changed` says that `text` is different now. Ask
+/// `ui.has_focus(id)` and `ui.lost_focus(id)` for the rest.
+pub fn Ui.text_field(mut ui: Ui, r: Rect, id: Id, mut text: str, hint: str, style: FieldStyle) -> Response {
+    open_scope(mut ui, r, true)
+    let row_h = ui.fonts.row_height(style.font)
+    let width = std.f32.max(ui.available_width(), 24.0)
+    let g = field_line(mut ui, text, style.font, style.color)
+    let (_, space) = take_space(mut ui, width, std.f32.max(g.rect.height(), row_h))
+    let resp = ui.interact(space, id, .ClickDrag)
+    // Space and Enter are for the text.
+    resp.clicked = resp.clicked_by_mouse
+
+    let s = FieldState {}
+    if ui.fields.remove(id) is .Some(old) { s = old }
+    let n = ui.fonts.chars(g)
+    if resp.pos is .Some(p) {
+        let at = ui.fonts.cursor_at(g, Vec2 { x: p.x - space.min.x + s.offset, y: p.y - space.min.y })
+        if pointer_selects(ui, resp, mut s, text, n, at) || resp.clicked {
+            ui.request_focus(id)
+            s.used = ui.time
+        }
+    }
+    if resp.hovered { ui.set_cursor(.Text) }
+
+    let before = kept_in(s.sel, n)
+    let sel = before
+    if ui.has_focus(id) {
+        set_key_lock(mut ui, id, KeyLock { side: true, updown: true })
+        // A field that gets the focus has its cursor at the end.
+        let now = before ?? caret(n)
+        resp.changed = type_into(mut ui, mut s, mut text, mut now, id, style.limit)
+        sel = .Some(now)
+        if resp.changed { g = field_line(mut ui, text, style.font, style.color) }
+    }
+    let focused = ui.has_focus(id)
+    let moved = before is .Some(a) && sel is .Some(b) && a != b
+    if moved || resp.changed { s.used = ui.time }
+
+    // Keep the cursor in sight.
+    let cursor_x: f32 = if focused && sel is .Some(c) { ui.fonts.cursor_rect(g, c.cursor).min.x } else { 0.0 }
+    if cursor_x < s.offset { s.offset = cursor_x } else if cursor_x > s.offset + width { s.offset = cursor_x - width }
+    s.offset = std.f32.max(std.f32.min(s.offset, g.rect.width() - width), 0.0)
+
+    if ui.is_visible(space) { paint_field(mut ui, s, space, g, if text.is_empty() { hint } else { "" }, style, if focused { sel } else { .None }, moved || resp.changed, row_h) }
+    // An input method starts afresh in a field that gets the focus or loses it.
+    if s.ime && ui.has_focus(id) != ui.had_focus(id) {
+        s.ime = false
+        if s.sel is .Some(x) { s.sel = .Some(caret(x.cursor)) }
+    }
+    let _ = ui.fields.put(id, s)
+    let _ = ui.end_scope()
+    resp
+}
+
+/// Where the user types: the field with the focus, for the windows of an input method (`PlatformOutput::ime`).
+pub fn Ui.typing_at(ui: Ui) -> Option<Rect> {
+    let .Some(id) = ui.focus.now else { return .None }
+    if !ui.fields.contains(id) { return .None }
+    if widget_of(ui.widgets, id) is .Some(w) { .Some(w.rect) } else { .None }
+}
+
+/// Selects everything in the field `id`, for renaming.
+pub fn Ui.select_all(mut ui: Ui, id: Id, text: str) {
+    let all = Selection { from: 0, cursor: text.char_count() }
+    if ui.fields.index_of_opt(id) is .Some(i) {
+        let states = ui.fields.values_view_mut()
+        states[i].sel = .Some(all)
+    } else { ui.fields.insert(id, FieldState { sel: .Some(all) }) }
+}
+
+priv fn kept_in(sel: Option<Selection>, n: u64) -> Option<Selection> {
+    if sel is .Some(s) { .Some(Selection { from: std.num.min(s.from, n), cursor: std.num.min(s.cursor, n) }) } else { .None }
+}
+
+/// Selects with the mouse: `at` is the character under it.
+priv fn pointer_selects(ui: Ui, r: Response, mut s: FieldState, text: str, n: u64, at: u64) -> bool {
+    if r.double_clicked {
+        let (from, to) = word_around(text, at)
+        s.sel = .Some(Selection { from, cursor: to })
+        return true
+    }
+    // The line, and there is only one.
+    if r.triple_clicked { s.sel = .Some(Selection { from: 0, cursor: n }); return true }
+    let old = kept_in(s.sel, n)
+    if r.hovered && ui.pointer.any_pressed() {
+        s.sel = .Some(if ui.mods.shift && old is .Some(o) { Selection { from: o.from, cursor: at } } else { caret(at) })
+        return true
+    }
+    if !r.dragged { return false }
+    if old is .Some(o) { s.sel = .Some(Selection { from: o.from, cursor: at }) }
+    true
+}
+
+/// Reads the keys. True if the text changed.
+priv fn type_into(mut ui: Ui, mut s: FieldState, mut text: str, mut sel: Selection, id: Id, limit: u64) -> bool {
+    feed(mut s.undoer, ui.time, sel, text)
+    let changed = false
+    // While an input method is at work, what it says comes first, and the keys that are for it do nothing here.
+    let composing = s.ime
+    let turns: u64 = if composing { 2 } else { 1 }
+    let n = ui.events.len()
+    let i: u64 = 0
+    while i < n * turns {
+        let e = i % n
+        if composing && ((ui.events[e] is .Ime(_)) != (i < n) || is_for_ime(ui.events[e])) { i += 1; continue }
+        match ui.events[e] {
+            .Copy => { if sel.from != sel.cursor { ui.copied = .Some(selected(text, sel)) } }
+            .Cut => {
+                if sel.from != sel.cursor {
+                    ui.copied = .Some(selected(text, sel))
+                    sel = caret(cut_out(mut text, lower(sel), upper(sel)))
+                    changed = true
+                }
+            }
+            .Paste(t) => {
+                if !t.is_empty() {
+                    let line = t.replace("\r", " ").replace("\n", " ")
+                    insert_at(mut text, mut sel, line, limit)
+                    changed = true
+                }
+            }
+            .Text(t) => {
+                if !t.is_empty() && t != "\n" && t != "\r" {
+                    insert_at(mut text, mut sel, t, limit)
+                    changed = true
+                }
+            }
+            .Key { key, pressed, mods, .. } => {
+                if pressed && !(key is .Tab | .Escape) && !move_cursor(mut sel, text, key, mods) {
+                    // Enter ends the typing.
+                    if key is .Enter && !mods.ctrl { ui.surrender_focus(id); break }
+                    if edit_key(mut s.undoer, mut text, mut sel, key, mods) { changed = true }
+                }
+            }
+            .Ime(ime) => { if type_ime(mut s, mut text, mut sel, ime, limit) { changed = true } }
+            _ => {}
+        }
+        i += 1
+    }
+    s.sel = .Some(sel)
+    feed(mut s.undoer, ui.time, sel, text)
+    changed
+}
+
+/// Keys that an input method uses itself (`remove_ime_incompatible_events`).
+priv fn is_for_ime(e: Event) -> bool { match e { .Key { key, repeat, .. } => repeat || key is .Backspace | .ArrowUp | .ArrowDown | .ArrowLeft | .ArrowRight, _ => false } }
+
+/// What an input method does to the text. True if it counts as a change.
+priv fn type_ime(mut s: FieldState, mut text: str, mut sel: Selection, e: Ime, limit: u64) -> bool {
+    match e {
+        .Enabled => { s.ime = true; s.ime_sel = sel; false }
+        .Preedit(t) => {
+            if t == "\n" || t == "\r" { return false }
+            // The text so far is selected, so that the next one replaces it.
+            let old = sel
+            insert_at(mut text, mut sel, t, limit)
+            sel.from = lower(old)
+            s.ime_sel = old
+            true
+        }
+        .Commit(t) => {
+            if t == "\n" || t == "\r" { return false }
+            s.ime = false
+            if !t.is_empty() && sel.from == s.ime_sel.from { insert_at(mut text, mut sel, t, limit) } else { sel = caret(sel.cursor) }
+            true
+        }
+        .Disabled => { s.ime = false; false }
+    }
+}
+
+priv fn selected(text: str, sel: Selection) -> str { text[byte_of(text, lower(sel))..byte_of(text, upper(sel))].clone() }
+
+/// Takes characters out and returns where they were.
+priv fn cut_out(mut text: str, from: u64, to: u64) -> u64 {
+    let (a, b) = (byte_of(text, from), byte_of(text, to))
+    if a < b {
+        let out = text[0..a].clone()
+        out.push(text[b..])
+        text = out
+    }
+    from
+}
+
+priv fn insert_at(mut text: str, mut sel: Selection, new: str, limit: u64) {
+    let at = cut_out(mut text, lower(sel), upper(sel))
+    let fits = byte_of(new, limit.saturating_sub(text.char_count()))
+    let b = byte_of(text, at)
+    let out = text[0..b].clone()
+    out.push(new[0..fits])
+    out.push(text[b..])
+    text = out
+    sel = caret(at + new[0..fits].char_count())
+}
+
+/// Keys that only move the cursor. Holding Shift selects. False if it isn't one of them.
+priv fn move_cursor(mut sel: Selection, text: str, key: Key, mods: Mods) -> bool {
+    let n = text.char_count()
+    if key == .Char('A') && mods.ctrl { sel = Selection { from: 0, cursor: n }; return true }
+    if !(key is .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown | .Home | .End) { return false }
+    if !mods.alt && !mods.ctrl && !mods.shift && sel.from != sel.cursor && key is .ArrowLeft | .ArrowRight {
+        // An arrow lets go of the selection at its own side.
+        sel = caret(if key is .ArrowLeft { lower(sel) } else { upper(sel) })
+        return true
+    }
+    let words = mods.alt || mods.ctrl
+    let at = sel.cursor
+    sel.cursor = match key {
+        .ArrowLeft => if words { previous_word_stop(text, at) } else { at.saturating_sub(1) }
+        .ArrowRight => if words { next_word_stop(text, at) } else { std.num.min(at + 1, n) }
+        .ArrowUp | .Home => 0
+        _ => n
+    }
+    if !mods.shift { sel.from = sel.cursor }
+    true
+}
+
+/// Keys that change the text. True if it counts as a change.
+priv fn edit_key(mut u: Undoer, mut text: str, mut sel: Selection, key: Key, mods: Mods) -> bool {
+    let words = mods.alt || mods.ctrl
+    let (from, to) = (lower(sel), upper(sel))
+    let empty = from == to
+    if mods.ctrl && (key == .Char('Y') || mods.shift && key == .Char('Z')) { return redo(mut u, mut sel, mut text) }
+    if mods.ctrl && key == .Char('Z') { return undo(mut u, mut sel, mut text) }
+    match key {
+        .Backspace => { if empty { from = if words { previous_word_stop(text, to) } else { to.saturating_sub(1) } } }
+        // Shift + Delete cuts.
+        .Delete => { if mods.shift { return false }; if empty { to = if words { next_word_stop(text, from) } else { from + 1 } } }
+        .Char(c) => {
+            if !mods.ctrl { return false }
+            match c {
+                'H' => { to = sel.cursor; from = to.saturating_sub(1) }
+                // The rest of the line, or what is before the cursor.
+                'K' => { to = text.char_count(); if from == to { to += 1 } }
+                'U' => { from = 0 }
+                'W' => { if empty { from = previous_word_stop(text, to) } }
+                _ => { return false }
+            }
+        }
+        _ => { return false }
+    }
+    sel = caret(cut_out(mut text, from, to))
+    true
+}
+
+priv fn paint_field(mut ui: Ui, s: FieldState, space: Rect, g: Galley, hint: str, style: FieldStyle, sel: Option<Selection>, moved: bool, row_h: f32) {
+    let clip = ui.clip
+    // One point more, for the cursor at the edge.
+    ui.clip = clip.intersect(space.expand(1.0))
+    if !hint.is_empty() {
+        set_words(mut ui.words, hint, style.font, style.hint_color)
+        let words = ui.fonts.layout_label(ui.words)
+        ui.galley(space.min, words)
+    }
+    let at = Pos2 { x: space.min.x - s.offset, y: space.min.y }
+    if sel is .Some(x) && x.from != x.cursor {
+        if aim(mut ui, ATLAS) { ui.fonts.paint_selected(mut ui.layers[ui.at].mesh, ui.clip, g, at, lower(x), upper(x), faint(ui, SELECTION), faint(ui, TEXT_COLOR)) }
+    } else { ui.galley(at, g) }
+    if sel is .Some(x) {
+        let c = ui.fonts.cursor_rect(g, x.cursor)
+        c.max.y = std.f32.max(c.max.y, c.min.y + row_h)
+        c = c.expand(1.5).translate(at.x, at.y)
+        if moved { ui.scroll_to_rect(c, .None) }
+        if ui.focused {
+            // On for half a second, off for half a second, from the last thing that happened.
+            let cycle = (BLINK_ON + BLINK_OFF).to_f64()
+            let since = ui.time - s.used
+            let t = (since - std.f64.floor(since / cycle) * cycle).to_f32()
+            if t < BLINK_ON { ui.segment(c.center_top(), c.center_bottom(), CARET) }
+            ui.request_repaint_after((if t < BLINK_ON { BLINK_ON - t } else { BLINK_ON + BLINK_OFF - t }).to_f64())
+        }
+    }
+    ui.clip = clip
+}

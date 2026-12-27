@@ -1,0 +1,28 @@
+/// What the bridge decides without a window or an AI app (the Rust original has no tests for it).
+namespace mcp.bridge
+
+test "when it is wanted" {
+    assert wanted(["--mcp"]) && wanted(["x", "--mcp"])
+    assert !wanted(["--mcp2"]) && !wanted(["mcp"]) && !wanted([])
+}
+
+test "lines come out of pieces" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let i = Input { buf: mcp.bytes("one\n\ntwo\r\nlast").to_vec(), part: [], ended: true }
+        let got: Vec<str> = []
+        loop {
+            let .Some(l) = i.line() else { break }
+            got.push(std.text.from_utf8_lossy(l))
+        }
+        assert got == ["one", "", "two\r", "last"]
+    } }
+}
+
+test "failures reach the ai as the outcome of its call" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let msg = mcp.json.parse("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"get_overview\"}}").ok() ?? mcp.json.Json.Null
+        let j = failed(msg, closed())
+        assert j.get("id") == .Some(mcp.json.Json.Int(3)) && j.at("result", "isError") == .Some(mcp.json.Json.Bool(true)) && j.text().contains("isn't open on this PC")
+        assert same_id(j, msg) && !same_id(mcp.json.obj(), msg) && same_id(mcp.json.obj(), mcp.json.obj())
+    } }
+}

@@ -1,0 +1,129 @@
+/// Typing, selecting, undoing.
+namespace gui
+
+/// Draws a field (with the focus) and returns whether its text changed.
+fn Lab.field(mut l: Lab, mut text: str, limit: u64) -> bool {
+    l.begin(0.016666666666666666)
+    let r = l.ui.text_field(ltrb(10.0, 10.0, 200.0, 30.0), id("field"), mut text, "Hint", FieldStyle { font: font(13.0), limit })
+    l.end()
+    r.changed
+}
+fn Lab.typed(mut l: Lab, mut text: str, t: str) { l.input.events.push(.Text(t.clone())); let _ = l.field(mut text, 100) }
+fn Lab.pressed(mut l: Lab, mut text: str, key: Key, mods: Mods) { l.input.mods = mods; l.key(key); let _ = l.field(mut text, 100); l.input.mods = Mods {} }
+
+fn typing() -> Lab needs { os.Host } {
+    let l = lab()
+    let text = ""
+    let _ = l.field(mut text, 100)
+    l.ui.request_focus(id("field"))
+    let _ = l.field(mut text, 100)
+    l
+}
+priv const CTRL: Mods = Mods { ctrl: true }
+priv const SHIFT: Mods = Mods { shift: true }
+
+test "typing and moving" { provide { std.Unsafe } { provide { os.Host } {
+    let l = typing()
+    let t = ""
+    l.typed(mut t, "abc def")
+    l.pressed(mut t, .ArrowLeft, CTRL)
+    l.typed(mut t, "x")
+    assert t == "abc xdef"
+    l.pressed(mut t, .Home, Mods {})
+    l.pressed(mut t, .Delete, Mods {})
+    assert t == "bc xdef"
+    l.pressed(mut t, .End, Mods {})
+    l.pressed(mut t, .Backspace, CTRL)
+    assert t == "bc "
+    l.pressed(mut t, .ArrowLeft, SHIFT)
+    l.typed(mut t, "é")
+    assert t == "bcé"
+    l.pressed(mut t, .Char('A'), CTRL)
+    l.input.events.push(.Copy)
+    let _ = l.field(mut t, 100)
+    assert l.out.copied == .Some("bcé") && t == "bcé"
+    l.input.events.push(.Cut)
+    assert l.field(mut t, 100) && t == "" && l.out.copied == .Some("bcé")
+    l.input.events.push(.Paste("two\nrows"))
+    assert l.field(mut t, 100) && t == "two rows"
+    // Enter is done with it.
+    l.pressed(mut t, .Enter, Mods {})
+    assert !l.ui.has_focus(id("field")) && t == "two rows"
+} } }
+
+test "a field has room for so many characters" { provide { std.Unsafe } { provide { os.Host } {
+    let l = typing()
+    let t = ""
+    l.input.events.push(.Text("12345678"))
+    assert l.field(mut t, 5) && t == "12345"
+} } }
+
+test "undo and redo" { provide { std.Unsafe } { provide { os.Host } {
+    let l = typing()
+    let t = ""
+    l.typed(mut t, "one")
+    // After a second without a change it is a step of its own.
+    for _ in 0..70 { let _ = l.field(mut t, 100) }
+    l.typed(mut t, " two")
+    l.pressed(mut t, .Char('Z'), CTRL)
+    assert t == "one"
+    l.pressed(mut t, .Char('Z'), CTRL)
+    assert t == ""
+    l.pressed(mut t, .Char('Y'), CTRL)
+    assert t == "one"
+    l.pressed(mut t, .Char('Z'), Mods { ctrl: true, shift: true })
+    assert t == "one two"
+} } }
+
+test "the cursor blinks and asks for exactly these frames" { provide { std.Unsafe } { provide { os.Host } {
+    let l = typing()
+    let t = "abc"
+    for _ in 0..10 { let _ = l.field(mut t, 100) }
+    assert l.out.repaint_after > 0.2 && l.out.repaint_after < 0.5
+    // The window isn't in front: no cursor, no frames.
+    l.input.focused = false
+    l.input.events.push(.Focus(false))
+    for _ in 0..3 { let _ = l.field(mut t, 100) }
+    assert l.out.repaint_after == std.f64.INFINITY && l.ui.has_focus(id("field"))
+} } }
+
+test "selecting for a new name" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let t = "Printer"
+    let _ = l.field(mut t, 100)
+    l.ui.select_all(id("field"), t)
+    l.ui.request_focus(id("field"))
+    let _ = l.field(mut t, 100)
+    l.typed(mut t, "Desk")
+    assert t == "Desk"
+} } }
+
+test "an input method composes" { provide { std.Unsafe } { provide { os.Host } {
+    let l = typing()
+    let t = ""
+    assert l.ui.typing_at() is .Some(_)
+    l.typed(mut t, "ab")
+    l.pressed(mut t, .ArrowLeft, Mods {})
+    l.input.events.push(.Ime(.Enabled))
+    assert !l.field(mut t, 100)
+    // Each text replaces the one before, and is selected.
+    for (now, want) in [("k", "akb"), ("か", "aかb"), ("かん", "aかんb")] {
+        l.input.events.push(.Ime(.Preedit(now.clone())))
+        assert l.field(mut t, 100) && t == want
+    }
+    // Its keys aren't ours, and what it says comes first.
+    l.pressed(mut t, .Backspace, Mods {})
+    assert t == "aかんb"
+    l.input.events.push(.Text("!"))
+    l.input.events.push(.Ime(.Preedit("感")))
+    assert l.field(mut t, 100) && t == "a!b"
+    l.pressed(mut t, .Backspace, Mods {})
+    // The finished text takes the place of the last one.
+    for e in [Ime.Enabled, .Preedit("n"), .Disabled, .Commit("ん"), .Disabled] { l.input.events.push(.Ime(e.clone())) }
+    assert l.field(mut t, 100) && t.ends_with("んb")
+    l.pressed(mut t, .Backspace, Mods {})
+    assert !t.contains("ん")
+    // Enter ends the typing, and then nobody composes.
+    l.pressed(mut t, .Enter, Mods {})
+    assert l.ui.typing_at() is .None
+} } }

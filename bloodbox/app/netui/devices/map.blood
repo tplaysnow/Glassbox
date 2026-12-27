@@ -1,0 +1,357 @@
+/// The map: the router in the middle, and every other device on rings around it. Part of `netui.devices`
+/// (src/netui/devices.rs).
+namespace netui.devices
+
+priv struct Node {
+    i: u64
+    pos: gui.Pos2
+    tile: gui.Rect
+    label: Option<gui.Galley>
+    hovered: bool = false
+    clicked: bool = false
+    grow: f32 = 0.0
+    appear: f32
+    dim: bool
+}
+
+/// What the map keeps between frames.
+priv struct MapState {
+    /// When each device first appeared (`ui.time`), for its spring.
+    appear: std.Map<str, f64> = std.Map.new()
+    /// The layout, and what it was made for.
+    rings: Option<(u64, gui.Rect, Layout)> = .None
+    /// Scratch space, so that a frame doesn't allocate.
+    matched: Vec<bool> = []
+    ids: Vec<u64> = []
+    nodes: Vec<Node> = []
+}
+
+/// How many times brighter a link is that is lit.
+priv const LIT: f32 = 1.6
+
+priv fn map(mut ui: gui.Ui, rect: gui.Rect, mut st: State, t: net.DeviceTable, sel: Option<u64>) needs { os.Host, desk.All } {
+    let now = ui.time
+    let inside = rect.shrink(1.0).intersect(ui.clip)
+    let whole = ui.clip
+    let scanning = desk.Net.is_scanning() || t.scanning()
+    let searching = !util.trim(st.search).is_empty()
+    let matched = std.mem.take(mut st.map.matched)
+    matched.clear()
+    for _ in 0..t.devices.len() { matched.push(!searching) }
+    for i in st.order { matched[i] = true }
+    let bg = ui.interact(rect, gui.id("dev-map-bg"), .Click)
+
+    let center: Option<u64> = .None
+    let ids = std.mem.take(mut st.map.ids)
+    ids.clear()
+    for i in 0..t.devices.len() { if t.devices[i].is_gateway && center is .None { center = .Some(i) } else { ids.push(i) } }
+    // A very busy network: the devices that matter most, so that the map stays readable. The list shows all.
+    let total = ids.len()
+    if total > MAP_MAX {
+        ids.sort_by { (a: u64, b: u64) -> Ordering => weigh(t.devices[a], t.devices[b], matched[a], matched[b], sel == .Some(a), sel == .Some(b)) }
+        ids.truncate(MAP_MAX)
+    }
+    ids.sort_by { (a: u64, b: u64) -> Ordering => around(t.devices[a], t.devices[b]) }
+    // Many links meet at the router: thinner ones as the map fills up.
+    let density = std.f32.clamp(std.f32.sqrt(36.0 / std.num.max(ids.len(), 1).to_f32()), 0.55, 1.0)
+
+    let area = gui.ltrb(rect.left() + 16.0, rect.top() + 30.0, rect.right() - 16.0, rect.bottom() - 34.0)
+    let lay = kept_layout(mut st.map, ids.len(), area)
+    let s = lay.scale
+    let c = lay.c
+
+    // Devices that appear while the map is open spring in; when it opens they all do, one after the other.
+    let first_open = st.map.appear.len() == 0
+    if st.map.appear.len() > t.devices.len() + 32 { st.map.appear.retain { (k: str, _: f64) -> bool => t.devices.any { d => d.key == k } } }
+
+    // Places are animated, so nodes glide when the layout changes (a device is found, the panel opens).
+    let nodes = std.mem.take(mut st.map.nodes)
+    nodes.clear()
+    let animating = false
+    for r in 0..lay.count {
+        let ring = lay.rings[r]
+        let step = TAU / std.num.max(ring.n, 1).to_f32()
+        for j in 0..ring.n {
+            if nodes.len() >= ids.len() { break }
+            let i = ids[nodes.len()]
+            describe(mut st.texts[i], t.devices[i])
+            let way = gui.angled(ring.start + step * j.to_f32())
+            let target = c.add(ring.rx * way.x, ring.ry * way.y)
+            let x = ui.animate_value(gui.id("dev-nx").with(t.devices[i].key), target.x, 0.45)
+            let y = ui.animate_value(gui.id("dev-ny").with(t.devices[i].key), target.y, 0.45)
+            let pos = gui.pos2(x, y)
+            let t0 = appeared(mut st.map, t.devices[i].key, now + (if first_open { nodes.len().to_f64() * 0.018 } else { 0.0 }))
+            let appear = std.f64.clamp((now - t0) / 0.5, 0.0, 1.0).to_f32()
+            if appear < 1.0 { animating = true }
+            let label: Option<gui.Galley> = if s.labels { .Some(glass.elided(mut ui, st.texts[i].name, s.label_w - 6.0, gui.font(s.font), glass.TEXT)) } else { .None }
+            let lw: f32 = if label is .Some(g) { g.size().x } else { 0.0 }
+            let half = std.f32.max(s.badge + 14.0, lw + 16.0) * 0.5
+            let tile = gui.ltrb(pos.x - half, pos.y - s.badge * 0.5 - 6.0, pos.x + half, pos.y + s.badge * 0.5 + (if s.labels { 22.0 } else { 6.0 }))
+            nodes.push(Node { i, pos, tile, label, appear, dim: !matched[i] })
+        }
+    }
+
+    // The router in the middle, or a stand-in if it wasn't found.
+    let orb_r = s.orb * 0.5
+    st.text.clear()
+    if center is .Some(i) {
+        describe(mut st.texts[i], t.devices[i])
+        st.text.push(st.texts[i].ip)
+    } else if t.subnet is .Some(n) { push_subnet(mut st.text, n) }
+    let cg_name = glass.elided(mut ui, if center is .Some(i) { st.texts[i].name } else { "Your network" }, 160.0, gui.font_sb(12.5), glass.TEXT)
+    let cg_ip = glass.elided(mut ui, st.text, 160.0, gui.font(11.0), glass.text3())
+    let c_label_w = std.f32.max(cg_name.size().x, cg_ip.size().x)
+    let c_label = gui.rect_around(gui.pos2(c.x, c.y + orb_r + 21.0), c_label_w + 8.0, 34.0)
+    let c_half = std.f32.max(orb_r + 10.0, c_label_w * 0.5 + 12.0)
+    let c_tile = gui.ltrb(c.x - c_half, c.y - orb_r - 8.0, c.x + c_half, c_label.bottom() + 4.0)
+
+    // Input first, so that hovering can light links and dim the rest before anything is painted.
+    let hovered: Option<u64> = .None
+    let (center_hover, center_clicked) = (false, false)
+    if center is .Some(i) {
+        let resp = ui.interact(c_tile, gui.id("dev-node").with(t.devices[i].key), .Click)
+        center_hover = resp.hovered
+        center_clicked = resp.clicked
+    }
+    for n in mut nodes {
+        let resp = ui.interact(n.tile, gui.id("dev-node").with(t.devices[n.i].key), .Click)
+        n.hovered = resp.hovered || (if st.force_hover is .Some(h) { st.texts[n.i].ip == h } else { false })
+        n.clicked = resp.clicked
+        if n.hovered { hovered = .Some(n.i); ui.set_cursor(.PointingHand) }
+    }
+    if center_hover { hovered = center; ui.set_cursor(.PointingHand) }
+    for n in mut nodes { n.grow = ui.animate_bool(gui.id("dev-ngrow").with(t.devices[n.i].key), n.hovered, 0.14) }
+    let focus = ui.animate_bool(gui.id("dev-map-focus"), hovered is .Some(_), 0.18)
+
+    ui.clip = inside
+    for r in 0..lay.count { ellipse(mut ui, c, lay.rings[r].rx, lay.rings[r].ry, gui.stroke(1.0, glass.white(10))) }
+    // A pulse from the router while it looks for devices.
+    if scanning {
+        let (mx, my) = if lay.count > 0 { (lay.rings[lay.count - 1].rx, lay.rings[lay.count - 1].ry) } else { (orb_r * 3.0, orb_r * 3.0) }
+        for j in 0..2 {
+            let ph = ((now / 2.8 + j.to_f64() * 0.5) % 1.0).to_f32()
+            let k = orb_r / std.f32.max(my, 1.0)
+            let f = k + (1.0 - k) * ph
+            let a = ((1.0 - ph) * (1.0 - ph) * 70.0).to_u8()
+            ellipse(mut ui, c, mx * f, my * f, gui.stroke(1.5, glass.rgba(glass.TEAL, a)))
+        }
+        ui.request_repaint_after(0.033)
+    }
+
+    // Links: they glow for devices that are online, brighter for fast ones, and are faint dashes for the others.
+    for n in nodes {
+        let lit = n.hovered || sel == .Some(n.i) || searching && !n.dim
+        let fade = (if n.dim { 0.14 } else { 1.0 }) * (if lit { 1.0 } else { (1.0 - 0.5 * focus) * density }) * n.appear
+        link(mut ui, n, t.devices[n.i], c, c_label.expand(3.0), orb_r, s.badge, lit, fade)
+    }
+
+    let sel_tile: Option<gui.Rect> = .None
+    if sel is .Some(i) {
+        if center == .Some(i) { sel_tile = .Some(c_tile) } else { for n in nodes { if n.i == i { sel_tile = .Some(n.tile); break } } }
+    }
+    lens(mut ui, sel_tile)
+
+    // The router.
+    let solid = ui.fade
+    let online = if center is .Some(i) { t.devices[i].online } else { true }
+    if center is .Some(i) && !matched[i] { ui.multiply_opacity(0.55) }
+    glass.glow(mut ui, gui.rect_around(c, s.orb + 18.0, s.orb + 18.0), orb_r + 9.0, glass.rgba(glass.TEAL, if online { 46 } else { 12 }), 44.0)
+    netui.glyphs.device_badge_hot(mut ui, c, s.orb, .Router, online && center is .Some(_), if center_hover { 1.0 } else { 0.0 })
+    ui.galley(gui.pos2(c.x - cg_name.size().x / 2.0, c_label.top() + 1.0), cg_name)
+    ui.galley(gui.pos2(c.x - cg_ip.size().x / 2.0, c_label.top() + 18.0), cg_ip)
+    ui.fade = solid
+
+    for n in nodes {
+        let lit = n.hovered || sel == .Some(n.i)
+        ui.multiply_opacity((if n.dim { 0.2 } else { 1.0 }) * (if lit { 1.0 } else { 1.0 - 0.35 * focus }))
+        node(mut ui, n, t.devices[n.i], s.badge)
+        ui.fade = solid
+    }
+
+    // A card with the full name, address and state of what is under the pointer.
+    if hovered is .Some(h) {
+        let tile: Option<gui.Rect> = .None
+        if center == .Some(h) { tile = .Some(c_tile) } else { for n in nodes { if n.i == h { tile = .Some(n.tile); break } } }
+        if tile is .Some(at) { hover_card(mut ui, rect, at, t.devices[h], st.texts[h].name, focus, mut st.text) }
+    }
+
+    // What network this is (top left), and what the colours and lines mean (bottom).
+    if rect.width() >= 360.0 && t.subnet is .Some(n) {
+        st.text.clear()
+        push_subnet(mut st.text, n)
+        let r = glass.caps(mut ui, gui.pos2(rect.left() + 20.0, rect.top() + 16.0), st.text, glass.text2())
+        if t.interface is .Some(name) { let _ = ui.text(gui.pos2(r.right() + 8.0, r.center().y), .LeftCenter, name, gui.font(11.5), glass.text3()) }
+    }
+    legend(mut ui, rect, t, ids)
+    if searching && st.order.is_empty() {
+        no_match(mut st)
+        let _ = ui.text(gui.pos2(rect.center().x, rect.top() + 22.0), .Center, st.text, gui.font_sb(13.0), glass.text2())
+    } else if total > MAP_MAX {
+        st.text.clear()
+        st.text.push("Showing $MAP_MAX of ")
+        std.text.push_u64(mut st.text, total)
+        st.text.push(" devices · List shows all")
+        let _ = ui.text(gui.pos2(rect.right() - 20.0, rect.top() + 22.0), .RightCenter, st.text, gui.font(11.5), glass.text3())
+    }
+    ui.clip = whole
+
+    if animating { ui.request_repaint() }
+    let clicked: Option<u64> = .None
+    for n in nodes { if n.clicked { clicked = .Some(n.i); break } }
+    if clicked is .None && center_clicked { clicked = center }
+    if clicked is .Some(i) { st.selected = .Some(t.devices[i].key.clone()) } else if bg.clicked { st.selected = .None }
+    st.map.nodes = move nodes
+    st.map.ids = move ids
+    st.map.matched = move matched
+}
+
+/// The more important device first: it matches the search, it is online or selected, it was seen last.
+priv fn weigh(a: net.Device, b: net.Device, match_a: bool, match_b: bool, sel_a: bool, sel_b: bool) -> Ordering {
+    if match_a != match_b { return if match_a { .Less } else { .Greater } }
+    let (on_a, on_b) = (a.online || sel_a, b.online || sel_b)
+    if on_a != on_b { return if on_a { .Less } else { .Greater } }
+    b.last_seen.cmp(a.last_seen)
+}
+
+/// The order around the rings.
+priv fn around(a: net.Device, b: net.Device) -> Ordering {
+    let o = group(a).cmp(group(b))
+    if o != .Equal { return o }
+    if a.online != b.online { return if a.online { .Less } else { .Greater } }
+    a.ip.bits().cmp(b.ip.bits())
+}
+
+/// `layout`, worked out again only for another number of devices or another size.
+priv fn kept_layout(mut m: MapState, n: u64, area: gui.Rect) -> Layout {
+    if m.rings is .Some(k) && k.0 == n && k.1 == area { return k.2 }
+    let lay = layout(n, area)
+    m.rings = .Some((n, area, lay))
+    lay
+}
+
+/// When this device appeared on the map: `now` if it is new.
+priv fn appeared(mut m: MapState, key: str, now: f64) -> f64 {
+    if m.appear.get_view(key) is .Some(t0) { return t0.to_owned() }
+    let _ = m.appear.put(key.clone(), now)
+    now
+}
+
+priv fn link(mut ui: gui.Ui, n: Node, d: net.Device, c: gui.Pos2, label: gui.Rect, orb_r: f32, badge: f32, lit: bool, fade: f32) {
+    let delta = n.pos.sub(c)
+    let len = delta.length()
+    if len < orb_r + badge { return }
+    let dir = delta.over(len)
+    let start = std.f32.max(ray_exit(c, dir, label) ?? 0.0, orb_r + 4.0)
+    let end = len - badge * 0.5 * n.appear - 4.0
+    if end <= start { return }
+    let (a, b) = (c.plus(dir.times(start)), c.plus(dir.times(end)))
+    if !d.online {
+        ui.dashed_line([a, b], gui.stroke(1.0, glass.white(((if lit { 90.0f32 } else { 46.0 }) * fade).to_u8())), 3.0, 4.0)
+        return
+    }
+    let q: f32 = if latency(d) is .Some(ms) { 1.0 - std.f32.clamp((ms - 5.0) / 145.0, 0.0, 1.0) * 0.6 } else { 0.6 }
+    let col = glass.lerp_color(netui.glyphs.kind_color(d.kind), gui.WHITE, 0.35)
+    let boost: f32 = if lit { LIT } else { 1.0 }
+    ui.segment(a, b, gui.stroke(if lit { 7.0 } else { 5.0 }, glass.rgba(col, (16.0 * q * boost * fade).to_u8())))
+    ui.segment(a, b, gui.stroke(if d.is_self || lit { 1.8 } else { 1.25 }, glass.rgba(col, (130.0 * q * boost * fade).to_u8())))
+}
+
+/// A tile of springy blue glass behind the selected node, like the one in the list.
+priv fn lens(mut ui: gui.Ui, tile: Option<gui.Rect>) {
+    let (ix, iy, iw, ih) = (gui.id("dev-lens-x"), gui.id("dev-lens-y"), gui.id("dev-lens-w"), gui.id("dev-lens-h"))
+    let .Some(to) = tile else {
+        for id in [ix, iy, iw, ih] { glass.forget_spring(mut ui, id) }
+        return
+    }
+    let (x, vx) = glass.spring(mut ui, ix, to.center().x)
+    let (y, vy) = glass.spring(mut ui, iy, to.center().y)
+    let (w, _) = glass.spring(mut ui, iw, to.width())
+    let (h, _) = glass.spring(mut ui, ih, to.height())
+    let stretch = std.f32.min(std.f32.sqrt(vx * vx + vy * vy) * 0.012, 10.0)
+    let r = gui.rect_around(gui.pos2(x, y), w + stretch, h + stretch * 0.4)
+    glass.glow(mut ui, r, 16.0, glass.rgba(glass.BLUE, 64), 22.0)
+    glass.material(mut ui, r, 16.0, glass.Mat {
+        fill: (30, 12), tint: .Some((glass.BLUE, 0.30)), edge_tint: .Some((glass.TEAL, 0.25)), band: 7.0, band_strength: 1.35
+        rim: 1.25, shadow: .Some((14, 3, 36)), spot: 24
+    })
+}
+
+priv fn node(mut ui: gui.Ui, n: Node, d: net.Device, badge: f32) {
+    let bd = badge * (ease_out_back(n.appear) * (1.0 + 0.12 * n.grow))
+    if bd < 2.0 { return }
+    if d.is_self {
+        glass.glow(mut ui, gui.rect_around(n.pos, bd + 10.0, bd + 10.0), bd * 0.5 + 5.0, glass.rgba(glass.BLUE, 70), 18.0)
+        ui.ring(n.pos, bd * 0.5 + 4.0, gui.stroke(1.4, glass.rgba(glass.BLUE, 170)))
+    }
+    netui.glyphs.device_badge_hot(mut ui, n.pos, bd, d.kind, d.online, n.grow)
+    if d.is_new {
+        let dc = n.pos.add(bd * 0.36, -bd * 0.36)
+        glass.glow(mut ui, gui.rect_around(dc, 8.0, 8.0), 4.0, glass.rgba(glass.ORANGE, 170), 10.0)
+        ui.disc(dc, 3.4, glass.rgba(glass.ORANGE, 255))
+    }
+    if n.label is .Some(g) { ui.galley(gui.pos2(n.pos.x - g.size().x / 2.0, n.pos.y + bd * 0.5 + 5.0), g) }
+}
+
+priv fn hover_card(mut ui: gui.Ui, bounds: gui.Rect, tile: gui.Rect, d: net.Device, name: str, fade: f32, mut text: str) needs { os.Host } {
+    let l1 = glass.elided(mut ui, name, 260.0, gui.font_sb(13.0), glass.TEXT)
+    text.clear()
+    text.push(d.ip.text())
+    text.push(" · ")
+    text.push(d.kind.label())
+    if d.vendor is .Some(v) { text.push(" · "); text.push(v) }
+    let l2 = glass.elided(mut ui, text, 260.0, gui.font(12.0), glass.text2())
+    text.clear()
+    text.push(if d.online { "Online" } else { "Offline · " })
+    if !d.online { text.push(std.text.lower(seen_text(d))) } else if latency(d) is .Some(ms) { text.push(" · "); text.push(fmt.ms(.Some(ms))) }
+    let l3 = glass.elided(mut ui, text, 260.0, gui.font(11.5), glass.text2())
+    let w = std.f32.max(std.f32.max(l1.size().x, l2.size().x), l3.size().x + 14.0) + 28.0
+    let h: f32 = 70.0
+    let r = gui.rect_at(gui.pos2(tile.center().x - w / 2.0, tile.top() - h - 6.0), w, h)
+    if r.top() < bounds.top() + 8.0 { r = gui.rect_at(gui.pos2(r.left(), tile.bottom() + 6.0), w, h) }
+    r = r.translate(std.f32.max(bounds.left() + 8.0 - r.left(), 0.0) + std.f32.min(bounds.right() - 8.0 - r.right(), 0.0), 0.0)
+    let tint: Option<(gui.Color, f32)> = .Some((netui.glyphs.kind_color(d.kind), 0.2))
+    glass.shadow(mut ui, r, 14.0, 28, 8, (90.0 * fade).to_u8())
+    glass.gradient_rrect(mut ui, r, 14.0, gui.rgba(40, 40, 58, (236.0 * fade).to_u8()), gui.rgba(26, 26, 38, (242.0 * fade).to_u8()))
+    glass.lens_band(mut ui, r, 14.0, 8.0, 1.1 * fade, tint)
+    glass.rim_tinted(mut ui, r, 14.0, 1.1 * fade, tint)
+    let x = r.left() + 14.0
+    ui.galley(gui.pos2(x, r.top() + 10.0), l1)
+    ui.galley(gui.pos2(x, r.top() + 30.0), l2)
+    netui.widgets.status_dot(mut ui, gui.pos2(x + 4.0, r.top() + 55.0), glass.GREEN, d.online)
+    ui.galley(gui.pos2(x + 14.0, r.top() + 47.0), l3)
+}
+
+/// How many of each kind there are (bottom left), and what the links mean (bottom right), where there is room.
+priv fn legend(mut ui: gui.Ui, rect: gui.Rect, t: net.DeviceTable, ids: [u64]) {
+    let y = rect.bottom() - 20.0
+    let right = rect.right() - 20.0
+    if rect.width() >= 520.0 {
+        let g = ui.line_of("Offline", gui.font(11.5), glass.text3())
+        let x = right - g.size().x
+        ui.galley(gui.pos2(x, y - g.size().y / 2.0), g)
+        ui.dashed_line([gui.pos2(x - 24.0, y), gui.pos2(x - 6.0, y)], gui.stroke(1.0, glass.white(80)), 3.0, 3.0)
+        let g = ui.line_of("Online", gui.font(11.5), glass.text3())
+        let x2 = x - 38.0 - g.size().x
+        ui.galley(gui.pos2(x2, y - g.size().y / 2.0), g)
+        ui.segment(gui.pos2(x2 - 24.0, y), gui.pos2(x2 - 6.0, y), gui.stroke(4.0, glass.white(18)))
+        ui.segment(gui.pos2(x2 - 24.0, y), gui.pos2(x2 - 6.0, y), gui.stroke(1.3, glass.white(150)))
+        right = x2 - 40.0
+    }
+    let counts: [u64; 13] = [0; 13]
+    for i in ids { if !t.devices[i].is_self { counts[group(t.devices[i])] += 1 } }
+    let x = rect.left() + 20.0
+    for k in 0..13u64 {
+        if counts[k] == 0 { continue }
+        let label = ui.line_of(KINDS[k].label(), gui.font(11.5), glass.text2())
+        let num = ui.line_of("${counts[k]}", gui.font(11.5), glass.text3())
+        let w = 12.0 + label.size().x + 4.0 + num.size().x
+        if x + w > right { break }
+        let col = netui.glyphs.kind_color(KINDS[k])
+        glass.glow(mut ui, gui.rect_around(gui.pos2(x + 3.5, y), 7.0, 7.0), 3.5, glass.rgba(col, 120), 8.0)
+        ui.disc(gui.pos2(x + 3.5, y), 3.5, glass.rgba(col, 255))
+        let lx = x + 12.0
+        ui.galley(gui.pos2(lx, y - label.size().y / 2.0), label)
+        ui.galley(gui.pos2(lx + label.size().x + 4.0, y - num.size().y / 2.0), num)
+        x += w + 16.0
+    }
+}

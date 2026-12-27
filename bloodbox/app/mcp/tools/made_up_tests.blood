@@ -1,0 +1,32 @@
+/// Hubs that hold what a test gives them and measure nothing, for the tests of the AI tools.
+namespace gpu
+
+pub fn made_up(move v: GpuView) -> GpuHub needs { os.Host } {
+    v.gen = 7
+    GpuHub { state: os.Global.new(State { wanted: demand.Demand.new(PAGES.len()), frame: os.now(), view: move v }), wake: os.Signal.new(), waker: os.Waker.none() }
+}
+
+namespace net
+
+pub fn made_up(move v: NetView, busy: bool) -> NetHub needs { os.Host } {
+    let h = NetHub.new(os.Waker.none())
+    v.gens = [TEXTS + 1; 4]
+    with(h) { mut s => { s.started = true; s.scanning = busy; s.data = std.mem.replace(mut v, NetView {}) } }
+    h
+}
+
+namespace storage
+
+pub fn made_up(move v: StorView, move tree: Option<SpaceTree>) -> StorHub needs { os.Host } {
+    let h = StorHub.new(os.Waker.none())
+    with(h) { mut s =>
+        s.worker_started = true
+        s.drives = std.mem.replace(mut v.drives, Drives {})
+        s.space = std.mem.replace(mut v.space, SpaceState {})
+        s.cleanup = std.mem.replace(mut v.cleanup, CleanupState {})
+        s.gens = [1; 3]
+        s.facts = 1
+    }
+    if move tree is .Some(t) { with_scanned(h) { mut x => { std.mem.swap(mut x.tree, mut t); x.have = true; x.version = 1; x.scan = 1 } } }
+    h
+}

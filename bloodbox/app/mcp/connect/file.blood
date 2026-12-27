@@ -1,0 +1,213 @@
+/// Reading other apps' settings files, and replacing them: whole or not at all. Port of `src/mcp/connect/file.rs`.
+///
+/// The new text goes to a file beside the old one, which then takes its name in one step. So nobody ever finds
+/// half a file or none, and a power cut leaves either the old or the new one. Right before that the old file is
+/// locked and compared with what was read: if its app wrote to it meanwhile, the change is worked out again.
+///
+/// (ReplaceFile would keep the permissions without any help. But it takes two steps, and for a moment there is no
+/// file: an app that starts just then thinks it has no settings, and what an app saves just then is lost.)
+namespace mcp.connect.file
+
+/// No settings file is this big: it must be something else.
+priv const MAX_LEN: u64 = 64 << 20
+/// The attributes a new file takes over from the one it replaces: hidden, system, not indexed, encrypted.
+priv const KEEP: u32 = 0x2 | 0x4 | 0x2000 | 0x4000
+priv const READ_ONLY: u32 = 1
+priv const DACL: u32 = 4
+
+priv fn failure(code: u32) -> mcp.connect.Fail {
+    match code {
+        // Open in another program, or part of it locked.
+        32 | 33 => .InUse
+        // Not allowed, or the drive is write-protected.
+        5 | 19 => .Denied
+        39 | 112 => .Full
+        _ => .Unreadable
+    }
+}
+
+/// The same for writing.
+priv fn unwritten(code: u32) -> mcp.connect.Fail { if failure(code) is .Unreadable { .Denied } else { failure(code) } }
+
+/// The text of a file; None if there is no such file.
+pub fn read(path: str) -> Result<Option<str>, mcp.connect.Fail> needs { os.Host } {
+    match open(path, os.GENERIC_READ, SHARE_ALL, os.OPEN_EXISTING, 0) {
+        .Ok(h) => {
+            let b = load(h)
+            let _ = os.Kernel.close(h)
+            match move b {
+                .Ok(b) => match try (move b).into_str() { .Ok(s) => .Ok(.Some(s)), .Err(_) => .Err(.Unreadable) }
+                .Err(e) => .Err(e)
+            }
+        }
+        .Err(code) => if not_found(code) { .Ok(.None) } else { .Err(failure(code)) }
+    }
+}
+
+priv fn load(h: u64) -> Result<Vec<u8>, mcp.connect.Fail> needs { os.Host } {
+    match read_up_to(h, MAX_LEN + 1) {
+        .Ok(b) => if b.len() > MAX_LEN { .Err(.Unreadable) } else { .Ok(b) }
+        .Err(code) => .Err(failure(code))
+    }
+}
+
+/// Virus scanners and the search index open files for a moment right after they were written, and so do the
+/// apps themselves: what fails because of that is tried again for about a second.
+pub fn patiently<T>(f: () -> Result<T, mcp.connect.Fail>) -> Result<T, mcp.connect.Fail> needs { os.Host } {
+    for _ in 0..12u64 {
+        let r = f()
+        if !(r is .Err(.InUse) || r is .Err(.Denied)) { return r }
+        os.sleep_ms(80)
+    }
+    f()
+}
+
+/// Gives the text of the file at `path` ("" if there is none) to `edit`, and puts what it returns in its place;
+/// None leaves the file as it is.
+pub fn change(path: str, edit: str -> Result<Option<str>, mcp.connect.Fail>) -> Result<(), mcp.connect.Fail> needs { os.Host } {
+    let .Some(path) = real(path) else { return .Err(.Unreadable) }
+    for _ in 0..3u64 {
+        let old = match (patiently() { read(path) }) { .Ok(t) => t, .Err(e) => return .Err(e) }
+        let new = match edit(old ?? "") { .Ok(.Some(t)) => t, .Ok(.None) => return .Ok(()), .Err(e) => return .Err(e) }
+        match (patiently() { swap(path, old, new) }) { .Ok(done) => if done { return .Ok(()) }, .Err(e) => return .Err(e) }
+    }
+    .Err(.Restless)
+}
+
+/// Settings are sometimes only a link to a file kept somewhere else: that file is the one to change.
+priv fn real(path: str) -> Option<str> needs { os.Host } {
+    if meta(path, false) is .Ok(m) && m.link { real_path(path) } else { .Some(path.clone()) }
+}
+
+/// Puts `new` in the place of the file at `path`, which must still say `old` (None: must not be there). False if
+/// it says something else by now.
+priv fn swap(path: str, old: Option<str>, new: str) -> Result<bool, mcp.connect.Fail> needs { os.Host } {
+    let there: Option<Meta> = .None
+    if old is .Some(_) {
+        match meta(path, true) {
+            .Ok(m) => there = .Some(m)
+            .Err(code) => return if not_found(code) { .Ok(false) } else { .Err(failure(code)) }
+        }
+        if there is .Some(m) && m.attributes & READ_ONLY != 0 { return .Err(.ReadOnly) }
+    }
+    let left = beside(path)
+    if write_beside(path, left, new, there) is .Err(e) { return .Err(e) }
+    // If nothing comes of it, it goes away again. (After `swap_in` there is nothing left to take away.)
+    let done = swap_in(path, left, old)
+    if !(done is .Ok(true)) { clear(left) }
+    done
+}
+
+priv fn swap_in(path: str, left: str, old: Option<str>) -> Result<bool, mcp.connect.Fail> needs { os.Host } {
+    let .Some(old) = old else {
+        // Written through, and never in the place of another one.
+        if os.Kernel.move_file(os.wide(left), os.wide(path), 8) != 0 { return .Ok(true) }
+        let code = os.Kernel.last_error()
+        return if exists_already(code) { .Ok(false) } else { .Err(unwritten(code)) }
+    }
+    // As long as this is open nobody else can write to the file.
+    let lock = match open(path, os.GENERIC_READ, os.FILE_SHARE_READ | os.FILE_SHARE_DELETE, os.OPEN_EXISTING, 0) { .Ok(h) => h, .Err(code) => return .Err(failure(code)) }
+    let now = load(lock)
+    let known_as = names(lock)
+    let code: u32 = 0
+    let same = now is .Ok(b) && b.view_of() == std.bytes.of_str(old).view_of()
+    // The file under its other name, in a folder of dotfiles say, would be left behind with the old text.
+    if same && known_as <= 1 { code = replace(left, path) }
+    let _ = os.Kernel.close(lock)
+    if now is .Err(e) { return .Err(e) }
+    if !same { return .Ok(false) }
+    if known_as > 1 { return .Err(.Shape) }
+    // Not every drive can do that while the file is open.
+    if code != 0 { code = replace(left, path) }
+    if code == 0 { return .Ok(true) }
+    // Windows calls this "access denied", too.
+    if held(path) { .Err(.InUse) } else { .Err(unwritten(code)) }
+}
+
+/// How many names a file has (hard links).
+priv fn names(h: u64) -> u32 needs { os.Host } {
+    let info = os.FileInfo {}
+    if os.Kernel.file_info(h, mut info) != 0 { info.links } else { 1 }
+}
+
+/// Is the file open in a program that doesn't let others replace it?
+priv fn held(path: str) -> bool needs { os.Host } {
+    match open(path, os.DELETE, SHARE_ALL, os.OPEN_EXISTING, 0) {
+        .Ok(h) => { let _ = os.Kernel.close(h); false }
+        .Err(code) => failure(code) is .InUse
+    }
+}
+
+/// Clears away the copy that this program may have left beside the file at `path` when it was cut off.
+pub fn sweep(path: str) needs { os.Host } {
+    let .Some(path) = real(path) else { return }
+    let left = beside(path)
+    // A new one belongs to a window that is still at it.
+    if meta(left, true) is .Ok(m) && age(m.written) > 60.0 { let _ = remove(left) }
+}
+
+/// Bloodbox and Glassbox have their own, so neither gets in the other's way.
+priv fn beside(path: str) -> str { "$path.${brand.ID}.tmp" }
+
+/// Writes the new file beside the one it is going to replace. `like`: about the file at `path`, if there is one.
+/// The new one gets its permissions, attributes and age.
+priv fn write_beside(path: str, left: str, text: str, like: Option<Meta>) -> Result<(), mcp.connect.Fail> needs { os.Host } {
+    let _ = remove(left)
+    // It is a copy of the user's settings, keys and all. So nobody else gets to open it while it is written,
+    // and nothing is written before the right people are the only ones who may.
+    let attributes = if like is .Some(m) { m.attributes & KEEP } else { 0 }
+    let h = match open(left, os.GENERIC_WRITE, 0, os.CREATE_NEW, os.FILE_FLAG_OPEN_REPARSE_POINT | attributes) {
+        .Ok(h) => h
+        .Err(code) => return if not_found(code) { .Err(.NoFolder) }
+            // By another window.
+            else if exists_already(code) { .Err(.InUse) }
+            else { .Err(unwritten(code)) }
+    }
+    let r: Result<(), mcp.connect.Fail> = .Ok(())
+    if like is .Some(m) {
+        r = same_rights(path, left)
+        if r is .Ok(_) { let _ = os.Connect.set_times(h, os.FileTime.from_ticks(m.created), .None, .None) }
+    }
+    if r is .Ok(_) {
+        let code = write_all(h, text)
+        if code != 0 { r = .Err(unwritten(code)) }
+    }
+    let _ = os.Kernel.close(h)
+    if r is .Err(_) { clear(left) }
+    r
+}
+
+priv fn clear(left: str) needs { os.Host } {
+    let _ = patiently() {
+        let code = remove(left)
+        if code != 0 && !not_found(code) { Result.Err(failure(code)) } else { Result.Ok(()) }
+    }
+}
+
+priv fn same_rights(path: str, left: str) -> Result<(), mcp.connect.Fail> needs { os.Host } {
+    let .Some(may) = permissions(path) else { return .Err(.Denied) }
+    let .Some(has) = permissions(left) else { return .Err(.Denied) }
+    if may == has || permit(left, may) { .Ok(()) } else { .Err(.Denied) }
+}
+
+/// Who may do what with a file, the way Windows keeps it. Empty on a drive that knows no such thing. None if
+/// Windows doesn't say.
+priv fn permissions(path: str) -> Option<Vec<u64>> needs { os.Host } {
+    let path = os.wide(path)
+    let bytes: u32 = 0
+    let none: [u64; 1] = [0]
+    let _ = os.Connect.security(path, DACL, mut none, 0, mut bytes)
+    let out: Vec<u64> = Vec.filled((bytes.to_u64() + 7) / 8, 0u64)
+    if os.Connect.security(path, DACL, mut out, bytes, mut bytes) != 0 { return .Some(out) }
+    let code = os.Kernel.last_error()
+    if code == 1 || code == 50 { .Some([]) } else { .None }
+}
+
+priv fn permit(path: str, descriptor: [u64]) -> bool needs { os.Host } {
+    if descriptor.len == 0 { return true }
+    let d = descriptor.to_vec()
+    // The second half of the first four bytes are flags. That a file goes along with changes to its folder
+    // (AUTO_INHERITED) is only taken over together with the request for it (AUTO_INHERIT_REQ).
+    if (d[0] >> 16) & 0x400 != 0 { d[0] |= 0x100 << 16 }
+    os.Connect.set_security(os.wide(path), DACL, d) != 0
+}

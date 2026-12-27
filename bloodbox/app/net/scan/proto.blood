@@ -1,0 +1,416 @@
+/// Wire formats used to identify devices: DNS / mDNS, NetBIOS node status, SSDP, UPnP descriptions and the little
+/// HTTP they need. Port of `src/net/scan/proto.rs`; its sockets are in `sockets.blood`.
+///
+/// Parsers are defensive: every read is bounds-checked and malformed input yields None, never a trap.
+namespace net.scan.proto
+
+// ------------------------------------------------------------------ text
+
+/// `s` without Unicode white space at its ends, as Rust trims (`str.trim` only knows ASCII).
+pub fn trim(s: str) -> str {
+    let (from, to): (u64, u64) = (0, s.len())
+    while from < to {
+        let d = s.decode_char(from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    while to > from {
+        let at = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(s.decode_char(at).c) { break }
+        to = at
+    }
+    s[from..to].clone()
+}
+
+pub fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 32 || (c >= 127 && c < 160) { return true } }
+    false
+}
+
+/// A whole number the way Rust parses one: digits, with an optional plus sign. None above `max`.
+pub fn number(s: str, radix: u64, max: u64) -> Option<u64> {
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if s.len() == from { return .None }
+    let n: u64 = 0
+    for i in from..s.len() {
+        let c = std.text.ascii_lower(s.byte(i))
+        let digit = (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'z' { c - 'a' + 10 } else { 255 }).to_u64()
+        if digit >= radix || n > (max - digit) / radix { return .None }
+        n = n * radix + digit
+    }
+    .Some(n)
+}
+
+pub fn is_ipv4(s: str) -> bool { (try std.sys.Ipv4Addr.parse(s)).is_ok() }
+
+// ------------------------------------------------------------------ DNS / mDNS
+
+pub const MDNS_GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xE000_00FB)
+pub const MDNS_PORT: u16 = 5353
+pub const TYPE_A: u16 = 1
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_TXT: u16 = 16
+pub const TYPE_SRV: u16 = 33
+
+priv fn be16(b: [u8], at: u64) -> Option<u16> { if at + 2 <= b.len() { .Some(std.bytes.load_u16_be(b, at)) } else { .None } }
+
+priv fn push_name(mut p: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        let n = std.num.min(label.len(), 63)
+        if n > 0 {
+            p.push_byte(n.to_u8())
+            let b: [u8] = label
+            p.push_bytes(b[0..n])
+        }
+    }
+    p.push_byte(0)
+}
+
+/// A DNS query that asks for the PTR records of each of `names`.
+pub fn dns_query(id: u16, names: [str]) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(64 + names.len() * 40)
+    p.push_u16_be(id)
+    // Standard query, no recursion.
+    p.push_u16_be(0)
+    p.push_u16_be(names.len().to_u16())
+    p.push_bytes([0, 0, 0, 0, 0, 0])
+    for name in names {
+        push_name(mut p, name)
+        p.push_u16_be(TYPE_PTR)
+        // Class IN.
+        p.push_u16_be(1)
+    }
+    p.into_vec()
+}
+
+/// "192.168.1.28" -> "28.1.168.192.in-addr.arpa"
+pub fn reverse_name(ip: std.sys.Ipv4Addr) -> str {
+    let o = ip.octets()
+    "${o[3]}.${o[2]}.${o[1]}.${o[0]}.in-addr.arpa"
+}
+
+/// Read a (possibly compressed) name at `at`. Returns its labels and the offset just past it.
+priv fn read_labels(msg: [u8], at: u64) -> Option<(Vec<str>, u64)> {
+    let labels: Vec<str> = []
+    let pos = at
+    let end: Option<u64> = .None
+    let (jumps, total): (u64, u64) = (0, 0)
+    while pos < msg.len() {
+        let len = msg[pos].to_u64()
+        if len >= 0xC0 {
+            if pos + 1 >= msg.len() { return .None }
+            let target = (len & 0x3F) << 8 | msg[pos + 1].to_u64()
+            if end is .None { end = .Some(pos + 2) }
+            jumps += 1
+            if jumps > 32 { return .None }
+            pos = target
+        } else if len >= 0x40 {
+            return .None
+        } else if len == 0 {
+            return .Some((move labels, end ?? pos + 1))
+        } else {
+            total += len + 1
+            if pos + 1 + len > msg.len() || total > 255 { return .None }
+            labels.push(std.text.from_utf8_lossy(msg[pos + 1..pos + 1 + len]))
+            pos += 1 + len
+        }
+    }
+    .None
+}
+
+/// Where the name at `at` ends.
+priv fn skip_name(msg: [u8], at: u64) -> Option<u64> { if read_labels(msg, at) is .Some(r) { .Some(r.1) } else { .None } }
+
+@derive(Eq, Show)
+pub enum RData {
+    A(std.sys.Ipv4Addr)
+    /// Target labels, e.g. ["Living Room", "_airplay", "_tcp", "local"].
+    Ptr(Vec<str>)
+    Srv { port: u16, target: str }
+    Txt(Vec<str>)
+    Other
+}
+
+@derive(Eq, Show)
+pub struct Record { pub name: Vec<str>, pub data: RData }
+
+pub fn join(labels: Vec<str>) -> str { std.text.join(labels, ".") }
+
+/// Every resource record (answers, authority, additional) of a DNS response.
+pub fn dns_records(msg: [u8]) -> Option<Vec<Record>> {
+    if msg.len() < 12 || msg[2] & 0x80 == 0 { return .None }
+    let questions = std.bytes.load_u16_be(msg, 4).to_u64()
+    let count = std.bytes.load_u16_be(msg, 6).to_u64() + std.bytes.load_u16_be(msg, 8).to_u64() + std.bytes.load_u16_be(msg, 10).to_u64()
+    let pos: u64 = 12
+    for _i in 0..std.num.min(questions, 64) { pos = skip_name(msg, pos)? + 4 }
+    let out: Vec<Record> = []
+    for _i in 0..std.num.min(count, 256) {
+        let .Some(named) = read_labels(msg, pos) else { break }
+        let (name, p) = move named
+        // Type, class, time to live, length.
+        if p + 10 > msg.len() { break }
+        let kind = std.bytes.load_u16_be(msg, p)
+        let end = p + 10 + std.bytes.load_u16_be(msg, p + 8).to_u64()
+        if end > msg.len() { break }
+        out.push(Record { name: move name, data: read_data(msg, kind, p + 10, end) })
+        pos = end
+    }
+    .Some(move out)
+}
+
+/// The data of one record, at `at..end`. Names in it may point anywhere in the message.
+priv fn read_data(msg: [u8], kind: u16, at: u64, end: u64) -> RData {
+    if kind == TYPE_A && end - at == 4 { return .A(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(msg, at))) }
+    if kind == TYPE_PTR && read_labels(msg, at) is .Some(r) { return .Ptr(r.0.clone()) }
+    if kind == TYPE_SRV && end - at >= 7 && read_labels(msg, at + 6) is .Some(r) {
+        return .Srv { port: std.bytes.load_u16_be(msg, at + 4), target: join(r.0) }
+    }
+    if kind == TYPE_TXT { return .Txt(parse_txt(msg[at..end])) }
+    .Other
+}
+
+priv fn parse_txt(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let n = std.num.min(b[at].to_u64(), b.len() - at - 1)
+        if n > 0 { out.push(std.text.from_utf8_lossy(b[at + 1..at + 1 + n])) }
+        at += 1 + n
+    }
+    out
+}
+
+/// Value of `key=` in a TXT record (case-insensitive key).
+pub fn txt_get(txt: Vec<str>, key: str) -> Option<str> {
+    for kv in txt {
+        if util.split_once(kv, "=") is .Some(pair) && std.text.eq_ignore_ascii_case(pair.0, key) {
+            let v = trim(pair.1)
+            if !v.is_empty() { return .Some(v) }
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ NetBIOS
+
+/// NetBIOS node-status request ("*" wildcard name, NBSTAT).
+pub fn netbios_query(id: u16) -> Vec<u8> {
+    let p = std.bytes.Bytes.with_capacity(50)
+    p.push_u16_be(id)
+    p.push_bytes([0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    // "*" padded with NULs to 16 bytes, first-level encoded (each nibble + 'A').
+    p.push_byte(32)
+    p.push_str("CK")
+    for _i in 0..30u64 { p.push_byte('A') }
+    // The root, NBSTAT, IN.
+    p.push_bytes([0, 0, 0x21, 0, 1])
+    p.into_vec()
+}
+
+/// The machine name from a node-status response: the unique <00> (workstation) name, else the unique <20>.
+pub fn netbios_name(msg: [u8]) -> Option<str> {
+    if msg.len() < 12 || msg[2] & 0x80 == 0 { return .None }
+    let pos: u64 = 12
+    for _i in 0..std.num.min(std.bytes.load_u16_be(msg, 4), 4) { pos = skip_name(msg, pos)? + 4 }
+    let p = skip_name(msg, pos)?
+    if be16(msg, p)? != 0x21 { return .None }
+    let at = p + 10
+    let end = std.num.min(at + be16(msg, p + 8)?.to_u64(), msg.len())
+    if at >= end { return .None }
+    let best: Option<str> = .None
+    for i in 0..msg[at].to_u64() {
+        // 15 characters, the suffix that says what the name is for, flags.
+        let e = at + 1 + i * 18
+        if e + 18 > end { break }
+        let suffix = msg[e + 15]
+        let group = msg[e + 16] & 0x80 != 0
+        if group || !(suffix == 0 || suffix == 0x20) { continue }
+        let raw: str = ""
+        for c in msg[e..e + 15] { raw.push_scalar(c.to_u32()) }
+        let keep = raw.len()
+        while keep > 0 && (raw.byte(keep - 1) == ' ' || raw.byte(keep - 1) == 0) { keep -= 1 }
+        let name = trim(raw[0..keep])
+        if name.is_empty() || has_control(name) { continue }
+        if suffix == 0 { return .Some(name) }
+        if best is .None { best = .Some(name) }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ SSDP / UPnP
+
+pub const SSDP_GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(0xEFFF_FFFA)
+pub const SSDP_PORT: u16 = 1900
+
+pub fn ssdp_search() -> str {
+    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\nUSER-AGENT: Windows/10.0 UPnP/1.1 ${brand.NAME}/1.0\r\n\r\n"
+}
+
+@derive(Eq, Show)
+pub struct SsdpReply { pub location: Option<str> = .None, pub st: Option<str> = .None, pub server: Option<str> = .None }
+
+pub fn ssdp_parse(b: [u8]) -> Option<SsdpReply> {
+    let .Ok(text) = try std.bytes.to_str(b) else { return .None }
+    if !text.starts_with("HTTP/1.") && !text.starts_with("NOTIFY") { return .None }
+    let r = SsdpReply {}
+    let first = true
+    for line in text.split("\r\n") {
+        if first { first = false; continue }
+        let .Some(pair) = util.split_once(line, ":") else { continue }
+        let v = trim(pair.1)
+        if v.is_empty() || v.len() > 512 { continue }
+        match std.text.ascii_lower_str(trim(pair.0)) {
+            "location" => { r.location = .Some(v) }
+            "st" | "nt" => { r.st = .Some(v) }
+            "server" => { r.server = .Some(v) }
+            _ => {}
+        }
+    }
+    .Some(r)
+}
+
+/// Split "http://192.168.1.1:1900/desc.xml" into (ip, port, path). Only IPv4 literals: no DNS, no outside hosts.
+pub fn parse_http_url(url: str) -> Option<(std.sys.Ipv4Addr, u16, str)> {
+    let s = trim(url)
+    if !s.starts_with("http://") && !s.starts_with("HTTP://") { return .None }
+    let slash = (try s.find_from("/", 7)).ok() ?? s.len()
+    let path: str = if slash < s.len() { s[slash..].clone() } else { "/" }
+    let host: view str = s[7..slash]
+    let port: u64 = 80
+    if (try std.text.rfind(host, ":")).ok() is .Some(i) {
+        port = number(host[i + 1..], 10, 65535)?
+        host = host[0..i]
+    }
+    let .Ok(ip) = try std.sys.Ipv4Addr.parse(host) else { return .None }
+    if port == 0 || has_control(path) || path.contains(" ") { return .None }
+    .Some((ip, port.to_u16(), path))
+}
+
+pub fn http_request(ip: std.sys.Ipv4Addr, port: u16, path: str) -> str {
+    "GET $path HTTP/1.0\r\nHost: ${ip.text()}:$port\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+}
+
+/// The body of a 200 response.
+pub fn http_body(data: [u8]) -> Option<Vec<u8>> {
+    let head_end = data.find(0, data.len(), b"\r\n\r\n")
+    if head_end == data.len() { return .None }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(data[0..head_end]))
+    let lines = head.lines()
+    if lines.is_empty() || !is_ok_status(lines[0]) { return .None }
+    let body = data[head_end + 4..]
+    for l in lines { if l.starts_with("transfer-encoding:") && l.contains("chunked") { return .Some(dechunk(body)) } }
+    .Some(body.to_vec())
+}
+
+/// Is the second word of a status line "200"?
+priv fn is_ok_status(line: str) -> bool {
+    let (word, words): (str, u64) = ("", 0)
+    let inside = false
+    for c in line.chars() {
+        let space = std.text.is_whitespace(std.text.Char(c))
+        if space && inside && words == 2 { break }
+        if !space && !inside { words += 1 }
+        if !space && words == 2 { word.push_scalar(c) }
+        inside = !space
+    }
+    word == "200"
+}
+
+priv fn dechunk(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let at: u64 = 0
+    while true {
+        let eol = b.find(at, b.len(), b"\r\n")
+        if eol == b.len() { break }
+        let line = std.text.from_utf8_lossy(b[at..eol])
+        let cut = (try line.find(";")).ok() ?? line.len()
+        let .Some(size) = number(trim(line[0..cut]), 16, std.u64.MAX) else { break }
+        at = eol + 2
+        if size == 0 { break }
+        let n = std.num.min(size, b.len() - at)
+        out.push_bytes(b[at..at + n])
+        at += n
+        if at + 2 <= b.len() && b[at] == '\r' && b[at + 1] == '\n' { at += 2 }
+    }
+    out.into_vec()
+}
+
+/// The character an XML entity stands for: "amp", "#39", "#x27".
+priv fn entity(name: str) -> Option<u32> {
+    let code = match name {
+        "amp" => return .Some('&')
+        "lt" => return .Some('<')
+        "gt" => return .Some('>')
+        "quot" => return .Some('"')
+        "apos" => return .Some('\'')
+        _ if name.starts_with("#x") || name.starts_with("#X") => number(name[2..], 16, 0x10_FFFF)?
+        _ if name.starts_with("#") => number(name[1..], 10, 0x10_FFFF)?
+        _ => return .None
+    }
+    if code >= 0xD800 && code < 0xE000 { .None } else { .Some(code.to_u32()) }
+}
+
+priv fn xml_unescape(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while (try s.find_from("&", at)).ok() is .Some(i) {
+        out.push(s[at..i])
+        // Looks no further than the longest entity goes: a text of nothing but "&" would take very long.
+        let (semi, last) = (i + 1, std.num.min(i + 11, s.len()))
+        while semi < last && s.byte(semi) != ';' { semi += 1 }
+        let c: Option<u32> = if semi < last { entity(s[i + 1..semi]) } else { .None }
+        if c is .Some(x) { out.push_scalar(x); at = semi + 1 } else { out.push("&"); at = i + 1 }
+    }
+    out.push(s[at..])
+    out
+}
+
+/// Text of the first `<tag>…</tag>` in `doc` (namespace prefixes tolerated), trimmed and unescaped.
+priv fn xml_tag(doc: str, tag: str) -> Option<str> {
+    let b: [u8] = doc
+    let at: u64 = 0
+    while (try doc.find_from("<", at)).ok() is .Some(i) {
+        at = i + 1
+        let end = at
+        // A name also ends where the next tag starts: a text of nothing but "<" would take very long.
+        while end < b.len() && !(b[end] == '<' || b[end] == '>' || b[end] == ' ' || b[end] == '/' || b[end] == '\t' || b[end] == '\r' || b[end] == '\n') { end += 1 }
+        if end == b.len() { return .None }
+        let name: view str = doc[at..end]
+        let local = if (try std.text.rfind(name, ":")).ok() is .Some(colon) { at + colon + 1 } else { at }
+        if b[end] == '/' || b[end] == '<' || !(doc[local..end] == tag) { continue }
+        let open_end = (try doc.find_from(">", at)).ok()? + 1
+        let close = (try doc.find_from("</", open_end)).ok()?
+        let v = trim(xml_unescape(trim(doc[open_end..close])))
+        return if v.is_empty() || v.len() > 200 || v.contains("<") { .None } else { .Some(v) }
+    }
+    .None
+}
+
+priv fn has_letter(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if std.text.is_ascii_alpha(b) { return true } }
+    false
+}
+
+/// friendlyName / manufacturer / modelName / deviceType of the root device in a UPnP description.
+pub fn upnp_info(xml: [u8]) -> Option<net.UpnpInfo> {
+    let doc = std.text.from_utf8_lossy(xml)
+    // Fields of the root <device> come before its <deviceList> of embedded devices.
+    let start = (try doc.find("<device>")).ok() ?? (try doc.find("<device ")).ok()?
+    let end = (try doc.find_from("<deviceList", start)).ok() ?? doc.len()
+    let root: view str = doc[start..end]
+    // "Sonos One" + "S18" reads well; "eero 6" + "0.0.1" (a version) doesn't.
+    let model = xml_tag(root, "modelName")
+    if model is .Some(m) && xml_tag(root, "modelNumber") is .Some(n) && !m.contains(n) && n.len() <= 24 && has_letter(n) {
+        model = .Some("$m $n")
+    }
+    // Sonos names rooms separately; its friendlyName is "IP - Model - RINCON_…".
+    let room = xml_tag(root, "roomName")
+    let info = net.UpnpInfo {
+        friendly_name: if room is .Some(_) { room } else { xml_tag(root, "friendlyName") }
+        manufacturer: xml_tag(root, "manufacturer")
+        model
+        device_type: xml_tag(root, "deviceType")
+    }
+    let nothing = net.UpnpInfo {}
+    if info == nothing { .None } else { .Some(info) }
+}

@@ -1,0 +1,439 @@
+/// Physical disks: model, bus, SSD/HDD, partition map, temperature and health (best effort without admin).
+/// Port of `src/storage/disks.rs`; what Windows' answers mean is in `disks/`.
+///
+/// Disks are found through the disk device interface, so gaps in PhysicalDriveN numbering are handled; probing
+/// PhysicalDrive0..63 is the fallback. Every query uses a handle opened with no data access, which unelevated
+/// users may do. Health comes from the NVMe health log or ATA SMART data (SMART_RCV_DRIVE_DATA when elevated).
+/// A spun-down hard disk is never woken for temperature or SMART: its last reading is reused.
+namespace storage.disks
+
+priv const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x2D_1080
+priv const IOCTL_STORAGE_PREDICT_FAILURE: u32 = 0x2D_1100
+priv const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x2D_1400
+priv const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x7_00A0
+priv const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x7_0050
+priv const IOCTL_DISK_GET_PARTITION_INFO_EX: u32 = 0x7_0048
+priv const SMART_RCV_DRIVE_DATA: u32 = 0x7_C088
+// STORAGE_PROPERTY_ID
+priv const DEVICE: u32 = 0
+priv const SEEK_PENALTY: u32 = 7
+priv const TRIM: u32 = 8
+priv const PROTOCOL_SPECIFIC: u32 = 50
+priv const TEMPERATURE: u32 = 52
+
+priv const FILE_DEVICE_DISK: u32 = 7
+priv const GUID_DEVINTERFACE_DISK: os.Guid = os.Guid { a: 0x53F5_6307, b: 0xB6BF, c: 0x11D0, d: [0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B] }
+
+/// SMART / NVMe health is re-read this often, in seconds; temperature every time.
+priv const HEALTH_TTL: f64 = 60.0
+/// How long `list` waits for the telemetry thread.
+priv const TELEMETRY_BUDGET: f64 = 0.200
+
+priv fn ask(h: u64, code: u32, input: [u8], cap: u64) -> Result<Vec<u8>, u32> needs { os.Host } {
+    let partial: [u8; 1] = [0]
+    os.ioctl(h, code, input, cap, mut partial)
+}
+
+/// `STORAGE_PROPERTY_QUERY`: which property, a standard query, and no parameters.
+priv fn query_property(h: u64, id: u32, cap: u64) -> Result<Vec<u8>, u32> needs { os.Host } {
+    let q: [u8; 12] = [0; 12]
+    std.bytes.store_u32_le_slice(mut q, 0, id)
+    ask(h, IOCTL_STORAGE_QUERY_PROPERTY, q, cap)
+}
+
+priv fn drive_path(number: u32) -> str { "\\\\.\\PhysicalDrive$number" }
+
+// ------------------------------------------------------------------ enumeration
+
+priv fn device_number(h: u64) -> Option<u32> needs { os.Host } {
+    let b = ask(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, [], 12).ok()?
+    let kind = u32_at(b, 0)?
+    let n = u32_at(b, 4)?
+    if kind == FILE_DEVICE_DISK { .Some(n) } else { .None }
+}
+
+/// The path of a device interface, or "".
+priv fn interface_path(set: u64, d: os.DeviceInterface) -> str needs { os.Host } {
+    let need: u32 = 0
+    let _ = os.Setup.interface_detail(set, d, .None, 0, mut need, .None)
+    if need <= 4 || need > 65_536 { return "" }
+    let at = os.alloc(need.to_u64() + 8)
+    defer os.free(at)
+    // cbSize is the size of the fixed part (8 on x64), not of the buffer; the path follows its four bytes.
+    os.store_u32(at, 8)
+    let again: u32 = 0
+    if os.Setup.interface_detail(set, d, os.ptr(at), need, mut again, .None) == 0 { return "" }
+    os.wide_n_at(at + 4, (need.to_u64() - 4) / 2)
+}
+
+/// PhysicalDrive numbers present right now, sorted.
+priv fn enumerate() -> Vec<u32> needs { os.Host } {
+    let nums: Vec<u32> = []
+    let set = os.Setup.class_devs(GUID_DEVINTERFACE_DISK, .None, 0, os.DIGCF_PRESENT | os.DIGCF_DEVICEINTERFACE)
+    if set != os.INVALID_HANDLE && set != 0 {
+        for index in 0..512u32 {
+            let d = os.DeviceInterface {}
+            if os.Setup.enum_interfaces(set, .None, GUID_DEVINTERFACE_DISK, index, mut d) == 0 { break }
+            let path = interface_path(set, d)
+            if path.is_empty() { continue }
+            if os.open_device(path, 0) is .Ok(h) {
+                if device_number(h) is .Some(n) && !nums.contains(n) { nums.push(n) }
+                let _ = os.Kernel.close(h)
+            }
+        }
+        let _ = os.Setup.destroy(set)
+    }
+    if nums.is_empty() {
+        for n in 0..64u32 {
+            if os.open_device(drive_path(n), 0) is .Ok(h) {
+                nums.push(n)
+                let _ = os.Kernel.close(h)
+            }
+        }
+    }
+    nums.sort()
+    nums
+}
+
+// ------------------------------------------------------------------ identity
+
+priv fn identity(h: u64) -> Option<Identity> needs { os.Host } {
+    let b = query_property(h, DEVICE, 1024).ok()?
+    let size = u32_at(b, 4)?
+    if size.to_u64() > b.len() && size <= 65_536 { b = query_property(h, DEVICE, size.to_u64()).ok()? }
+    .Some(parse_identity(b))
+}
+
+/// A yes/no property, such as "has a seek penalty".
+priv fn flag(h: u64, id: u32) -> Option<bool> needs { os.Host } {
+    let b = query_property(h, id, 32).ok()?
+    .Some(u8_at(b, 8)? != 0)
+}
+
+priv fn temperature(h: u64) -> Option<(f32, Option<f32>)> needs { os.Host } {
+    parse_temperature(query_property(h, TEMPERATURE, 24 + 16 * 16).ok()?)
+}
+
+priv fn disk_size(h: u64) -> u64 needs { os.Host } {
+    let b = ask(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, [], 256).ok() ?? []
+    std.num.max(i64_at(b, 24) ?? 0, 0).to_u64()
+}
+
+/// Spun down? (Never wakes the disk.) None if the driver doesn't say.
+priv fn is_asleep(h: u64) -> Option<bool> needs { os.Host } {
+    let on: i32 = 1
+    if os.Storage.device_power(h, mut on) != 0 { .Some(on == 0) } else { .None }
+}
+
+/// The partition table. `None` if it can't be read.
+priv fn layout(h: u64, size: u64) -> Option<Layout> needs { os.Host } {
+    let n: u64 = 16
+    for _i in 0..5u64 {
+        match ask(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, [], LAYOUT_HEAD + n * ENTRY_BYTES) {
+            .Ok(b) => { return parse_layout(b, size) }
+            .Err(e) if e == os.ERROR_INSUFFICIENT_BUFFER || e == os.ERROR_MORE_DATA => { n = std.num.min(n * 4, 4096) }
+            .Err(_) => { return .None }
+        }
+    }
+    .None
+}
+
+/// Partitions known from the mounted volumes on a disk, when the layout can't be read.
+priv fn layout_from_volumes(number: u32, vols: [storage.Volume], extents: [Vec<storage.volumes.Extent>], size: u64) -> Layout needs { os.Host } {
+    let out = Layout { usable: (0, size) }
+    for i in 0..vols.len() {
+        let v = vols[i]
+        if !extents[i].any({ e => e.disk == number }) || !v.guid_path.starts_with("\\\\?\\") { continue }
+        let .Ok(h) = os.open_device(util.trim_end_matches(v.guid_path, "\\"), 0) else { continue }
+        let answer = ask(h, IOCTL_DISK_GET_PARTITION_INFO_EX, [], ENTRY_BYTES)
+        let _ = os.Kernel.close(h)
+        if answer is .Ok(b) && parse_entry(b, 0) is .Some(p) {
+            out.style = p.style
+            if !out.parts.any({ x => x.offset == p.offset }) { out.parts.push(p.clone()) }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ health
+
+/// Raw NVMe SMART / Health Information log (log page 02h).
+priv fn nvme_health_log(h: u64) -> Result<Vec<u8>, u32> needs { os.Host } {
+    // STORAGE_PROPERTY_QUERY, whose parameters are a STORAGE_PROTOCOL_SPECIFIC_DATA; the log follows it.
+    let q: Vec<u8> = Vec.filled(8 + PROTOCOL_BYTES + NVME_LOG_BYTES, 0u8)
+    let words: [(u64, u32); 6] = [
+        (0, PROTOCOL_SPECIFIC)
+        (8, 3) // NVMe
+        (12, 2) // a log page
+        (16, 2) // health information
+        (24, PROTOCOL_BYTES.to_u32()) // where the log starts
+        (28, NVME_LOG_BYTES.to_u32())
+    ]
+    for (at, value) in words { std.bytes.store_u32_le_slice(mut q, at, value) }
+    match ask(h, IOCTL_STORAGE_QUERY_PROPERTY, q, q.len()) {
+        .Ok(b) => if log_in(b) is .Some(log) { .Ok(log) } else { .Err(0) }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// (failure predicted, SMART attribute data).
+priv fn predict_failure(h: u64) -> Result<(bool, Vec<u8>), u32> needs { os.Host } {
+    match ask(h, IOCTL_STORAGE_PREDICT_FAILURE, [], 4 + 512) {
+        .Ok(b) => if u32_at(b, 0) is .Some(flag) { .Ok((flag != 0, b.slice(4, b.len()))) } else { .Err(0) }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// SMART data the direct way, which needs a read/write handle, i.e. administrator rights. `feature` 0xD0 =
+/// attributes, 0xD1 = thresholds.
+priv fn smart_read(h: u64, drive: u32, feature: u8) -> Option<Vec<u8>> needs { os.Host } {
+    // SENDCMDINPARAMS (pack 1): buffer size, then the registers: features, sector count, sector number,
+    // cylinder low and high (SMART's signature), drive/head, command (SMART); then the drive number.
+    let input: [u8; 32] = [0, 2, 0, 0, feature, 1, 1, 0x4F, 0xC2, 0xA0, 0xB0, 0, drive.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // SENDCMDOUTPARAMS (pack 1): buffer size, driver status (12 bytes), the data.
+    let b = ask(h, SMART_RCV_DRIVE_DATA, input, 16 + 512).ok()?
+    if b.len() < 16 + 362 || b[4] != 0 { .None } else { .Some(b.slice(16, b.len())) }
+}
+
+/// Health of one disk, trying the unelevated route first, and the temperature its health data holds.
+priv fn health(h: u64, j: Job) -> (storage.Health, Option<f32>) needs { os.Host } {
+    if j.bus is .Virtual { return (unavailable("Virtual disks have no health data."), .None) }
+    if j.bus is .Nvme {
+        let log = nvme_health_log(h)
+        if log == .Err(os.ERROR_ACCESS_DENIED) {
+            match os.open_device(drive_path(j.number), os.GENERIC_READ | os.GENERIC_WRITE) {
+                .Ok(rw) => {
+                    log = nvme_health_log(rw)
+                    let _ = os.Kernel.close(rw)
+                }
+                .Err(e) => { log = .Err(e) }
+            }
+        }
+        return match log {
+            .Ok(l) => nvme_health(l)
+            .Err(e) if e == os.ERROR_ACCESS_DENIED => (needs_admin(), .None)
+            .Err(_) => (unavailable("This drive doesn't share its health log."), .None)
+        }
+    }
+    let rw = os.open_device(drive_path(j.number), os.GENERIC_READ | os.GENERIC_WRITE).ok()
+    defer { if rw is .Some(x) { let _ = os.Kernel.close(x) } }
+    let thresholds = if rw is .Some(x) { smart_thresholds(smart_read(x, j.number, 0xD1) ?? []) } else { [] }
+    match predict_failure(h) {
+        .Ok(p) => {
+            let attrs = smart_attrs(p.1)
+            if attrs.is_empty() && rw is .Some(x) { attrs = smart_attrs(smart_read(x, j.number, 0xD0) ?? []) }
+            ata_health(attrs, thresholds, p.0, j.media, j.model)
+        }
+        .Err(e) => {
+            if rw is .Some(x) && smart_read(x, j.number, 0xD0) is .Some(d) { return ata_health(smart_attrs(d), thresholds, false, j.media, j.model) }
+            if e == os.ERROR_ACCESS_DENIED { return (needs_admin(), .None) }
+            let why = if j.bus is .Usb { "This USB enclosure doesn't pass health data through." } else { "This drive doesn't report health data." }
+            (unavailable(why), .None)
+        }
+    }
+}
+
+priv fn needs_admin() -> storage.Health {
+    storage.Health { needs_admin: true, note: .Some("Run ${brand.NAME} as administrator to read this drive's health.") }
+}
+
+priv fn unavailable(why: str) -> storage.Health { storage.Health { note: .Some(why.clone()) } }
+
+// ------------------------------------------------------------------ telemetry (health + temperature)
+
+/// Last device readings of one disk.
+priv struct Reading {
+    number: u32
+    serial: str
+    health: storage.Health
+    /// Temperature found in the health data (drives without a temperature property).
+    health_temp: Option<f32> = .None
+    /// When `health` was read from the device (None: placeholder, read again as soon as possible).
+    health_at: Option<os.Instant> = .None
+    temp: Option<f32> = .None
+    warn: Option<f32> = .None
+}
+
+priv struct Job { number: u32, serial: str, bus: storage.Bus, media: storage.Media, model: str }
+
+/// Place in the order of reading: solid-state drives, then the rest, each by number.
+priv fn Job.turn(j: Job) -> u64 { j.number.to_u64() + if j.media is .Ssd { 0 } else { 1 << 32 } }
+
+priv struct State {
+    readings: Vec<Reading> = []
+    jobs: Vec<Job> = []
+    started: bool = false
+    /// The telemetry thread is reading.
+    refreshing: bool = false
+    /// New health readings finished after the last `list` collected them.
+    fresh: bool = false
+}
+
+/// Reads temperature and health on a thread of its own: they need commands sent to the drives, and a SMART read
+/// on an old hard disk takes 100–800 ms.
+@derive(Copy)
+pub struct Telemetry { priv state: os.Global, priv go: os.Signal, priv done: os.Signal, priv news: os.Signal }
+
+/// `news` is set when health readings finish that `list` didn't wait for.
+pub fn Telemetry.new(news: os.Signal) -> Telemetry needs { os.Host } {
+    Telemetry { state: os.Global.new(State {}), go: os.Signal.new(), done: os.Signal.new(), news }
+}
+
+priv fn with<R>(t: Telemetry, body: (mut State) -> R from { body }) -> R needs { os.Host } { t.state.with<State, R>(body) }
+
+priv fn reading_of(s: State, number: u32, serial: str) -> Option<u64> {
+    s.readings.find_index { r => r.number == number && r.serial == serial }
+}
+
+/// The telemetry thread: waits for jobs and does them, one disk at a time.
+priv fn telemetry(t: Telemetry) needs { os.Host } {
+    let _ = os.quiet_errors()
+    while true {
+        let jobs = with(t) { mut s => std.mem.take(mut s.jobs) }
+        // Only new health data counts as news: temperatures alone never make the hub call `list` again, so a slow
+        // temperature read can't turn into a polling loop.
+        let news = false
+        for j in jobs {
+            if os.open_device(drive_path(j.number), 0) is .Ok(h) {
+                if refresh(t, h, j) { news = true }
+                let _ = os.Kernel.close(h)
+            }
+        }
+        if !jobs.is_empty() {
+            with(t) { mut s =>
+                if news { s.fresh = true }
+                s.refreshing = false
+            }
+            t.done.set()
+            if news { t.news.set() }
+        }
+        t.go.wait_forever()
+    }
+}
+
+/// Reads one disk's temperature, and its health when that is older than `HEALTH_TTL`. True if there is
+/// something new about its health.
+priv fn refresh(t: Telemetry, h: u64, j: Job) -> bool needs { os.Host } {
+    let (known, health_at) = with(t) { mut s =>
+        if reading_of(s, j.number, j.serial) is .Some(i) { (true, s.readings[i].health_at) } else { (false, Option<os.Instant>.None) }
+    }
+    // A spun-down hard disk keeps its last readings rather than being woken up.
+    if !(j.media is .Ssd) && is_asleep(h) == .Some(true) {
+        if known { return false }
+        let note = unavailable("The drive is asleep; its health is read when it wakes up.")
+        note.unread = true
+        store(t, Reading { number: j.number, serial: j.serial.clone(), health: move note })
+        return true
+    }
+    let current = if health_at is .Some(at) { at.elapsed() < HEALTH_TTL } else { false }
+    if !current {
+        let (now, temp) = health(h, j)
+        store(t, Reading { number: j.number, serial: j.serial.clone(), health: now, health_temp: temp, health_at: .Some(os.now()) })
+    }
+    let measured = temperature(h)
+    with(t) { mut s =>
+        if reading_of(s, j.number, j.serial) is .Some(i) {
+            s.readings[i].temp = if measured is .Some(m) { Option.Some(m.0) } else { s.readings[i].health_temp }
+            s.readings[i].warn = if measured is .Some(m) { m.1 } else { Option<f32>.None }
+        }
+    }
+    !current
+}
+
+/// Puts `r` in the place of what was known of that disk.
+priv fn store(t: Telemetry, move r: Reading) needs { os.Host } {
+    let new = Option.Some(move r)
+    with(t) { mut s =>
+        if std.mem.take(mut new) is .Some(x) {
+            s.readings.retain { old => old.number != x.number }
+            s.readings.push(x)
+        }
+    }
+}
+
+/// True when new health readings finished after the last `list` returned (a slow hard disk answered late):
+/// `list` shows them right away. Raised at most once per health refresh (first read, then once a minute).
+pub fn Telemetry.pending(t: Telemetry) -> bool needs { os.Host } { with(t) { mut s => s.fresh } }
+
+/// Has the telemetry thread read these disks, and waits for it until `TELEMETRY_BUDGET` after `start`. Does
+/// nothing while it is still busy with an earlier request.
+priv fn Telemetry.read(t: Telemetry, disks: [storage.Disk], start: os.Instant) needs { os.Host } {
+    let jobs: Vec<Job> = [Job { number: d.number, serial: d.serial.clone(), bus: d.bus, media: d.media, model: d.model.clone() } for d in disks]
+    if jobs.is_empty() { return }
+    // Quick solid-state drives first, so they make the budget even when a hard disk is slow.
+    jobs.sort_by { a, b => a.turn().cmp(b.turn()) }
+    let (go, first) = with(t) { mut s =>
+        let go = !s.refreshing
+        let first = go && !s.started
+        if go {
+            s.refreshing = true
+            s.started = true
+            s.jobs = std.mem.take(mut jobs)
+        }
+        (go, first)
+    }
+    if !go { return }
+    if first {
+        if !os.launched(std.sys.Thread.spawn(t, os.named("${brand.ID}-smart")) { move t => telemetry(t) }) {
+            with(t) { mut s => s.started = false; s.refreshing = false }
+            return
+        }
+    } else { t.go.set() }
+    let deadline = start.plus(TELEMETRY_BUDGET)
+    while with(t, { mut s => s.refreshing }) {
+        let left = deadline.since(os.now())
+        if left <= 0.0 || !t.done.wait(left) { return }
+    }
+}
+
+// ------------------------------------------------------------------ list
+
+/// Identity, size and partition map of one disk: all served from driver caches, no device commands.
+priv fn read_disk(number: u32, vols: [storage.Volume], extents: [Vec<storage.volumes.Extent>]) -> Option<storage.Disk> needs { os.Host } {
+    let h = os.open_device(drive_path(number), 0).ok()?
+    defer { let _ = os.Kernel.close(h) }
+    let id = identity(h)?
+    let size = disk_size(h)
+    // An empty card reader, or a ghost device left behind by a port (Disk Management hides these too).
+    if size == 0 { return .None }
+    let media = match flag(h, SEEK_PENALTY) {
+        .Some(true) => storage.Media.Hdd
+        .Some(false) => storage.Media.Ssd
+        .None => if id.bus is .Nvme { storage.Media.Ssd } else { storage.Media.Unknown }
+    }
+    let lay = layout(h, size) ?? layout_from_volumes(number, vols, extents, size)
+    .Some(storage.Disk {
+        number, media, size
+        model: id.model.clone(), serial: id.serial.clone(), firmware: id.firmware.clone(), bus: id.bus, removable: id.removable
+        trim: flag(h, TRIM)
+        style: lay.style
+        partitions: partitions(number, lay, vols, extents)
+    })
+}
+
+/// Every physical disk (PhysicalDriveN), sorted by number. The live fields (active, rates, histories) are left
+/// alone; the hub fills them from `perf`. `vols` helps label partitions with their drive letters. Called every
+/// 15–60 s; may take up to a few hundred ms.
+pub fn Telemetry.list(t: Telemetry, cache: storage.volumes.Cache, vols: [storage.Volume]) -> Vec<storage.Disk> needs { os.Host } {
+    let start = os.now()
+    let extents: Vec<Vec<storage.volumes.Extent>> = [if v.kind is .Network { [] } else { cache.extents_of(v) } for v in vols]
+    let nums = enumerate()
+    let disks: Vec<storage.Disk> = []
+    for n in nums { if read_disk(n, vols, extents) is .Some(d) { disks.push(d) } }
+    t.read(disks, start)
+    with(t) { mut s =>
+        s.fresh = false
+        for d in mut disks {
+            if reading_of(s, d.number, d.serial) is .Some(i) {
+                d.health = s.readings[i].health.clone()
+                d.temperature_c = s.readings[i].temp
+                d.temperature_warn_c = s.readings[i].warn
+            } else {
+                d.health = unavailable("Reading drive health…")
+                d.health.unread = true
+            }
+        }
+        s.readings.retain { r => nums.contains(r.number) }
+    }
+    disks
+}

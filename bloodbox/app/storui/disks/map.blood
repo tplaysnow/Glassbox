@@ -1,0 +1,201 @@
+/// How a disk is divided: the map in its row, and the pieces for the details. Port of src/storui/disks.rs.
+namespace storui.disks
+
+@derive(Copy, Eq, Show)
+priv enum PieceKind { Volume, Efi, Msr, Recovery, Unallocated, Data, Other, Unknown }
+
+/// A piece of a disk. Its texts are made when they are needed.
+@derive(Copy)
+priv struct Piece {
+    length: u64
+    kind: PieceKind
+    letter: Option<u8> = .None
+    /// Its place in the disk's partitions.
+    part: Option<u64> = .None
+    /// The volume on it: its place in the list of drives.
+    volume: Option<u64> = .None
+}
+
+/// How the pieces of a disk are found: from its partitions, or else from the drives known to be on it (some PCs share the
+/// partition table only with administrators).
+@derive(Copy)
+priv struct Pieces { count: u64, volumes: u64 = 0, rest: u64 = 0 }
+
+priv fn is_on(v: storage.Volume, disk: storage.Disk) -> bool { v.total > 0 && v.disks.contains(disk.number) }
+
+priv fn pieces_of(disk: storage.Disk, d: storage.Drives) -> Pieces {
+    if !disk.partitions.is_empty() { return Pieces { count: disk.partitions.len() } }
+    let known: u64 = 0
+    let n: u64 = 0
+    for v in d.volumes { if is_on(v, disk) { known = known.wrapping_add(v.total); n += 1 } }
+    let rest = disk.size.saturating_sub(known)
+    Pieces { count: if rest > disk.size / 200 || n == 0 { n + 1 } else { n }, volumes: n, rest }
+}
+
+priv fn piece_at(p: Pieces, i: u64, disk: storage.Disk, d: storage.Drives) -> Piece {
+    if !disk.partitions.is_empty() {
+        let part = disk.partitions[i]
+        let kind: PieceKind = match part.kind {
+            .Efi => .Efi
+            .Msr => .Msr
+            .Recovery => .Recovery
+            .Unallocated => .Unallocated
+            .Other(_) => .Other
+            .Data => if part.letter is .Some(_) { .Volume } else { .Data }
+        }
+        return Piece { length: part.length, kind, letter: part.letter, part: .Some(i), volume: if kind == .Volume { volume_at(d, part.letter) } else { .None } }
+    }
+    let n: u64 = 0
+    for k in 0..d.volumes.len() {
+        if !is_on(d.volumes[k], disk) { continue }
+        if n == i { return Piece { length: d.volumes[k].total, kind: .Volume, letter: d.volumes[k].letter, volume: .Some(k) } }
+        n += 1
+    }
+    Piece { length: std.num.max(p.rest, 1), kind: .Unknown }
+}
+
+/// The drive with this letter: its place in the list.
+priv fn volume_at(d: storage.Drives, letter: Option<u8>) -> Option<u64> {
+    if letter is .None { return .None }
+    for i in 0..d.volumes.len() { if d.volumes[i].letter == letter { return .Some(i) } }
+    .None
+}
+
+priv fn Piece.used(p: Piece, d: storage.Drives) -> Option<f32> { if p.volume is .Some(i) { .Some(d.volumes[i].fill()) } else { .None } }
+
+priv fn color_of(p: Piece, d: storage.Drives) -> gui.Color {
+    match p.kind {
+        .Volume => storui.glyphs.fill_color(p.used(d) ?? 0.0)
+        .Efi => glass.PURPLE
+        .Msr => GREY
+        .Recovery => gui.rgb(64, 200, 180)
+        .Data => gui.rgb(120, 150, 200)
+        .Other | .Unknown | .Unallocated => gui.rgb(130, 130, 140)
+    }
+}
+
+/// Makes `line` the short name of piece `p` of `all`.
+priv fn say_label(mut line: str, p: Piece, all: Pieces, disk: storage.Disk, d: storage.Drives) {
+    line.clear()
+    match p.kind {
+        .Efi => line.push("EFI")
+        .Msr => line.push("MSR")
+        .Recovery => line.push("Recovery")
+        .Unallocated => line.push("Unallocated")
+        .Unknown => line.push(if all.volumes == 0 { "Partition layout unavailable" } else { "Other" })
+        .Other => { if p.part is .Some(i) && disk.partitions[i].kind is .Other(name) { line.push(name) } }
+        .Data => {
+            if p.part is .Some(i) { line.push(disk.partitions[i].label) }
+            if line.is_empty() { line.push("Data") }
+        }
+        .Volume => if p.letter is .Some(l) { line.push(storage.letter_text(l)); line.push(":") } else if p.volume is .Some(i) {
+            let v = d.volumes[i]
+            line.push(if v.label.is_empty() { v.root } else { v.label })
+        }
+    }
+}
+
+/// Makes `line` what the caption of piece `p` of `all` says.
+priv fn say_more(mut line: str, p: Piece, all: Pieces, disk: storage.Disk, d: storage.Drives) {
+    let size = storui.overview.size(p.length)
+    if p.kind == .Unknown {
+        storui.overview.say(mut line, [storui.overview.size(all.rest), " not accounted for by lettered volumes\n(the partition table needs administrator rights to read)"])
+        return
+    }
+    if p.kind == .Volume && p.volume is .Some(i) {
+        let v = d.volumes[i]
+        line.clear()
+        storui.overview.add_name(mut line, v)
+        for part in [" · ", size, "\n", storui.overview.size(v.used()), " used · ", storui.overview.size(v.free), " free"] { line.push(part) }
+        if p.part is .Some(_) { line.push(" ("); line.push(fmt.f0(v.fill() * 100.0)); line.push("% full)") }
+        return
+    }
+    match p.kind {
+        .Efi => { line.clear(); line.push("EFI system partition") }
+        .Msr => { line.clear(); line.push("Microsoft reserved") }
+        .Recovery => { line.clear(); line.push("Recovery partition") }
+        _ => say_label(mut line, p, all, disk, d)
+    }
+    line.push(" · ")
+    line.push(size)
+    line.push(match p.kind {
+        .Efi => "\nStarts Windows; has no drive letter."
+        .Msr => "\nUsed internally by Windows."
+        .Recovery => "\nWindows Recovery Environment."
+        .Unallocated => "\nNot part of any partition. Disk Management can use it."
+        .Data => "\nNo drive letter."
+        _ => ""
+    })
+}
+
+/// A piece of glass for each piece of the disk, as wide as it is large and, if there is a drive on it, filled as far as that
+/// is used.
+priv fn partition_map(mut ui: gui.Ui, bar: gui.Rect, disk: storage.Disk, d: storage.Drives, mut line: str, mut widths: Vec<f32>, chosen: bool) {
+    let all = pieces_of(disk, d)
+    let gap: f32 = 3.0
+    storui.overview.spread(mut widths, all.count, bar.width(), gap, 7.0) { i => piece_at(all, i, disk, d).length.to_f64() }
+    let x = bar.min.x
+    for i in 0..all.count {
+        let p = piece_at(all, i, disk, d)
+        let r = gui.rect_at(gui.pos2(x, bar.min.y), widths[i], bar.height())
+        x += widths[i] + gap
+        // This asks about layers, too: a popover over the bar hides it from the pointer.
+        let hot = ui.contains_pointer(r.expand2(gap / 2.0, 2.0))
+        piece_glass(mut ui, r, p, d, hot, chosen)
+        piece_words(mut ui, r, p, all, disk, d, mut line)
+        if hot {
+            say_more(mut line, p, all, disk, d)
+            storui.overview.tip(mut ui, line)
+        }
+    }
+}
+
+priv fn piece_glass(mut ui: gui.Ui, r: gui.Rect, p: Piece, d: storage.Drives, hot: bool, chosen: bool) {
+    let radius = std.f32.min(8.0, r.width() / 2.0)
+    if p.kind is .Unallocated | .Unknown {
+        glass.gradient_rrect(mut ui, r, radius, glass.white(if hot { 12 } else { 6 }), glass.white(2))
+        let clip = ui.clip
+        ui.clip = r.shrink(1.0).intersect(clip)
+        let x = r.min.x - r.height()
+        while x < r.max.x {
+            ui.segment(gui.pos2(x, r.max.y), gui.pos2(x + r.height(), r.min.y), gui.stroke(1.0, glass.white(if hot { 30 } else { 18 })))
+            x += 7.0
+        }
+        ui.clip = clip
+        glass.rim(mut ui, r, radius, 0.55)
+        return
+    }
+    let color = color_of(p, d)
+    let base: u8 = if p.kind == .Volume { 46 } else { 64 }
+    glass.gradient_rrect(mut ui, r, radius, glass.rgba(color, base + (if hot { 22u8 } else { 0 })), glass.rgba(color, base / 2))
+    if p.used(d) is .Some(u) && std.f32.is_finite(u) && u > 0.0 {
+        let f = gui.rect_at(r.min, r.width() * std.f32.min(u, 1.0), r.height())
+        glass.glow(mut ui, f, radius, glass.rgba(color, if hot || chosen { 90 } else { 60 }), 12.0)
+        glass.gradient_rrect(mut ui, f, radius, glass.rgba(glass.lerp_color(color, gui.WHITE, 0.3), 215), glass.rgba(color, 150))
+    }
+    let light = gui.rect(r.min.add(2.0, 1.5), gui.pos2(r.max.x - 2.0, r.min.y + r.height() * 0.42))
+    if light.width() > 4.0 { glass.gradient_rrect(mut ui, light, radius * 0.7, glass.white(50), glass.white(0)) }
+    glass.rim_tinted(mut ui, r, radius, if hot { 1.25 } else { 0.8 }, .Some((color, 0.3)))
+}
+
+/// As much as fits: "Data (D:) 931 GB", "D: 931 GB", "D:", "D" or nothing.
+priv fn piece_words(mut ui: gui.Ui, r: gui.Rect, p: Piece, all: Pieces, disk: storage.Disk, d: storage.Drives, mut line: str) {
+    let color = if p.kind is .Unallocated | .Unknown { glass.text2() } else { glass.TEXT }
+    let size = ui.line_of(storui.overview.size(p.length), gui.font(11.0), glass.text2())
+    let y = r.center().y
+    let room = r.width() - 16.0
+    let left = r.min.x + 8.0
+    let long: Option<gui.Galley> = .None
+    if p.volume is .Some(i) {
+        line.clear()
+        storui.overview.add_name(mut line, d.volumes[i])
+        long = .Some(ui.line_of(line, gui.font_sb(11.5), color))
+    }
+    say_label(mut line, p, all, disk, d)
+    let name = ui.line_of(line, gui.font_sb(11.5), color)
+    let with_size = if long is .Some(g) && g.size().x + 7.0 + size.size().x <= room { name = g; true } else { name.size().x + 7.0 + size.size().x <= room }
+    if with_size || name.size().x <= room {
+        ui.galley(gui.pos2(left, y - name.size().y / 2.0), name)
+        if with_size { ui.galley(gui.pos2(left + name.size().x + 7.0, y - size.size().y / 2.0), size) }
+    } else if p.letter is .Some(l) && r.width() >= 22.0 { let _ = ui.text(r.center(), .Center, storage.letter_text(l), gui.font_sb(11.0), color) }
+}

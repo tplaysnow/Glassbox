@@ -1,0 +1,146 @@
+/// Tools: get_gpu. GPUs and the apps that use them. Port of src/mcp/tools/gpu.rs.
+namespace mcp.tools.gpu
+
+@derive(Copy)
+pub enum Do { Get }
+
+pub fn tools() -> Vec<mcp.tool.Tool> {
+    [mcp.tool.Tool {
+        name: "get_gpu", title: "GPU"
+        about: "Every GPU in the PC: load, busiest engine (3D, video decode, compute...), memory, temperature, fan, power, clocks and what holds them back, driver. With apps: which processes use each GPU and how much video memory they take."
+        args: [
+            mcp.tool.flag("apps", "Also list the processes that use a GPU.")
+            mcp.tool.text("search", "With apps: only processes whose name, PID or engine matches this.")
+            mcp.tool.int("limit", 1, 200, "With apps: how many to list. Default: 25.")
+        ]
+        doing: { a => if a.flag("apps") { "Looked at the GPU and the apps on it" } else { "Looked at the GPU" } }
+        run: .Gpu(.Get)
+    }]
+}
+
+pub fn run(what: Do, cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } { match what { .Get => look(cx, a) } }
+
+/// A GPU in one line of an overview.
+pub fn brief(g: gpu.Gpu) -> mcp.json.Json {
+    let (used, total) = g.main_memory()
+    let j: mcp.json.Json = .Obj([("name", .Str(g.name.clone())), ("percent", load(g))])
+    if used is .Some(b) { j.set("memory_used_gb", mcp.tools.gb(b)) }
+    if total is .Some(b) { j.set("memory_total_gb", mcp.tools.gb(b)) }
+    if g.sensors.temp_c is .Some(t) { j.set("temperature_c", whole(t)) }
+    j
+}
+
+/// Null until it has been measured (the first reading would say 0).
+priv fn load(g: gpu.Gpu) -> mcp.json.Json {
+    let n = g.util_hist.len()
+    if n > 0 && std.f32.is_finite(g.util_hist[n - 1]) { mcp.tools.pct(g.util) } else { .Null }
+}
+
+/// Windows' counters put far more video memory on some processes (dwm.exe, overlays) than the whole card has in use
+/// (`used`). Passed on, such a number would send an AI after the wrong app.
+pub fn believable(dedicated: u64, used: Option<u64>) -> bool { if used is .Some(u) { dedicated <= u.saturating_add(u / 20) } else { true } }
+
+priv fn whole(v: f32) -> mcp.json.Json { mcp.json.round(v.to_f64(), 0) }
+priv fn set_whole(mut j: mcp.json.Json, key: str, v: Option<f32>) { if v is .Some(x) { j.set(key, whole(x)) } }
+priv fn set_pct(mut j: mcp.json.Json, key: str, v: Option<f32>) { if v is .Some(x) { j.set(key, mcp.tools.pct(x)) } }
+
+/// `run`: how many of the newest samples belong together (see `gpu.GpuView.run`).
+priv fn full(g: gpu.Gpu, run: u64) -> mcp.json.Json {
+    let j = brief(g).with_str("kind", g.kind.label())
+    if gpuui.busiest(g) is .Some(e) && e.util >= 1.0 { j.set("busiest_engine", .Obj([("name", .Str(e.name.clone())), ("percent", mcp.tools.pct(e.util))])) }
+    let (n, peak): (u64, f32) = (0, 0.0)
+    for i in g.util_hist.len().saturating_sub(run)..g.util_hist.len() {
+        let v = g.util_hist[i]
+        if std.f32.is_finite(v) { n += 1; peak = std.f32.max(peak, v) }
+    }
+    if n > 5 { j.set("recent_peak_percent", mcp.tools.pct(peak)) }
+    let engines: Vec<mcp.json.Json> = []
+    for e in g.engines { if std.f32.is_finite(e.util) { engines.push(.Obj([("name", .Str(e.name.clone())), ("percent", mcp.tools.pct(e.util))])) } }
+    j.set("engines", .Arr(move engines))
+    if g.kind != .Integrated && g.shared_used is .Some(b) { j.set("shared_memory_used_gb", mcp.tools.gb(b)) }
+    if g.sensors_from is .Some(from) { j.set("sensors", sensors(g.sensors).with_str("from", from)) } else {
+        j.set("sensors", .Str("This GPU's driver doesn't report temperature, power or clocks."))
+    }
+    let own = g.vendor_driver is .Some(_)
+    let driver = mcp.json.obj().with_some("version", if own { g.vendor_driver.clone() } else { g.driver_version.clone() })
+    if own { driver = driver.with_some("windows_version", g.driver_version) }
+    j.with("driver", driver.with_some("date", g.driver_date).with_some("model", g.wddm)).with_some("location", g.location)
+}
+
+priv fn sensors(s: gpu.Sensors) -> mcp.json.Json {
+    let j = mcp.json.obj()
+    set_whole(mut j, "temperature_c", s.temp_c)
+    if s.temp_c is .Some(t) { j.set("feels", .Str(gpuui.temp_word(t))) }
+    set_whole(mut j, "power_w", s.power_w)
+    set_whole(mut j, "power_limit_w", s.power_limit_w)
+    set_whole(mut j, "power_percent", s.power_pct)
+    set_whole(mut j, "fan_percent", s.fan_pct)
+    j = j.with_some("fan_rpm", s.fan_rpm).with_some("core_mhz", s.core_mhz).with_some("core_max_mhz", s.core_max_mhz)
+    j = j.with_some("memory_mhz", s.mem_mhz).with_some("memory_max_mhz", s.mem_max_mhz)
+    if s.pstate is .Some(p) { j.set("performance_state", .Str("P$p")) }
+    if !s.throttle.is_empty() { j.set("held_back_by", .Str(std.text.join(s.throttle, ", "))) }
+    set_pct(mut j, "video_encoder_percent", s.encoder_pct)
+    set_pct(mut j, "video_decoder_percent", s.decoder_pct)
+    j.with_some("pcie", gpuui.pcie_line(s.pcie, s.pcie_max))
+}
+
+priv fn look(cx: mcp.Ctx, a: mcp.tool.Args) -> Result<mcp.tool.Output, str> needs { os.Host } {
+    let apps = a.flag("apps") || a.has("search")
+    let hub = cx.back.gpu
+    let asked = os.now()
+    hub.want(.Overview, 4.0)
+    if apps { hub.want(.Processes, 4.0) }
+    let v = hub.view()
+    let _ = cx.wait(3.0) {
+        hub.sync(mut v)
+        let rows = !apps || v.procs_ready || v.procs_error is .Some(_)
+        let measured = if v.measured is .Some(t) { t >= asked } else { false }
+        if v.error is .Some(_) || (v.updated is .Some(_) && v.gpus.is_empty()) || (measured && rows) { Option.Some(true) } else { .None }
+    }
+    hub.sync(mut v)
+    if v.gpus.is_empty() { return .Err(if v.error is .Some(e) { e.clone() } else { "Windows doesn't report a graphics card ${brand.NAME} can measure." }) }
+    let j: mcp.json.Json = .Obj([("gpus", .Arr([full(g, v.run) for g in v.gpus]))])
+    if apps {
+        if v.procs_error is .Some(e) { return mcp.tool.ok(j.with_str("apps", e)) }
+        match move mcp.tools.sample(cx) {
+            .Ok(s) => add_apps(mut j, v, s.0, a)
+            .Err(e) => return .Err(move e)
+        }
+    }
+    let age = if v.updated is .Some(t) { t.elapsed() } else { 0.0 }
+    mcp.tool.ok(mcp.tools.note_age(move j, age))
+}
+
+/// The processes that use a GPU, those the call asks for.
+priv fn add_apps(mut j: mcp.json.Json, v: gpu.GpuView, snap: collector.Snapshot, a: mcp.tool.Args) {
+    let q: Option<str> = if a.text("search") is .Some(s) { .Some(std.text.lower(s)) } else { .None }
+    let limit = (a.int("limit") ?? 25).to_u64()
+    let rows: Vec<mcp.json.Json> = []
+    let total: u64 = 0
+    // Apps with a number that can't be.
+    let odd: Vec<str> = []
+    for p in v.procs {
+        let name = if snap.find(p.pid) is .Some(i) { snap.procs[i].name.clone() } else { "(exited)" }
+        if q is .Some(q) && !(std.text.lower(name).contains(q) || "${p.pid}" == q || std.text.lower(p.engine).contains(q)) { continue }
+        total += 1
+        if rows.len() >= limit { continue }
+        let used: Option<u64> = .None
+        let card: Option<str> = .None
+        if v.gpu(p.gpu) is .Some(g) {
+            used = g.dedicated_used
+            card = .Some(g.short_name())
+        }
+        let ok = believable(p.dedicated, used)
+        if !ok && !odd.contains(name) { odd.push(name.clone()) }
+        let r: mcp.json.Json = .Obj([("pid", p.pid.json()), ("name", .Str(move name)), ("percent", mcp.tools.pct(p.util))])
+        if ok { r.set("memory_mb", mcp.tools.mb(p.dedicated)) }
+        r.set("shared_mb", mcp.tools.mb(p.shared))
+        if !p.engine.is_empty() { r.set("engine", .Str(p.engine.clone())) }
+        if v.gpus.len() > 1 { r = r.with_some("gpu", card) }
+        rows.push(move r)
+    }
+    j.set("apps_count", total.json())
+    if mcp.tools.more(total, rows.len()) is .Some(m) { j.set("more", .Str(m.clone())) }
+    if !odd.is_empty() { j.set("note", .Str("Windows reports more video memory for ${std.text.join(odd, ", ")} than the whole GPU has in use, so that number is left out.")) }
+    j.set("apps", .Arr(move rows))
+}

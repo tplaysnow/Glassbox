@@ -1,0 +1,98 @@
+/// Process families and ending processes, with the guards that every way of doing it shares: the Processes tab
+/// and AI apps. Port of `src/tasks.rs`.
+namespace tasks
+
+/// Ending these crashes or locks Windows, so the app refuses.
+priv const PROTECTED: [str; 11] = [
+    "system", "registry", "secure system", "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "services.exe"
+    "lsass.exe", "lsaiso.exe", "winlogon.exe"
+]
+
+/// Windows can't run without it.
+pub fn is_protected(p: collector.ProcInfo) -> bool {
+    if p.pid == 4 { return true }
+    let name = std.text.lower(p.name)
+    for known in PROTECTED { if name == known { return true } }
+    false
+}
+
+/// The process that started `p`, if it still runs. (A parent is older than its child; a younger process with
+/// the parent's PID only reused the number.)
+pub fn parent(snap: collector.Snapshot, p: collector.ProcInfo) -> Option<view collector.ProcInfo> from { snap } {
+    let .Some(pp) = p.ppid else { return .None }
+    for i in 0..snap.procs.len() {
+        let q = snap.procs[i]
+        if q.pid == pp && q.pid != p.pid && q.start_time <= p.start_time { return snap.procs.get_view(i) }
+    }
+    .None
+}
+
+priv fn is_child(c: collector.ProcInfo, pid: u32, start: u64) -> bool { c.ppid == .Some(pid) && c.pid != pid && c.start_time >= start }
+
+/// The processes `p` started that still run, as positions in `snap.procs`.
+pub fn children(snap: collector.Snapshot, p: collector.ProcInfo) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..snap.procs.len() { if is_child(snap.procs[i], p.pid, p.start_time) { out.push(i) } }
+    out
+}
+
+/// Every descendant of `root`, deepest first, as positions in `snap.procs`.
+pub fn descendants(snap: collector.Snapshot, root: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [i for i in 0..snap.procs.len() if snap.procs[i].pid == root]
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(root)
+    while stack.try_pop() is .Some(cur) {
+        for c in children(snap, snap.procs[cur]) {
+            if seen.insert(snap.procs[c].pid) {
+                out.push(c)
+                stack.push(c)
+            }
+        }
+    }
+    out.reverse() // deepest first
+    out
+}
+
+/// By name, and what Windows itself says it can't do without (some svchost.exe are, most aren't).
+priv fn is_needed(p: collector.ProcInfo) -> bool needs { os.Host } { is_protected(p) || collector.is_critical(p.pid) }
+
+/// Why `p` (with `tree`: and everything it started) can't be ended, if it can't.
+pub fn refusal(snap: collector.Snapshot, p: collector.ProcInfo, tree: bool) -> Option<str> needs { os.Host } {
+    if is_needed(p) { return .Some("${p.name} is critical to Windows. ${brand.NAME} won't end it.") }
+    if !tree { return .None }
+    for i in descendants(snap, p.pid) {
+        let c = snap.procs[i]
+        if is_needed(c) { return .Some("${p.name} started ${c.name}, which is critical to Windows. ${brand.NAME} won't end that tree.") }
+    }
+    .None
+}
+
+/// Ends the process `snap` recorded as (`pid`, `create`), and with `tree` everything it started. Each one is
+/// only ended if its PID still belongs to the process the snapshot recorded. Ok when all of them ended; the
+/// message says what happened either way.
+pub fn end(snap: collector.Snapshot, pid: u32, create: i64, tree: bool) -> Result<str, str> needs { os.Host } {
+    let .Some(at) = snap.procs.find_index({ p => p.pid == pid && p.create == create }) else {
+        return .Err("That process has already exited.")
+    }
+    let p = snap.procs[at]
+    if refusal(snap, p, tree) is .Some(why) { return .Err(why.clone()) }
+    let targets: Vec<u64> = if tree { descendants(snap, pid) } else { [] }
+    targets.push(at)
+    // The app may be in that tree itself (Explorer starts most apps): it goes last, or it couldn't finish.
+    let me = os.Kernel.current_process_id()
+    if targets.find_index({ t => snap.procs[t].pid == me }) is .Some(i) && targets.try_remove(i) is .Some(own) { targets.push(own) }
+    let failures: u64 = 0
+    let last_err: str = ""
+    for t in targets {
+        match win.kill(snap.procs[t].pid, snap.procs[t].create) {
+            .Ok(_) => {}
+            .Err(e) => { failures += 1; last_err = e.clone() }
+        }
+    }
+    let extra = targets.len() - 1
+    if failures == 0 {
+        return .Ok(if extra == 0 { "Ended ${p.name}" } else if extra == 1 { "Ended ${p.name} and 1 child process" } else { "Ended ${p.name} and $extra child processes" })
+    }
+    .Err(if failures == targets.len() { "Couldn't end ${p.name}: $last_err" } else { "Ended some of ${p.name}'s tree; $failures failed: $last_err" })
+}

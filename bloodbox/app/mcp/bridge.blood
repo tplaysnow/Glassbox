@@ -1,0 +1,228 @@
+/// `Bloodbox.exe --mcp`: what AI apps start to talk to the program. No window; messages come in on stdin and go out
+/// on stdout, one per line, and calls are passed on to the window that is open. Port of src/mcp/bridge.rs.
+///
+/// It introduces itself and lists the tools on its own, so an app that starts before the window does finds everything
+/// in place; only using a tool needs the window open. It never opens it: closing the window is how the user shuts the
+/// door.
+namespace mcp.bridge
+
+// In seconds.
+/// Longer than any call takes: they answer within half a minute (see `mcp.ASK_WAIT`) or send progress.
+const WAIT: f64 = 180.0
+/// How long calls may still take once the app has closed stdin.
+const LINGER: f64 = 6.0
+const CONNECT: f64 = 2.0
+/// The longest line that is taken in one piece.
+const LINE: u64 = mcp.http.MAX_BODY + 2
+
+priv fn closed() -> str { "${brand.NAME} isn't open on this PC. Its tools only work while the window is open: ask the user to open ${brand.NAME}, then try again." }
+priv fn switched_off() -> str { "AI access is switched off in ${brand.NAME}. The user can switch it on with the AI page in the ${brand.NAME} window." }
+priv fn lost() -> str { "${brand.NAME} closed, or stopped answering, while it worked on this. Check what happened before you try again." }
+
+/// A request on its way: hanging up on it calls it off.
+struct Flight { id: str, tcp: Option<os.Tcp> = .None }
+
+/// What the threads of the bridge share.
+@derive(Copy)
+struct Air {
+    flying: os.Global
+    /// Held while a line is written, so lines stay whole.
+    out: os.Global
+    /// Rung when a request is through.
+    landed: os.Bell
+    crew: os.Crew
+}
+
+priv fn Air.with<R>(a: Air, body: (mut Vec<Flight>) -> R from { body }) -> R needs { os.Host } { a.flying.with<Vec<Flight>, R>(body) }
+
+priv fn Air.line(a: Air, text: str) needs { os.Host } {
+    a.out.with<u64, ()>() { mut lines =>
+        let _ = os.stdout_write(mcp.bytes("$text\n"))
+        lines = lines.saturating_add(1)
+    }
+}
+
+/// Is this process meant to be the bridge? `args` from `std.os.args()`, which leaves the program's own name out.
+pub fn wanted(args: Vec<str>) -> bool { args.any({ a => a == "--mcp" }) }
+
+/// Lines from standard input, as bytes. One that is longer than any message may be comes in pieces.
+pub struct Input { buf: Vec<u8> = [], pub part: Vec<u8>, ended: bool = false }
+
+/// The next line without its line break; None at the end.
+pub fn Input.line(mut i: Input) -> Option<Vec<u8>> needs { os.Host } {
+    let looked: u64 = 0
+    loop {
+        let to = std.num.min(i.buf.len(), LINE)
+        let at = std.bytes.find_byte(i.buf, looked, to, '\n')
+        if at < to || to == LINE || (i.ended && to > 0) {
+            let line = i.buf[0..at].to_vec()
+            i.buf.consume(if at < to { at + 1 } else { to })
+            return .Some(move line)
+        }
+        if i.ended { return .None }
+        looked = to
+        let n = os.stdin_read(mut i.part)
+        if n == 0 { i.ended = true } else { i.buf.push_bytes(i.part[0..n]) }
+    }
+}
+
+/// Runs until the AI app closes stdin.
+pub fn run() needs { os.Host } {
+    let air = Air { flying: os.Global.new<Vec<Flight>>([]), out: os.Global.new<u64>(0), landed: os.Bell.new(), crew: os.Crew.new<Trip>() }
+    // The session id the app would have got from the server: it carries the app's name.
+    let session: Option<str> = .None
+    let input = Input { part: Vec.filled(64 * 1024, 0u8) }
+    loop {
+        let .Some(line) = input.line() else { break }
+        let text = std.text.from_utf8_lossy(line)
+        let from: u64 = 0
+        while text[from..].starts_with("\u{FEFF}") { from += 3 }
+        let text = mcp.trim(text[from..].clone())
+        if text == "" { continue }
+        let msg = match move mcp.json.parse(text) {
+            .Ok(j) => move j
+            .Err(e) => {
+                air.line(mcp.rpc.not_json(e).text())
+                continue
+            }
+        }
+        // Everything but using a tool (or reading a resource, which uses one) is the same whether the window is open
+        // or not, so it is answered right here.
+        let pass = false
+        let answer = mcp.rpc.handle(msg, .None) { move _call =>
+            pass = true
+            .Err("")
+        }
+        if pass {
+            forward(air, move msg, session.clone())
+            continue
+        }
+        match move answer {
+            .Accepted => {}
+            .Cancel(id) => {
+                let key = id.text()
+                // While the list is locked: a request's own thread closes its connection under the same lock.
+                air.with() { mut list =>
+                    for f in list { if f.id == key && f.tcp is .Some(t) { t.hang_up() } }
+                    list.retain({ f => f.id != key })
+                }
+                air.landed.ring()
+            }
+            .Message { body, session: s, .. } => {
+                if s is .Some(_) { session = move s }
+                air.line(body.text())
+            }
+            // Nothing will ever change, so there is only the confirmation; the app ends it by hanging up.
+            .Listen { ack, .. } => air.line(ack.text())
+        }
+    }
+    // A script closes stdin right after its last message. What is still on its way gets a moment to come back; then
+    // this process hangs up on the rest (and so takes back what the user is being asked), says so and ends.
+    air.settle(LINGER)
+    air.with() { mut list => for f in list { if f.tcp is .Some(t) { t.hang_up() } } }
+    air.settle(1.0)
+}
+
+/// Waits until nothing is on its way any more, at most `secs`.
+priv fn Air.settle(a: Air, secs: f64) needs { os.Host } {
+    let end = os.now().plus(secs)
+    loop {
+        let seen = a.landed.count()
+        let left = end.since(os.now())
+        let done = a.with() { mut list => list.is_empty() }
+        if done || left <= 0.0 { return }
+        a.landed.wait(seen, left)
+    }
+}
+
+/// One message on its way.
+struct Trip { air: Air, msg: mcp.json.Json, session: Option<str>, key: str }
+
+/// Passes a message on, on a thread of the crew: apps ask for several things at once.
+priv fn forward(air: Air, move msg: mcp.json.Json, move session: Option<str>) needs { os.Host } {
+    let key = if msg.get("id") is .Some(id) { id.text() } else { "null" }
+    air.with() { mut list =>
+        list.retain({ f => f.id != key })
+        list.push(Flight { id: key.clone() })
+    }
+    let .Some(trip) = air.crew.give(Trip { air, msg: move msg, session: move session, key: key.clone() }) else { return }
+    if !os.launched(std.sys.Thread.spawn(move trip, os.named("bridge")) { move t => while true { t.go(); t = t.air.crew.next<Trip>() } }) { air.with() { mut list => list.retain({ f => f.id != key }) } }
+}
+
+priv fn Trip.go(t: Trip) needs { os.Host } {
+    let wrong = t.send()
+    // Called off, it is gone from the list: then the app doesn't want to hear about it any more.
+    let there = t.air.with() { mut list => list.any({ f => f.id == t.key }) }
+    if wrong is .Some(why) && there { t.air.line(failed(t.msg, why).text()) }
+    t.air.with() { mut list => list.retain({ f => f.id != t.key }) }
+    t.air.landed.ring()
+}
+
+/// `why` as the outcome of the call `msg`, in a way that reaches the AI.
+priv fn failed(msg: mcp.json.Json, why: str) -> mcp.json.Json needs { os.Host } {
+    let a = mcp.rpc.handle(msg, .None) { move _call => .Err(why.clone()) }
+    if a is .Message { body, .. } { body.clone() } else { mcp.json.obj() }
+}
+
+/// The open window's server.
+struct Found { tcp: os.Tcp, port: u16, key: str }
+
+/// Where the open window listens, and the key; or why nobody can be asked.
+priv fn find() -> Result<Found, str> needs { os.Host } {
+    let .Some(prefs) = mcp.Prefs.load() else { return .Err(closed()) }
+    if !prefs.on { return .Err(switched_off()) }
+    for port in [mcp.forced_port() ?? prefs.port, mcp.PORT] {
+        let .Some(tcp) = os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), port, 0), CONNECT) else { continue }
+        if mcp.who.listener(port) is .Some(pid) && trusted(pid) { return .Ok(Found { tcp, port, key: prefs.key.clone() }) }
+        tcp.close()
+    }
+    .Err(closed())
+}
+
+/// Another program, or another user's (fast user switching), could have the port: the key is only for this user's
+/// window. (Windows may not say what program it is if that runs as administrator.)
+priv fn trusted(pid: u32) -> bool needs { os.Host } {
+    if !os.same_session(pid) { return false }
+    if collector.program_of(pid) is .Some(path) { mcp.who.is_ours(path) } else { true }
+}
+
+/// Sends the message and passes every message of the reply on. The answer is what went wrong.
+priv fn Trip.send(t: Trip) -> Option<str> needs { os.Host } {
+    let found = match move find() {
+        .Ok(f) => move f
+        .Err(why) => { return .Some(move why) }
+    }
+    let tcp = found.tcp
+    let there = t.air.with() { mut list =>
+        let there = false
+        for i in 0..list.len() { if list[i].id == t.key { list[i].tcp = .Some(tcp); there = true } }
+        there
+    }
+    if !there { // called off meanwhile
+        tcp.close()
+        return .None
+    }
+    let extra = "Authorization: Bearer ${found.key}\r\n${mcp.rpc.headers_for(t.msg, t.session)}"
+    let answered = false
+    let conn = mcp.http.Conn.new(tcp)
+    let done = try conn.post("127.0.0.1:${found.port}", extra, t.msg.text(), WAIT) { m =>
+        // Only what is a message goes out: plain-text errors (a wrong key, say) aren't.
+        if mcp.json.parse(m) is .Ok(j) {
+            if same_id(j, t.msg) && j.get("method") is .None { answered = true }
+            t.air.line(j.text())
+        }
+    }
+    t.air.with() { mut list =>
+        for i in 0..list.len() { if list[i].id == t.key { list[i].tcp = .None } }
+        tcp.close()
+    }
+    if answered { return .None }
+    if done is .Ok(r) && r.0 == 401 { return .Some("${brand.NAME} didn't accept the key. Close and reopen ${brand.NAME}, then try again.") }
+    .Some(lost())
+}
+
+priv fn same_id(a: mcp.json.Json, b: mcp.json.Json) -> bool {
+    let .Some(x) = a.get("id") else { return b.get("id") is .None }
+    let .Some(y) = b.get("id") else { return false }
+    x == y
+}

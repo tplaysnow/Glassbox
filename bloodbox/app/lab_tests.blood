@@ -1,0 +1,22 @@
+namespace app.lab
+
+priv fn events_at(mut s: LabScript, t: f32) -> Vec<gui.Event> {
+    let e: Vec<gui.Event> = []
+    s.feed(t, mut e)
+    e
+}
+
+test "a script gives each press its own frame" {
+    let s = LabScript.parse("click:10,20@1;hover:5,5@1;wheel:1,2,-30@2;key:Escape@3;text:ab,c@3;down:1,1@4;up:9,9@4;hover:x,1@5;nope:1,1@0")
+    assert s.steps.len() == 7
+    let at = gui.pos2(10.0, 20.0)
+    assert events_at(mut s, 0.99).is_empty()
+    assert events_at(mut s, 1.0) == [gui.Event.PointerMoved(at), press(at, true)]
+    assert events_at(mut s, 1.02) == [press(at, false), gui.Event.PointerMoved(gui.pos2(5.0, 5.0))]
+    assert events_at(mut s, 2.0) == [gui.Event.PointerMoved(gui.pos2(1.0, 2.0)), gui.Event.Wheel { unit: .Point, delta: gui.vec2(0.0, -30.0), mods: gui.Mods {} }]
+    assert events_at(mut s, 3.0) == [stroke_of(.Escape, true, gui.Mods {})]
+    assert events_at(mut s, 3.02) == [stroke_of(.Escape, false, gui.Mods {}), gui.Event.Text("ab,c")]
+    assert key_named("F2") == .Some(.F(2)) && key_named("F0") == .None && key_named("F36") == .None
+    assert events_at(mut s, 4.0) == [gui.Event.PointerMoved(gui.pos2(1.0, 1.0)), press(gui.pos2(1.0, 1.0), true)]
+    assert events_at(mut s, 4.02) == [gui.Event.PointerMoved(gui.pos2(9.0, 9.0)), press(gui.pos2(9.0, 9.0), false)]
+}

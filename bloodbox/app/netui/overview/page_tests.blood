@@ -1,0 +1,148 @@
+/// Both pages as the window draws them, with the lab's made-up network and with one that makes no sense.
+namespace netui.overview
+
+priv struct Bench {
+    ui: gui.Ui
+    input: gui.Input = gui.Input {}
+    frame: gui.Frame = gui.Frame {}
+    out: gui.Output = gui.Output {}
+    cx: pages.Cx = pages.Cx {}
+    first: State
+    second: netui.interfaces.State
+}
+
+priv fn bench(w: f32, h: f32) -> Bench needs { os.Host } {
+    Bench { ui: gui.Ui.new(), input: gui.Input { screen: gui.ltrb(0.0, 0.0, w, h) }, first: State.new(), second: netui.interfaces.State.new() }
+}
+
+/// A frame of one of the two pages. Returns how often it took memory.
+priv fn Bench.draw(mut b: Bench, v: net.NetView, interfaces: bool) -> u64 needs { os.Host, desk.All } {
+    b.input.time += 0.016666666666666666
+    b.ui.begin_frame(mut b.input)
+    let at = pages.places(b.ui.screen.shrink(16.0), 460.0)
+    let before = std.perf.heap_allocs()
+    if interfaces {
+        netui.interfaces.toolbar(mut b.ui, at.right, mut b.second, v, mut b.cx)
+        netui.interfaces.body(mut b.ui, at.body, mut b.second, v, mut b.cx)
+    } else {
+        toolbar(mut b.ui, at.right, mut b.first, v, mut b.cx)
+        body(mut b.ui, at.body, mut b.first, v, mut b.cx)
+    }
+    let taken = std.perf.heap_allocs() - before
+    b.ui.end_frame(mut b.frame, mut b.out)
+    taken
+}
+
+test "a settled page takes no memory and asks for no frame" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let world = demo.World.new("")
+        provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+            for interfaces in [false, true] { for size in [(780.0f32, 520.0f32), (1200.0, 780.0), (2200.0, 1200.0)] {
+                let b = bench(size.0, size.1)
+                let v = net.NetView {}
+                if interfaces { b.ui.keep(gui.id(FOCUS_ADAPTER), 9.0) }
+                world.begin_frame(1.0)
+                desk.Net.sync(mut v)
+                let _ = b.draw(v, interfaces)
+                // The search for networks that the page starts is over by now.
+                world.begin_frame(9.0)
+                desk.Net.sync(mut v)
+                assert v.gens != [0; 4]
+                let taken: u64 = 0
+                for i in 0..120u64 {
+                    let n = b.draw(v, interfaces)
+                    if i >= 60 { taken += n }
+                }
+                assert taken == 0
+                assert b.ui.unbalanced == 0 && b.out.repaint_after == std.f64.INFINITY
+            } }
+        } }
+    } }
+}
+
+/// Numbers that no driver should report, and more of everything than there is.
+priv fn nonsense(seed: u64) -> net.NetView needs { os.Host } {
+    let bad: [f32; 5] = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, -7.0, 1.0e30]
+    let v = net.NetView {}
+    let kinds: [net.LinkKind; 8] = [.Ethernet, .WiFi, .Cellular, .Vpn, .Virtual, .Bluetooth, .Loopback, .Other]
+    let far = "a name that goes on and on ✓ until nobody reads it any more, and then some"
+    for i in 0..24u64 {
+        let huge = i % 2 == 0
+        v.overview.adapters.push(net.Adapter {
+            index: if i == 3 { std.u32.MAX } else { i.to_u32() % 20 }, name: if i % 3 == 0 { "" } else { far.clone() }, description: if i % 4 == 0 { "" } else { "(R) (TM) ( $far" }
+            kind: kinds[i % 8], up: i % 5 != 1, hardware: i % 3 != 1, mac: if huge { .Some([255; 6]) } else { .None }
+            ipv4: if huge { [(std.sys.Ipv4Addr.from_bits(std.u32.MAX), 255), (std.sys.Ipv4Addr.UNSPECIFIED, 0)] } else { [] }
+            ipv6: if huge { [(std.sys.Ipv6Addr.UNSPECIFIED, 255), (std.sys.Ipv6Addr { hi: std.u64.MAX, lo: std.u64.MAX }, 0)] } else { [] }
+            gateways: if huge { [.V4(std.sys.Ipv4Addr.UNSPECIFIED), .V6(std.sys.Ipv6Addr.LOCALHOST)] } else { [] }
+            dns: if i % 4 == 0 { [.V6(std.sys.Ipv6Addr.LOCALHOST), .V4(std.sys.Ipv4Addr.UNSPECIFIED)] } else { [] }, dns_suffix: if huge { far.clone() } else { "" }, dhcp: huge
+            lease_obtained: .Some(if huge { std.u64.MAX } else { 0 }), lease_expires: .Some(if i % 4 == 0 { std.u64.MAX } else { 1 }), mtu: std.u32.MAX, metric: std.u32.MAX
+            link_rx_bps: if huge { std.u64.MAX } else { 0 }, link_tx_bps: std.u64.MAX - i, rx_bytes: std.u64.MAX, tx_bytes: 1
+            rx_ps: bad[i % 5].to_f64(), tx_ps: bad[(i + 1) % 5].to_f64()
+        })
+    }
+    v.overview.primary = .Some(if seed % 3 == 0 { 0 } else if seed % 3 == 1 { 6 } else { 9_999 })
+    v.overview.updated = .Some(os.Instant { ns: seed + 1 })
+    v.overview.gateway_ms = .Some(bad[seed % 5])
+    v.overview.dns_ms = .Some(bad[(seed + 1) % 5])
+    v.overview.internet_ms = .Some(bad[(seed + 2) % 5])
+    for i in 0..(seed * 31) % 200 {
+        v.overview.gateway_hist.push(if i % 3 == 0 { 4.0 } else { bad[i % 5] })
+        v.overview.internet_hist.push(std.f32.NAN)
+        v.overview.rx_hist.push(bad[(i + seed) % 5])
+        if i % 2 == 0 { v.overview.tx_hist.push(bad[i % 5]) }
+    }
+    v.overview.public_ip = if seed % 2 == 0 { .Failed(far.clone()) } else { .Known(.V6(std.sys.Ipv6Addr { hi: std.u64.MAX, lo: std.u64.MAX })) }
+    if seed % 4 != 3 {
+        v.overview.wifi = .Some(net.WifiStatus {
+            interface: far.clone(), connected: seed % 4 != 2, ssid: .Some(if seed % 2 == 0 { "" } else { far.clone() }), bssid: .Some([0; 6]), signal: 255, rssi: .Some(std.i32.MIN), channel: .Some(std.u32.MAX)
+            band_ghz: .Some(bad[seed % 5]), phy: far.clone(), security: far.clone(), rx_mbps: .Some(std.f32.NAN), tx_mbps: .Some(1.0e30), note: .Some("$far $far $far $far $far $far")
+        })
+    }
+    for i in 0..(seed * 97) % 400 {
+        v.devices.devices.push(net.Device { ip: std.sys.Ipv4Addr.from_bits(std.u32.MAX - i.to_u32()), online: i % 3 != 0, is_new: i % 7 == 0, is_gateway: i == 5, is_self: i == 9 })
+    }
+    v.devices.progress = bad[seed % 5]
+    v.devices.subnet = .Some((std.sys.Ipv4Addr.from_bits(std.u32.MAX), 255))
+    if seed % 2 == 0 { v.devices.finished = .Some(std.u64.MAX) }
+    if seed % 5 == 0 { v.devices.error = .Some(far.clone()) }
+    for i in 0..(seed * 53) % 330 {
+        v.wifi.networks.push(net.WifiNetwork {
+            ssid: if i % 4 == 0 { "" } else { "$far $i" }, bssid: [i.to_u8(), 0, 0, 0, 0, (i / 7).to_u8()], rssi: if i % 5 == 0 { std.i32.MIN } else if i % 5 == 1 { std.i32.MAX } else { -60 }
+            signal: i.to_u8(), channel: if i % 6 == 0 { std.u32.MAX } else { i.to_u32() * 3 }, band_ghz: if i % 3 == 0 { bad[i % 5] } else { 5.2 }, connected: i % 11 == 0
+        })
+    }
+    v.wifi.at = .Some(os.Instant { ns: if seed % 2 == 0 { 0 } else { std.u64.MAX } })
+    v.wifi.scanning = seed % 6 == 5
+    if seed % 3 == 1 { v.wifi.error = .Some(if seed % 2 == 0 { "" } else { "Access is denied. $far" }) }
+    v
+}
+
+test "nonsense doesn't end the app" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let world = demo.World.new("")
+        provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+            for size in [(780.0f32, 520.0f32), (2200.0, 1200.0), (60.0, 40.0)] {
+                let b = bench(size.0, size.1)
+                for seed in 0..14u64 {
+                    let v = nonsense(seed)
+                    b.ui.keep(gui.id(FOCUS_ADAPTER), if seed % 2 == 0 { 0.0 } else { std.u32.MAX.to_f64() })
+                    if seed % 3 == 0 { b.ui.keep(gui.id(FOCUS_WIFI), 1.0) }
+                    for i in 0..6u64 {
+                        let p = gui.pos2(size.0 * 0.12 * (i + 1).to_f32(), size.1 * 0.13 * (i + 2).to_f32())
+                        b.input.events.push(.PointerMoved(p))
+                        b.input.events.push(.PointerButton { pos: p, button: .Primary, pressed: i % 2 == 0, mods: gui.Mods {} })
+                        if i == 4 { b.input.events.push(.Key { key: if seed % 2 == 0 { .ArrowDown } else { .ArrowUp }, pressed: true, repeat: false, mods: gui.Mods {} }) }
+                        if i == 5 { b.input.events.push(.Wheel { unit: .Point, delta: gui.vec2(0.0, -400.0), mods: gui.Mods {} }) }
+                        let _ = b.draw(v, false)
+                        let _ = b.draw(v, true)
+                    }
+                    let _ = summary(v)
+                    assert b.ui.unbalanced == 0
+                }
+                // Nothing at all.
+                let _ = b.draw(net.NetView {}, false)
+                let _ = b.draw(net.NetView {}, true)
+            }
+        } }
+    } }
+}

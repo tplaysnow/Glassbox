@@ -1,0 +1,338 @@
+/// The Model Context Protocol itself: one message in, one answer out. Knows nothing of sockets or of what the tools
+/// do. Port of src/mcp/rpc.rs.
+///
+/// Two eras are in use. Revision 2026-07-28 is stateless: every request carries its version and who is asking, and
+/// nothing is remembered between requests. The older ones open with an `initialize` handshake. Both are served here,
+/// told apart by what a message carries, and neither needs the server to keep any state: an older app's name travels
+/// in the session id it was given.
+namespace mcp.rpc
+
+const MODERN: str = "2026-07-28"
+/// Of the older revisions.
+const NEWEST: str = "2025-11-25"
+
+priv fn is_legacy(v: str) -> bool { v == NEWEST || v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05" }
+
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CLIENT_KEY: str = "io.modelcontextprotocol/clientInfo"
+const CAPS_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const SERVER_KEY: str = "io.modelcontextprotocol/serverInfo"
+const SUB_KEY: str = "io.modelcontextprotocol/subscriptionId"
+
+const PARSE_ERROR: i64 = -32700
+const BAD_REQUEST: i64 = -32600
+const NO_METHOD: i64 = -32601
+const BAD_PARAMS: i64 = -32602
+const HEADER_MISMATCH: i64 = -32020
+const BAD_VERSION: i64 = -32022
+const NO_RESOURCE: i64 = -32002
+
+const UNNAMED: str = "An AI app"
+
+pub enum Answer {
+    /// A notification, or a response to something: there is nothing to say.
+    Accepted
+    /// The app gave up on this request of its own.
+    Cancel(mcp.json.Json)
+    Message {
+        /// For HTTP.
+        status: u16
+        body: mcp.json.Json
+        /// The session id to hand out with it (older revisions).
+        session: Option<str>
+    }
+    /// The app wants to hear about changes: confirm with `ack`, then keep the stream open; `end` closes it.
+    Listen { ack: mcp.json.Json, end: mcp.json.Json }
+}
+
+/// A tool call, checked and ready to run.
+pub struct Call {
+    pub tool: mcp.tool.Tool
+    pub args: mcp.tool.Args
+    /// What the app calls itself.
+    pub client: str
+    pub id: mcp.json.Json
+    /// Set if the app wants to hear how the call is going.
+    pub progress: Option<mcp.json.Json> = .None
+}
+
+/// What went wrong, for the error of an answer.
+struct Trouble { code: i64, message: str }
+
+priv fn error(id: mcp.json.Json, code: i64, message: str) -> mcp.json.Json {
+    let e: mcp.json.Json = .Obj([("jsonrpc", .Str("2.0")), ("error", .Obj([("code", .Int(code)), ("message", .Str(message.clone()))]))])
+    // An id that couldn't be read is left out.
+    if id is .Null { e } else { e.with("id", id.clone()) }
+}
+
+priv fn refuse(status: u16, id: mcp.json.Json, code: i64, message: str) -> Answer { .Message { status, body: error(id, code, message), session: .None } }
+
+pub fn not_json(why: str) -> mcp.json.Json { error(.Null, PARSE_ERROR, "That isn't JSON: $why.") }
+
+priv fn server_info() -> mcp.json.Json { .Obj([("name", .Str(brand.ID)), ("title", .Str(brand.NAME)), ("version", .Str(brand.VERSION))]) }
+
+/// The full introduction, for the start of a conversation.
+priv fn about_us() -> mcp.json.Json {
+    server_info()
+        .with("description", .Str("The user's task manager: processes, GPU, network and storage on this Windows PC."))
+        .with("websiteUrl", .Str("https://obsidianstardigital.com/glassbox"))
+        .with("icons", .Arr([.Obj([("src", .Str(mcp.guide.icon())), ("mimeType", .Str("image/png")), ("sizes", .Arr([.Str("64x64")]))])]))
+}
+
+priv fn capabilities() -> mcp.json.Json { .Obj([("tools", .Obj([])), ("resources", .Obj([])), ("prompts", .Obj([]))]) }
+
+/// Newest first.
+priv fn versions() -> mcp.json.Json { .Arr([.Str(MODERN), .Str(NEWEST), .Str("2025-06-18"), .Str("2025-03-26"), .Str("2024-11-05")]) }
+
+// ------------------------------------------------------------------ who is asking
+
+/// A display name from an app's `clientInfo`.
+priv fn client_name(info: Option<view mcp.json.Json>) -> Option<str> {
+    let .Some(i) = info else { return .None }
+    let name = said(i, "name")
+    if name == "" { return .None }
+    let known: str = match std.text.ascii_lower_str(name) {
+        "claude-code" => "Claude Code"
+        "claude-ai" | "claude-desktop" => "Claude"
+        "codex" | "codex-cli" | "codex-mcp-client" => "Codex"
+        "cursor" | "cursor-vscode" => "Cursor"
+        "opencode" => "OpenCode"
+        "lm-studio" | "lmstudio" | "lmstudio-mcp-bridge" => "LM Studio"
+        "gemini-cli" | "gemini-cli-mcp-client" => "Gemini CLI"
+        "copilot" | "github-copilot-developer" | "copilot-cli" => "GitHub Copilot"
+        "visual studio code" => "VS Code"
+        "inspector-client" | "mcp-inspector" => "MCP Inspector"
+        _ => ""
+    }
+    if known != "" { return .Some(known) }
+    let title = said(i, "title")
+    .Some(if title != "" { title } else { name })
+}
+
+/// The text under `key`, made presentable; "" without one.
+priv fn said(j: mcp.json.Json, key: str) -> str { if j.str_at(key) is .Some(s) { mcp.plain(s, 40) } else { "" } }
+
+/// A session id that carries the app's name, so nothing has to be remembered here (it proves nothing: every request
+/// still needs the key).
+pub fn session_for(name: str) -> str needs { os.Disk } {
+    let j: mcp.json.Json = .Obj([("n", .Str(name.clone())), ("r", .Str(mcp.random_hex(8)))])
+    mcp.base64.encode(mcp.bytes(j.text())).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+priv fn session_name(id: str) -> Option<str> {
+    let .Some(raw) = mcp.base64.decode(id) else { return .None }
+    let .Some(text) = (try std.text.from_utf8_slice(raw)).ok() else { return .None }
+    let .Ok(j) = mcp.json.parse(text) else { return .None }
+    let n = said(j, "n")
+    if n == "" { .None } else { .Some(n) }
+}
+
+/// A header value that may be wrapped as `=?base64?…?=`.
+priv fn header_text(v: str) -> Option<str> {
+    if !(v.starts_with("=?base64?") && v.ends_with("?=") && v.len() >= 11) { return .Some(v.clone()) }
+    let .Some(raw) = mcp.base64.decode(v[9..v.len() - 2]) else { return .None }
+    (try std.text.from_utf8_slice(raw)).ok()
+}
+
+// ------------------------------------------------------------------ handling a message
+
+/// Answers one message. `headers` is None on stdio, which has none. `run` runs a tool.
+pub fn handle(msg: mcp.json.Json, headers: Option<view mcp.http.Headers>, run: (move Call) -> Result<mcp.tool.Output, str>) -> Answer needs { os.Host } {
+    let given = msg.get("id")
+    let id: mcp.json.Json = .Null
+    if given is .Some(i) && (i is .Str(_) || i is .Int(_) || i is .Num(_)) { id = i.to_owned() }
+    if !msg.is_obj() || msg.str_at("jsonrpc") != .Some("2.0") { return refuse(400, id, BAD_REQUEST, "Not a JSON-RPC 2.0 message.") }
+    let .Some(method) = msg.str_at("method") else {
+        // A response (older revisions let the server ask things; this one never does).
+        return if msg.get("result") is .Some(_) || msg.get("error") is .Some(_) { .Accepted } else { refuse(400, id, BAD_REQUEST, "The message has no method.") }
+    }
+    let params = msg.get("params") ?? mcp.json.Json.Null
+    if id is .Null {
+        if given is .Some(_) { return refuse(400, id, BAD_REQUEST, "The id must be text or a number.") }
+        if method == "notifications/cancelled" && params.get("requestId") is .Some(r) { return .Cancel(r.to_owned()) }
+        return .Accepted
+    }
+
+    let meta = params.get("_meta") ?? mcp.json.Json.Null
+    let header: Option<str> = if headers is .Some(h) { h.get("mcp-protocol-version") } else { .None }
+    let modern = meta.get(VERSION_KEY) is .Some(_) || header == .Some(MODERN) || method == "server/discover"
+    if modern {
+        if check_modern(id, method, params, meta, headers) is .Some(a) { return move a }
+    } else if header is .Some(v) && !is_legacy(v) { return bad_version(id, v) }
+
+    let client: Option<str> = if modern { client_name(meta.get(CLIENT_KEY)) } else if headers is .Some(h) && h.get("mcp-session-id") is .Some(s) { session_name(s) } else { .None }
+    let who = client ?? UNNAMED
+    if !modern && method == "initialize" { return hello(id, params) }
+    if modern && method == "subscriptions/listen" { return listen(id) }
+    match move try answer(id, method, params, modern, who, run) {
+        .Ok(result) => {
+            if modern {
+                result.set("resultType", .Str("complete"))
+                let own = if result.get("_meta") is .Some(m) { m.to_owned() } else { mcp.json.obj() }
+                if own.get(SERVER_KEY) is .None { own.set(SERVER_KEY, server_info()) }
+                result.set("_meta", move own)
+            }
+            .Message { status: 200, body: .Obj([("jsonrpc", .Str("2.0")), ("id", move id), ("result", move result)]), session: .None }
+        }
+        // Older revisions say everything with 200; the current one has 404 for methods and 400 for the rest.
+        .Err(t) => refuse(if !modern { 200 } else if t.code == NO_METHOD { 404 } else { 400 }, id, t.code, t.message)
+    }
+}
+
+priv fn bad_version(id: mcp.json.Json, asked: str) -> Answer {
+    let e: mcp.json.Json = .Obj([("code", .Int(BAD_VERSION)), ("message", .Str("Unsupported protocol version")), ("data", .Obj([("supported", versions()), ("requested", .Str(asked.clone()))]))])
+    let body: mcp.json.Json = .Obj([("jsonrpc", .Str("2.0")), ("error", move e)])
+    if !(id is .Null) { body.set("id", id.clone()) }
+    .Message { status: 400, body: move body, session: .None }
+}
+
+/// What every request of the current revision must carry; over HTTP some of it twice, and it has to agree. The answer
+/// is the refusal.
+priv fn check_modern(id: mcp.json.Json, method: str, params: mcp.json.Json, meta: mcp.json.Json, headers: Option<view mcp.http.Headers>) -> Option<Answer> {
+    let said = meta.str_at(VERSION_KEY)
+    if headers is .Some(h) {
+        let wrong: str = ""
+        match h.get("mcp-protocol-version") {
+            .None => wrong = "MCP-Protocol-Version is missing"
+            .Some(a) => if said is .Some(b) && a != b { wrong = "MCP-Protocol-Version says $a, the message says $b" }
+        }
+        if wrong == "" {
+            match h.get("mcp-method") {
+                .None => wrong = "Mcp-Method is missing"
+                .Some(m) => if m != method { wrong = "Mcp-Method says $m, the message says $method" }
+            }
+        }
+        let key: str = if method == "tools/call" || method == "prompts/get" { "name" } else if method == "resources/read" { "uri" } else { "" }
+        if wrong == "" && key != "" {
+            match h.get("mcp-name") {
+                .None => wrong = "Mcp-Name is missing"
+                .Some(n) => if !agree(header_text(n), params.str_at(key)) { wrong = "Mcp-Name and the message name different things" }
+            }
+        }
+        if wrong != "" { return .Some(refuse(400, id, HEADER_MISMATCH, "Header mismatch: $wrong")) }
+    }
+    let .Some(v) = said else { return .Some(refuse(400, id, BAD_PARAMS, "Every request needs _meta[\"$VERSION_KEY\"].")) }
+    if v != MODERN { return .Some(bad_version(id, v)) }
+    if !(meta.get(CAPS_KEY) is .Some(c) && c.is_obj()) { return .Some(refuse(400, id, BAD_PARAMS, "Every request needs _meta[\"$CAPS_KEY\"].")) }
+    .None
+}
+
+priv fn agree(header: Option<str>, body: Option<str>) -> bool {
+    match header {
+        .Some(h) => body is .Some(b) && h == b
+        .None => body is .None
+    }
+}
+
+/// `initialize`: agree on a version and introduce ourselves.
+priv fn hello(id: mcp.json.Json, params: mcp.json.Json) -> Answer needs { os.Disk } {
+    let version: str = if params.str_at("protocolVersion") is .Some(v) && is_legacy(v) { move v } else { NEWEST }
+    let name = client_name(params.get("clientInfo")) ?? UNNAMED
+    let result: mcp.json.Json = .Obj([
+        ("protocolVersion", .Str(move version)), ("capabilities", capabilities()), ("serverInfo", about_us()), ("instructions", .Str(mcp.guide.instructions()))
+    ])
+    .Message { status: 200, body: .Obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("result", move result)]), session: .Some(session_for(name)) }
+}
+
+/// `subscriptions/listen`: nothing here changes behind an app's back (the tools are always the same), so none of the
+/// notices it could ask for are promised.
+priv fn listen(id: mcp.json.Json) -> Answer {
+    let ack: mcp.json.Json = .Obj([
+        ("jsonrpc", .Str("2.0")), ("method", .Str("notifications/subscriptions/acknowledged"))
+        ("params", .Obj([("_meta", mcp.json.obj().with(SUB_KEY, id.clone())), ("notifications", .Obj([]))]))
+    ])
+    let meta = mcp.json.obj().with(SUB_KEY, id.clone()).with(SERVER_KEY, server_info())
+    let end: mcp.json.Json = .Obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("result", .Obj([("resultType", .Str("complete")), ("_meta", move meta)]))])
+    .Listen { ack: move ack, end: move end }
+}
+
+/// Lists never change while the program runs: apps may keep them for an hour.
+priv fn list(modern: bool, key: str, move items: mcp.json.Json) -> mcp.json.Json {
+    let j = mcp.json.obj().with(key, move items)
+    if modern { keep(move j, 3_600_000) } else { j }
+}
+
+priv fn keep(move j: mcp.json.Json, ms: i64) -> mcp.json.Json { j.with("ttlMs", .Int(ms)).with("cacheScope", .Str("private")) }
+
+priv fn answer(id: mcp.json.Json, method: str, params: mcp.json.Json, modern: bool, client: str, run: (move Call) -> Result<mcp.tool.Output, str>) -> mcp.json.Json fails { Trouble } {
+    if method == "ping" && !modern { return mcp.json.obj() }
+    if method == "server/discover" {
+        let r: mcp.json.Json = .Obj([("supportedVersions", versions()), ("capabilities", capabilities()), ("instructions", .Str(mcp.guide.instructions()))])
+        r.set("_meta", mcp.json.obj().with(SERVER_KEY, about_us()))
+        return if modern { keep(move r, 3_600_000) } else { r }
+    }
+    if method == "tools/list" { return list(modern, "tools", .Arr([t.describe() for t in mcp.tools.all()])) }
+    if method == "resources/list" { return list(modern, "resources", mcp.guide.resources()) }
+    if method == "resources/templates/list" { return list(modern, "resourceTemplates", .Arr([])) }
+    if method == "prompts/list" { return list(modern, "prompts", mcp.guide.prompts()) }
+    if method == "prompts/get" {
+        let name = text_of(params, "name")
+        if mcp.guide.prompt(name, params.get("arguments")) is .Some(p) { return move p }
+        fail Trouble { code: BAD_PARAMS, message: "Unknown prompt: ${mcp.plain(name, 60)}" }
+    }
+    let progress: Option<mcp.json.Json> = if params.at("_meta", "progressToken") is .Some(t) { .Some(t.to_owned()) } else { .None }
+    if method == "resources/read" {
+        let uri = text_of(params, "uri")
+        let .Some((tool, args)) = mcp.guide.resource(uri) else {
+            fail Trouble { code: if modern { BAD_PARAMS } else { NO_RESOURCE }, message: "Unknown resource: ${mcp.plain(uri, 80)}" }
+        }
+        // The outcome of a read is the text, whether it worked or not: a resource has no way to say "error" that an AI
+        // would get to see.
+        let text = match move run(Call { tool: move tool, args: move args, client: client.clone(), id: id.clone(), progress: move progress }) {
+            .Ok(out) => out.data.text()
+            .Err(e) => mcp.json.obj().with("error", .Str(move e)).text()
+        }
+        let one: mcp.json.Json = .Obj([("uri", .Str(uri.clone())), ("mimeType", .Str("application/json")), ("text", .Str(move text))])
+        let r: mcp.json.Json = .Obj([("contents", .Arr([move one]))])
+        return if modern { keep(move r, 0) } else { r }
+    }
+    if method == "tools/call" {
+        let name = text_of(params, "name")
+        let .Some(tool) = mcp.tools.find(name) else { fail Trouble { code: BAD_PARAMS, message: "Unknown tool: ${mcp.plain(name, 60)}" } }
+        // Wrong arguments are the AI's to fix: it only gets to see the outcome of a call, not protocol errors.
+        let reply: Result<mcp.tool.Output, str> = match move tool.check(params.get("arguments")) {
+            .Ok(args) => run(Call { tool: move tool, args: move args, client: client.clone(), id: id.clone(), progress: move progress })
+            .Err(e) => .Err(move e)
+        }
+        return outcome(move reply)
+    }
+    fail Trouble { code: NO_METHOD, message: "Unknown method: ${mcp.plain(method, 60)}" }
+}
+
+priv fn text_of(params: mcp.json.Json, key: str) -> str { params.str_at(key) ?? "" }
+
+/// What a call came to, as `tools/call` says it.
+priv fn outcome(move reply: Result<mcp.tool.Output, str>) -> mcp.json.Json {
+    match move reply {
+        .Ok(out) => {
+            let content: Vec<mcp.json.Json> = [.Obj([("type", .Str("text")), ("text", .Str(out.data.text()))])]
+            if out.image is .Some(png) { content.push(.Obj([("type", .Str("image")), ("data", .Str(mcp.base64.encode(png))), ("mimeType", .Str("image/png"))])) }
+            .Obj([("content", .Arr(move content)), ("structuredContent", move out.data), ("isError", .Bool(false))])
+        }
+        .Err(e) => .Obj([("content", .Arr([.Obj([("type", .Str("text")), ("text", .Str(move e))])])), ("isError", .Bool(true))])
+    }
+}
+
+/// How a call is going, for an app that asked (`token`).
+pub fn progress_note(token: mcp.json.Json, done: f64, total: Option<f64>, message: str) -> mcp.json.Json {
+    let p = mcp.json.obj().with("progressToken", token.clone()).with("progress", .Num(done)).with_some("total", total).with("message", .Str(message.clone()))
+    .Obj([("jsonrpc", .Str("2.0")), ("method", .Str("notifications/progress")), ("params", move p)])
+}
+
+/// `s` if a header can carry it, wrapped otherwise.
+priv fn safe(s: str) -> str {
+    let plain = !s.starts_with("=?base64?")
+    for b in mcp.bytes(s) { if b < 0x21 || b >= 0x7F { plain = false } }
+    if plain { s.clone() } else { "=?base64?${mcp.base64.encode(mcp.bytes(s))}?=" }
+}
+
+/// The headers the current revision wants on a message sent over HTTP (for the bridge).
+pub fn headers_for(msg: mcp.json.Json, session: Option<str>) -> str {
+    let params = msg.get("params") ?? mcp.json.Json.Null
+    let meta = params.get("_meta") ?? mcp.json.Json.Null
+    let .Some(v) = meta.str_at(VERSION_KEY) else { return if session is .Some(s) { "Mcp-Session-Id: $s\r\n" } else { "" } }
+    // The first of the two that is there, also when it isn't text.
+    let name = if params.get("name") is .Some(_) { params.str_at("name") } else { params.str_at("uri") }
+    let line: str = if name is .Some(n) { "Mcp-Name: ${safe(n)}\r\n" } else { "" }
+    "MCP-Protocol-Version: ${safe(v)}\r\nMcp-Method: ${safe(text_of(msg, "method"))}\r\n$line"
+}

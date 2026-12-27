@@ -1,0 +1,51 @@
+/// PNG files.
+namespace gui
+
+priv fn chunk(mut out: Vec<u8>, name: str, data: [u8]) {
+    let start = out.len() + 4
+    put_big(mut out, data.len().to_u32())
+    out.push_bytes(std.bytes.of_str(name))
+    out.push_bytes(data)
+    put_big(mut out, std.hash.crc32(out.view_of()[start..out.len()]))
+}
+
+priv fn put_big(mut out: Vec<u8>, v: u32) { for shift in [24u32, 16, 8, 0] { out.push((v >> shift).to_u8()) } }
+
+priv fn away(a: u8, b: u8) -> u64 { let d = a.wrapping_sub(b); std.num.min(d, 0u8.wrapping_sub(d)).to_u64() }
+
+/// A PNG of `w` by `h` straight-alpha RGBA pixels, rows from the top.
+pub fn png(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
+    let row = w.to_u64() * 4
+    assert rgba.len() == row * h.to_u64()
+    // Each row is stored as the difference to the pixel on the left or to the row above, whichever is smaller:
+    // that is what makes smooth pictures compress.
+    let raw: Vec<u8> = []
+    raw.reserve((row + 1) * h.to_u64())
+    for y in 0..h.to_u64() {
+        let at = y * row
+        let (left, up): (u64, u64) = (0, 0)
+        if y > 0 {
+            for i in 0..row {
+                left += away(rgba[at + i], if i >= 4 { rgba[at + i - 4] } else { 0 })
+                up += away(rgba[at + i], rgba[at + i - row])
+            }
+        }
+        if y > 0 && up <= left {
+            raw.push(2)
+            for i in 0..row { raw.push(rgba[at + i].wrapping_sub(rgba[at + i - row])) }
+        } else {
+            raw.push(1)
+            for i in 0..row { raw.push(rgba[at + i].wrapping_sub(if i >= 4 { rgba[at + i - 4] } else { 0 })) }
+        }
+    }
+    let out: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    put_big(mut head, w)
+    put_big(mut head, h)
+    // 8 bits a channel, red green blue alpha
+    head.push_bytes([8u8, 6, 0, 0, 0])
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut out, "IEND", [])
+    out
+}

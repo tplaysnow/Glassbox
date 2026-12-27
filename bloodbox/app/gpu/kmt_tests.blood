@@ -1,0 +1,79 @@
+namespace gpu.kmt
+
+test "engine names read like Task Manager" {
+    assert engine_name("VideoDecode", ENGINE_VIDEO_DECODE) == "Video Decode"
+    assert engine_name("VideoProcessing", ENGINE_OTHER) == "Video Processing"
+    assert engine_name("LegacyOverlay", ENGINE_OVERLAY) == "Legacy Overlay"
+    assert engine_name("3D", ENGINE_3D) == "3D"
+    assert engine_name("Compute_0", ENGINE_OTHER) == "Compute_0"
+    assert engine_name("OFA_0", ENGINE_OTHER) == "OFA_0"
+    assert engine_name("VR", ENGINE_OTHER) == "VR"
+    assert engine_name("Video Encode", ENGINE_VIDEO_ENCODE) == "Video Encode"
+    // No friendly name: the engine type's name, or hidden for "other".
+    assert engine_name("", ENGINE_COPY) == "Copy"
+    assert engine_name("  ", ENGINE_VIDEO_PROCESSING) == "Video Processing"
+    assert engine_name("", ENGINE_OTHER) == ""
+}
+
+test "busy percent from running time" {
+    // 0.25 s busy in 1 s (100 ns units).
+    assert busy_pct(1_000_000, 3_500_000, 10_000_000) == .Some(25.0)
+    assert busy_pct(5, 5, 10_000_000) == .Some(0.0)
+    // More busy time than wall time (timer skew) is clamped.
+    assert busy_pct(0, 12_000_000, 10_000_000) == .Some(100.0)
+    // The counter went backwards (driver restart, GPU reset): no value, not a huge one.
+    assert busy_pct(9_000_000, 100, 10_000_000) is .None
+    // Near the top of the range.
+    assert busy_pct(std.i64.MAX - 10_000_000, std.i64.MAX - 5_000_000, 10_000_000) == .Some(50.0)
+    assert busy_pct(0, 0, 0) is .None
+}
+
+priv fn at(bus: u32, device: u32) -> Option<Address> { .Some(Address { bus, device, function: 0 }) }
+
+test "kind detection" {
+    let gb: u64 = 1 << 30
+    let mb: u64 = 1 << 20
+    let render: Option<u32> = .Some(AT_RENDER)
+    // Desktop: RTX on its own bus, Intel UHD at 0:2.0 with 128 MB stolen memory.
+    assert gpu_kind(render, 0x10DE, at(1, 0), .Some(24 * gb), false) is .Discrete
+    assert gpu_kind(render, 0x8086, at(0, 2), .Some(128 * mb), false) is .Integrated
+    // Intel Arc (discrete) is not at 0:2.0.
+    assert gpu_kind(render, 0x8086, at(3, 0), .Some(16 * gb), false) is .Discrete
+    // AMD APU: a 2 GB carve-out the firmware takes from RAM.
+    assert gpu_kind(render, 0x1002, at(4, 0), .Some(2 * gb), true) is .Integrated
+    // Hybrid laptops say so.
+    assert gpu_kind(.Some(AT_RENDER | AT_HYBRID_INTEGRATED), 0x1002, at(4, 0), .Some(4 * gb), false) is .Integrated
+    assert gpu_kind(.Some(AT_RENDER | AT_HYBRID_DISCRETE), 0x10DE, at(1, 0), .Some(256 * mb), true) is .Discrete
+    // Qualcomm SoC; unknown memory.
+    assert gpu_kind(render, 0x4D4F4351, .None, .Some(0), false) is .Integrated
+    assert gpu_kind(render, 0x1234, .None, .None, false) is .Unknown
+}
+
+test "only real GPUs" {
+    let display: u32 = 2
+    assert is_real_gpu(.Some(AT_RENDER | display), 0x10DE, 14)
+    // Basic Render Driver, Basic Display Adapter, a virtual monitor, an NPU, no engines.
+    assert !is_real_gpu(.Some(AT_RENDER | AT_SOFTWARE), 0x1414, 25)
+    assert !is_real_gpu(.Some(display), 0x1414, 0)
+    assert !is_real_gpu(.Some(display | AT_INDIRECT_DISPLAY), 0, 1)
+    assert !is_real_gpu(.Some(AT_RENDER | AT_COMPUTE_ONLY), 0x8086, 1)
+    assert !is_real_gpu(.Some(AT_RENDER), 0x10DE, 0)
+    assert is_real_gpu(.None, 0x1002, 4)
+    assert !is_real_gpu(.None, 0x1414, 4)
+}
+
+test "labels" {
+    assert wddm_label(3200) == .Some("WDDM 3.2")
+    assert wddm_label(1105) == .Some("WDDM 1.1")
+    assert wddm_label(0) is .None
+    assert version_label((32 << 48) | (16 << 16) | 1692) == "32.0.16.1692"
+    // 2026-09-04 00:00 UTC; the Unix epoch; nothing.
+    assert filetime_date(134_329_536_000_000_000) == .Some("2026-09-04")
+    assert filetime_date(116_444_736_000_000_000) == .Some("1970-01-01")
+    assert filetime_date(0) is .None
+    let id = "PCI\\VEN_10DE&DEV_2204\\4&209e2803&0&0008"
+    assert instance_from_key("\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Enum\\$id\\Device Parameters") == .Some(id.clone())
+    assert instance_from_key("\\Registry\\Machine\\SYSTEM\\ControlSet001\\Enum\\$id") == .Some(id)
+    assert instance_from_key("PCI\\VEN_8086&DEV_4680\\3&11583659&0&10") == .Some("PCI\\VEN_8086&DEV_4680\\3&11583659&0&10")
+    assert instance_from_key("\\\\") is .None
+}

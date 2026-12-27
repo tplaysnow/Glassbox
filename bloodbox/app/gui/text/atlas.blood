@@ -1,0 +1,137 @@
+/// The picture all glyphs are drawn into once and shown from ever after. Port of epaint 0.33.3's
+/// `texture_atlas.rs`.
+///
+/// epaint keeps four bytes for a texel, but text is always white with some opacity. So one byte is kept
+/// here, and `take` spreads it out for the GPU.
+namespace gui
+
+/// The most texels in a row. egui makes the atlas as wide as the GPU allows, up to this. It has to be the same width here: a
+/// glyph's place is a fraction of the width, and with another one its edges round differently, by one level of brightness.
+pub const ATLAS_WIDTH: u64 = 16384
+
+/// Texels from `x0`, `y0` up to but not including `x1`, `y1`.
+@derive(Copy, Eq)
+struct Texels { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+struct Atlas {
+    pub w: u64
+    pub h: u64
+    /// How opaque each texel is, rows from the top.
+    pub alpha: Vec<u8>
+    /// What the GPU doesn't have yet, if anything.
+    priv dirty: Option<Texels>
+    /// Glyphs are put side by side from here, in rows as high as their highest glyph.
+    priv x: u64
+    priv y: u64
+    priv row: u64
+    priv overflowed: bool
+    pub discs: Vec<Disc>
+}
+
+/// `AlphaFromCoverage::TwoCoverageMinusCoverageSq`: egui's choice for light text on dark, a little bolder
+/// than what the outline covers.
+@inline
+priv fn alpha_of(coverage: f32) -> u8 {
+    let c = std.f32.min(std.f32.max(coverage, 0.0), 1.0)
+    ((2.0 * c - c * c) * 255.0 + 0.5).to_u8()
+}
+
+/// An atlas with the white texel of solid shapes at (0, 0) and circles of the usual sizes.
+fn Atlas.new(w: u64) -> Atlas {
+    let h: u64 = 32
+    let a = Atlas {
+        w, h, alpha: Vec.filled(w * h, 0u8), dirty: .Some(Texels { x0: 0, y0: 0, x1: w, y1: h })
+        x: 0, y: 0, row: 0, overflowed: false, discs: []
+    }
+    let _ = a.allocate(1, 1)
+    a.alpha[0] = 255
+    for i in 0..9u64 {
+        let r = std.f32.pow(2.0, i.to_f32() / 2.0 - 1.0)
+        if r > 8.0 { break }
+        let half = std.f32.ceil(r + 0.5).to_i64()
+        let side = (2 * half + 1).to_u64()
+        let (x, y) = a.allocate(side, side)
+        for dy in -half..half + 1 {
+            for dx in -half..half + 1 {
+                let distance = std.f32.sqrt((dx * dx + dy * dy).to_f32())
+                let coverage = remap_clamp(distance, r - 0.5, r + 0.5, 1.0, 0.0)
+                a.alpha[(y + (half + dy).to_u64()) * w + x + (half + dx).to_u64()] = alpha_of(coverage)
+            }
+        }
+        a.discs.push(Disc { r, w: side.to_f32(), uv: ltrb(x.to_f32(), y.to_f32(), (x + side).to_f32(), (y + side).to_f32()) })
+    }
+    a
+}
+
+/// How high it may get.
+fn Atlas.max_height(a: Atlas) -> u64 { if a.h > a.w { a.h } else { a.w } }
+
+/// How much of it is taken, 1 being all of it.
+fn Atlas.fill_ratio(a: Atlas) -> f32 { if a.overflowed { 1.0 } else { (a.y + a.row).to_f32() / a.max_height().to_f32() } }
+
+/// Room for `w` x `h` texels: its top left corner. There is one empty texel between neighbours.
+fn Atlas.allocate(mut a: Atlas, w: u64, h: u64) -> (u64, u64) {
+    assert w <= a.w
+    if a.x + w > a.w {
+        a.x = 0
+        a.y += a.row + 1
+        a.row = 0
+    }
+    if h > a.row { a.row = h }
+    let bottom = a.y + a.row
+    if bottom > a.max_height() {
+        // Full: write over older glyphs for the rest of this frame. `begin_frame` then starts afresh.
+        a.x = 0
+        a.y = a.h / 3
+        a.overflowed = true
+    } else if bottom >= a.h {
+        while bottom >= a.h { a.h *= 2 }
+        a.alpha.resize_u8(a.w * a.h, 0)
+        a.dirty = .Some(Texels { x0: 0, y0: 0, x1: a.w, y1: a.h })
+    }
+    let x = a.x
+    let y = a.y
+    a.x += w + 1
+    let d = a.dirty ?? Texels { x0: x, y0: y, x1: x, y1: y }
+    a.dirty = .Some(Texels { x0: std.num.min(d.x0, x), y0: std.num.min(d.y0, y), x1: std.num.max(d.x1, x + w), y1: std.num.max(d.y1, y + h) })
+    (x, y)
+}
+
+/// Copies what the rasterizer covered to (`x`, `y`).
+fn Atlas.put(mut a: Atlas, r: Raster, x: u64, y: u64) {
+    let sum: f32 = 0.0
+    let w = r.w.to_u64()
+    for row in 0..r.h.to_u64() {
+        let from = row * w
+        let to = (y + row) * a.w + x
+        for i in 0..w {
+            sum += r.sums[from + i]
+            let coverage = std.f32.abs(sum)
+            if coverage > 0.0 { a.alpha[to + i] = alpha_of(coverage) }
+        }
+    }
+}
+
+/// What changed since the last call, as premultiplied white.
+fn Atlas.take(mut a: Atlas, mut out: Vec<TextureUpdate>) {
+    let .Some(d) = a.dirty else { return }
+    a.dirty = .None
+    let w = d.x1 - d.x0
+    let h = d.y1 - d.y0
+    let rgba: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    for y in 0..h {
+        let from = (d.y0 + y) * a.w + d.x0
+        let to = y * w * 4
+        for x in 0..w {
+            let v = a.alpha[from + x]
+            if v != 0 {
+                let i = to + x * 4
+                rgba[i] = v
+                rgba[i + 1] = v
+                rgba[i + 2] = v
+                rgba[i + 3] = v
+            }
+        }
+    }
+    out.push(TextureUpdate { id: ATLAS, w: a.w.to_u32(), h: a.h.to_u32(), x: d.x0.to_u32(), y: d.y0.to_u32(), rw: w.to_u32(), rh: h.to_u32(), rgba })
+}

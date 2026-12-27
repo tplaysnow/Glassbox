@@ -1,0 +1,295 @@
+/// GPU ▸ Overview: one GPU at a glance. Port of src/gpuui/overview.rs.
+///
+/// Hero (identity and a live utilization graph) → stat cards (memory, temperature, power, clocks, or what an
+/// integrated GPU has instead) → a small live graph per engine and the details list. This file: the page, its toolbar and
+/// its states. `overview/`: the hero, the cards, the engines and the details.
+namespace gpuui.overview
+
+priv const HERO_H: f32 = 152.0
+priv const CARD_H: f32 = 124.0
+priv const GAP: f32 = 12.0
+priv const PAD: f32 = 18.0
+priv const KV: f32 = 24.0
+priv const HEAD: f32 = 50.0
+priv const FOOT: f32 = 12.0
+priv const TILE_H: f32 = 66.0
+/// Tallest an engine tile grows when the panel has room to fill.
+priv const TILE_FILL_MAX: f32 = 150.0
+priv const TILE_MIN_W: f32 = 150.0
+priv const TILE_GAP: f32 = 10.0
+/// Accents of the stat cards.
+priv const MEMORY: gui.Color = glass.PURPLE
+priv const POWER: gui.Color = gui.rgb(255, 214, 10)
+priv const CLOCKS: gui.Color = glass.TEAL
+priv const OTHER_MEMORY: gui.Color = gui.rgb(94, 92, 230)
+priv const NEUTRAL: gui.Color = gui.rgb(150, 150, 172)
+
+pub struct State {
+    /// `Gpu.key` of the GPU shown; None = the first one.
+    priv sel: Option<u64> = .None
+    /// GLASSBOX_GPUSEL=<index> (testing): applied as soon as GPUs are listed.
+    priv hook: Option<u64> = .None
+    priv names: gpuui.ShortNames
+    // Texts and numbers of a frame, kept so that the next one finds their memory.
+    priv widths: Vec<f32> = []
+    priv text: str = ""
+    priv sub: Lines = Lines {}
+    priv sub2: Lines = Lines {}
+    priv driver: Rows = Rows {}
+    priv hardware: Rows = Rows {}
+}
+
+/// Reads the page's test hooks.
+pub fn State.new() -> State needs { os.Host } {
+    let hook: Option<u64> = if os.env("GLASSBOX_GPUSEL") is .Some(v) { (try std.num.parse_u64(v.trim())).ok() } else { .None }
+    State { hook, names: gpuui.ShortNames.new() }
+}
+
+/// The GPU to show, by its place in the list: the one picked, else the first (also when the picked one went away).
+priv fn selected(mut st: State, v: gpu.GpuView) -> Option<u64> {
+    if v.gpus.is_empty() { return .None }
+    if st.hook is .Some(i) {
+        st.sel = if i < v.gpus.len() { .Some(v.gpus[i].key) } else { .None }
+        st.hook = .None
+    }
+    let sel = st.sel
+    .Some(if sel is .Some(key) { v.gpus.find_index { g => g.key == key } ?? 0 } else { 0 })
+}
+
+/// Wordings for one line, longest first.
+priv struct Lines { of: [str; 3] = ["", "", ""], n: u64 = 0 }
+
+priv fn clear_lines(mut l: Lines) { l.n = 0 }
+
+/// One more wording, `s`.
+priv fn wording(mut l: Lines, s: str) {
+    l.of[l.n].clear()
+    l.of[l.n].push(s)
+    l.n += 1
+}
+
+/// The last wording goes on with `s`.
+priv fn go_on(mut l: Lines, s: str) { l.of[l.n - 1].push(s) }
+
+// ------------------------------------------------------------------ toolbar
+
+/// Right side of the toolbar row: GPU chips (two or more GPUs), where the sensors come from, and Copy details.
+pub fn toolbar(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: gpu.GpuView, mut cx: pages.Cx) {
+    let .Some(at) = selected(mut st, v) else { return }
+    let g = v.gpus[at]
+    let (y, h) = (rect.min.y + 2.0, rect.height() - 4.0)
+    let bw: f32 = 122.0
+    if rect.width() < bw + 8.0 { return }
+    let button = gui.rect_at(gui.pos2(rect.max.x - bw, y), bw, h)
+    if glass.pill_button(mut ui, gui.id("gpu-ov-copy"), button, "Copy details", .Glass, false).clicked {
+        ui.copy_text(summary(g))
+        cx.toast("GPU details copied", false)
+    }
+    let left = rect.min.x
+    if v.gpus.len() >= 2 {
+        let (picked, end) = chips(mut ui, gui.ltrb(rect.min.x, y, button.min.x - 14.0, y + h), mut st, v, g.key)
+        if picked is .Some(key) { st.sel = .Some(key) }
+        left = end + 14.0
+    }
+    st.text.clear()
+    if g.sensors_from is .Some(src) { st.text.push("Sensors from "); st.text.push(src) } else { st.text.push("No sensor readings") }
+    let room = button.min.x - 14.0 - left
+    let label = ui.line_of(st.text, gui.font(12.5), glass.text2())
+    if label.size().x <= room { ui.galley(gui.pos2(button.min.x - 14.0 - label.size().x, rect.center().y - label.size().y / 2.0), label) }
+}
+
+/// How wide the chips are together when their names are cut at `cap`.
+priv fn chips_width(names: [f32], cap: f32, extra: f32) -> f32 {
+    let sum: f32 = 0.0
+    for w in names { sum += std.f32.min(w, cap) + extra }
+    sum + 6.0 * (names.len().to_f32() - 1.0)
+}
+
+/// One chip per GPU (short name and a live utilization bar), as many as fit. Returns (clicked GPU, right edge).
+priv fn chips(mut ui: gui.Ui, area: gui.Rect, mut st: State, v: gpu.GpuView, sel: u64) -> (Option<u64>, f32) {
+    let gap: f32 = 6.0
+    let font = gui.font_sb(12.5)
+    st.names.sync(v.gpus)
+    st.widths.clear()
+    for i in 0..v.gpus.len() { st.widths.push(ui.line_of(st.names.at(i), font, glass.TEXT).size().x) }
+    // Shrink the names first, then drop the bars, so every GPU keeps a chip.
+    let (cap, extra) = (150.0f32, 24.0f32 + 8.0 + 34.0)
+    while cap > 56.0 && chips_width(st.widths, cap, extra) > area.width() { cap -= 4.0 }
+    if chips_width(st.widths, cap, extra) > area.width() {
+        extra = 24.0
+        cap = 150.0
+        while cap > 36.0 && chips_width(st.widths, cap, extra) > area.width() { cap -= 4.0 }
+    }
+    let bars = extra > 24.0
+    let x = area.min.x
+    let picked: Option<u64> = .None
+    for i in 0..v.gpus.len() {
+        let g = v.gpus[i]
+        let w = std.f32.min(st.widths[i], cap) + extra
+        if x + w > area.max.x + 0.5 { break }
+        let r = gui.rect_at(gui.pos2(x, area.min.y), w, area.height())
+        x += w + gap
+        let id = gui.id("gpu-chip").with_n(g.key)
+        let resp = ui.interact(r, id, .Click)
+        let hot: f32 = if resp.down { 1.0 } else if resp.hovered { 0.6 } else { 0.0 }
+        let (swell, _) = glass.spring(mut ui, id.with("swell"), if g.key == sel { 1.0 } else { 0.0 })
+        let s = std.f32.clamp(swell, 0.0, 1.0)
+        if s > 0.01 { glass.glow(mut ui, r, r.height() / 2.0, glass.rgba(glass.BLUE, (70.0 * s).to_u8()), 16.0) }
+        glass.capsule(mut ui, r, std.f32.max(hot, 0.25 * s), if s > 0.01 { .Some((glass.BLUE, 0.34 * s)) } else { .None })
+        let name = glass.elided(mut ui, st.names.at(i), cap, font, glass.TEXT)
+        let tx = r.min.x + 12.0
+        ui.galley(gui.pos2(tx, r.center().y - name.size().y / 2.0), name)
+        if bars {
+            let track = gui.ltrb(tx + name.size().x + 8.0, r.center().y - 2.5, r.max.x - 12.0, r.center().y + 2.5)
+            ui.rect(track, 2.5, glass.white(26))
+            if std.f32.is_finite(g.util) {
+                let fill = gui.rect_at(track.min, std.f32.max(track.width() * std.f32.clamp(g.util, 0.0, 100.0) / 100.0, 3.0), track.height())
+                glass.glow(mut ui, fill, 2.5, glass.rgba(gpuui.ACCENT, 110), 6.0)
+                ui.rect(fill, 2.5, glass.lerp_color(gpuui.ACCENT, gui.WHITE, 0.2))
+            }
+        }
+        if resp.hovered {
+            ui.set_cursor(.PointingHand)
+            st.text.clear()
+            st.text.push(g.name)
+            st.text.push("\n")
+            st.text.push(gpuui.pct(g.util))
+            st.text.push(" busy")
+            if gpuui.memory_line(g) is .Some(m) { st.text.push(" · "); st.text.push(m.0); st.text.push(" "); st.text.push(m.1) }
+            ui.hover_text(resp, st.text)
+        }
+        if resp.clicked { picked = .Some(g.key) }
+    }
+    (picked, x - gap)
+}
+
+// ------------------------------------------------------------------ body
+
+@derive(Copy)
+priv struct Plan {
+    card_cols: u64
+    cards_h: f32
+    stacked: bool
+    left_w: f32
+    two_col: bool
+    engines_h: f32
+    details_h: f32
+    /// Engine tiles: columns and rows.
+    tiles: (u64, u64)
+}
+
+/// `n` things of height `h` with `gap` between them.
+priv fn stack_h(n: u64, h: f32, gap: f32) -> f32 { n.to_f32() * h + (n.to_f32() - 1.0) * gap }
+
+priv fn div_up(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+
+pub fn body(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: gpu.GpuView, mut cx: pages.Cx) {
+    let .Some(at) = selected(mut st, v) else { empty(mut ui, rect, v); return }
+    let g = v.gpus[at]
+    let w = rect.width()
+    let stats = stat_list(g)
+    let card_cols = if w >= 940.0 || stats.n <= 2 { stats.n } else { 2 }
+    let cards_h = stack_h(div_up(stats.n, card_cols), CARD_H, GAP)
+    let top_h = HERO_H + GAP + cards_h + GAP
+    let stacked = w < 860.0
+    let left_w = if stacked { w } else { std.f32.round((w - GAP) * 0.46) }
+    let right_w = if stacked { w } else { w - GAP - left_w }
+    let tiles = tile_grid(left_w - 2.0 * PAD, g.engines.len())
+    detail_rows(g, mut st.driver, mut st.hardware)
+    let two_col = right_w - 2.0 * PAD >= 520.0
+    let plan = Plan {
+        card_cols, cards_h, stacked, left_w, two_col, tiles
+        engines_h: HEAD + stack_h(tiles.1, TILE_H, TILE_GAP) + FOOT, details_h: HEAD + details_h(st, two_col) + FOOT
+    }
+    let lower = rect.height() - top_h
+    let natural = std.f32.max(plan.engines_h, plan.details_h)
+    if !stacked && lower >= natural {
+        page(mut ui, rect, g, mut st, mut cx, plan, stats, lower)
+        return
+    }
+    // Too short or too narrow: the whole page scrolls and the panels take their natural height, so no row
+    // hides in a panel's own scroll area (whose scrollbar only shows on hover); the window edge cutting
+    // through a panel shows there is more.
+    let lower = if stacked { plan.engines_h + GAP + plan.details_h } else { natural }
+    ui.begin_scope(rect)
+    ui.begin_scroll(ui.id().with("gpu-ov-page"))
+    let (r, _) = ui.allocate(ui.available_width(), top_h + lower, .Hover)
+    page(mut ui, r, g, mut st, mut cx, plan, stats, lower)
+    let _ = ui.end_scroll()
+    let _ = ui.end_scope()
+}
+
+priv fn page(mut ui: gui.Ui, r: gui.Rect, g: gpu.Gpu, mut st: State, mut cx: pages.Cx, plan: Plan, stats: Stats, lower: f32) {
+    hero(mut ui, gui.rect_at(r.min, r.width(), HERO_H), g, mut st.text)
+    let cards = gui.rect_at(gui.pos2(r.min.x, r.min.y + HERO_H + GAP), r.width(), plan.cards_h)
+    stat_cards(mut ui, cards, g, stats, plan.card_cols, mut st.sub, mut st.sub2)
+    let top = cards.max.y + GAP
+    let engines = gui.rect_at(gui.pos2(r.min.x, top), if plan.stacked { r.width() } else { plan.left_w }, if plan.stacked { plan.engines_h } else { lower })
+    let details = if plan.stacked { gui.rect_at(gui.pos2(r.min.x, engines.max.y + GAP), r.width(), plan.details_h) } else { gui.ltrb(r.min.x + plan.left_w + GAP, top, r.max.x, top + lower) }
+    engines_panel(mut ui, engines, g, plan.tiles, mut st.text)
+    details_panel(mut ui, details, st, mut cx, plan.two_col)
+}
+
+// ------------------------------------------------------------------ states
+
+priv const NO_GPU: str = "Windows didn’t report a graphics adapter ${brand.NAME} can measure."
+
+priv fn empty(mut ui: gui.Ui, rect: gui.Rect, v: gpu.GpuView) {
+    let r = gui.rect_at(rect.min, rect.width(), HERO_H)
+    let starting = v.error is .None && v.updated is .None
+    let tint = if starting { glass.BLUE } else { glass.ORANGE }
+    glass.card_lit(mut ui, r, netui.widgets.RADIUS, tint, 0.12, gui.pos2(r.min.x + 78.0, r.center().y))
+    let orb_d = std.f32.min(r.height() - 44.0, 108.0)
+    let orb_c = gui.pos2(r.min.x + 24.0 + orb_d / 2.0, r.center().y)
+    orb(mut ui, orb_c, orb_d, .Discrete, .None)
+    let x0 = orb_c.x + orb_d / 2.0 + 24.0
+    let tw = r.max.x - PAD - x0
+    netui.widgets.status_dot(mut ui, gui.pos2(x0 + 4.0, r.min.y + 30.0), tint, v.error is .Some(_))
+    let _ = ui.text(gui.pos2(x0 + 14.0, r.min.y + 30.0), .LeftCenter, if starting { "Starting" } else { "Not available" }, gui.font_sb(12.5), glass.text2())
+    let title = glass.elided(mut ui, if v.error is .Some(_) { "Couldn’t read your GPUs" } else if starting { "Reading GPU…" } else { "No GPU found" }, tw, gui.font_sb(26.0), glass.TEXT)
+    ui.galley(gui.pos2(x0 - 1.0, r.min.y + 42.0), title)
+    let detail = if v.error is .Some(e) { why(mut ui, e, tw) } else if starting { why(mut ui, "Looking for graphics adapters, their engines, memory and sensors.", tw) } else { why(mut ui, NO_GPU, tw) }
+    ui.galley(gui.pos2(x0, r.min.y + 80.0), detail)
+    if !starting { return }
+    // Placeholder cards while loading, so the page doesn't jump when the data arrives.
+    let n: u64 = if rect.width() >= 940.0 { 4 } else { 2 }
+    let cw = (rect.width() - GAP * (n - 1).to_f32()) / n.to_f32()
+    for i in 0..n {
+        let c = gui.rect_at(gui.pos2(rect.min.x + i.to_f32() * (cw + GAP), r.max.y + GAP), cw, CARD_H)
+        glass.card(mut ui, c, netui.widgets.RADIUS)
+        for bar in [(16.0f32, 0.3f32, 10.0f32), (38.0, 0.36, 22.0), (76.0, 0.42, 10.0)] {
+            ui.rect(gui.rect_at(gui.pos2(c.min.x + 18.0, c.min.y + bar.0), (c.width() - 36.0) * bar.1, bar.2), bar.2 / 2.0, glass.white(10))
+        }
+    }
+}
+
+priv fn why(mut ui: gui.Ui, text: str, w: f32) -> gui.Galley { glass.wrapped(mut ui, text, w, gui.font(13.0), glass.text2(), 2) }
+
+// ------------------------------------------------------------------ panels
+
+/// Panel title with a right-aligned quiet subtitle. Returns where its content goes.
+priv fn panel_frame(mut ui: gui.Ui, r: gui.Rect, title: str, sub: str) -> gui.Rect {
+    netui.widgets.panel(mut ui, r)
+    let t = ui.text(gui.pos2(r.min.x + PAD, r.min.y + 16.0), .LeftTop, title, gui.font_sb(15.0), glass.TEXT)
+    if !sub.is_empty() {
+        let g = glass.elided(mut ui, sub, r.max.x - PAD - t.max.x - 20.0, gui.font(12.0), glass.text3())
+        ui.galley(gui.pos2(r.max.x - PAD - g.size().x, t.center().y - g.size().y / 2.0), g)
+    }
+    gui.ltrb(r.min.x + PAD, r.min.y + HEAD, r.max.x - PAD, r.max.y - FOOT)
+}
+
+/// Opens a place for content of height `h` in `r`, which scrolls when `r` is shorter than that. Returns where the content
+/// goes, and whether it scrolls: `end_content` wants to know.
+priv fn begin_content(mut ui: gui.Ui, r: gui.Rect, id: str, h: f32) -> (gui.Rect, bool) {
+    ui.begin_scope(r)
+    ui.spacing = gui.vec2(0.0, 0.0)
+    if !(h > r.height() + 0.5) { return (gui.rect_at(r.min, r.width(), h), false) }
+    ui.begin_scroll(ui.id().with(id))
+    let (at, _) = ui.allocate(r.width(), h, .Hover)
+    (at, true)
+}
+
+priv fn end_content(mut ui: gui.Ui, scrolls: bool) {
+    if scrolls { let _ = ui.end_scroll() }
+    let _ = ui.end_scope()
+}

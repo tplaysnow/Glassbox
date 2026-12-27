@@ -1,0 +1,91 @@
+namespace os
+
+priv struct Seen { done: u64 = 0, now: u64 = 0, most: u64 = 0, sum: u64 = 0, threads: Vec<u32> = [] }
+
+/// Counts itself, and waits for `gate` if there is one.
+priv struct Count { seen: Global, n: u64, note: str = "", gate: Option<Signal> = .None }
+priv fn Count.run(j: Count) needs { Host } {
+    j.seen.with<Seen, ()> { mut s => s.now += 1; s.most = std.num.max(s.most, s.now) }
+    let me = Kernel.current_thread_id()
+    j.seen.with<Seen, ()> { mut s => if !s.threads.contains(me) { s.threads.push(me) } }
+    if j.gate is .Some(g) { g.wait_forever(); g.set() }
+    j.seen.with<Seen, ()> { mut s => s.now -= 1; s.done += 1; s.sum += j.n + j.note.len() }
+}
+
+priv fn start(c: Crew, move job: Count) -> bool needs { Host } {
+    let .Some(j) = c.give(move job) else { return true }
+    launched(std.sys.Thread.spawn((c, move j), small("count")) { move a => count_all(a.0, move a.1) })
+}
+priv fn count_all(c: Crew, move j: Count) needs { Host } { while true { j.run(); j = c.next<Count>() } }
+
+/// How many threads of a crew have nothing to do: once its jobs are done, all it has.
+fn resting<J: std.Portable + std.Storable>(c: Crew) -> u64 needs { Host } { c.board.with<Board<J>, u64> { mut b => b.free } }
+/// Waits until `n` threads have nothing to do.
+priv fn rest(c: Crew, n: u64) needs { Host } {
+    let start = now()
+    while resting<Count>(c) < n && start.elapsed() < 20.0 { sleep_ms(0) }
+}
+
+test "crew: a thousand jobs one after the other need one thread" {
+    provide { std.Unsafe } { provide { Host } {
+        let c = Crew.new<Count>()
+        let seen = Global.new<Seen>(Seen {})
+        for n in 0..1000u64 {
+            assert start(c, Count { seen, n, note: "a note that is too long for the job itself" })
+            rest(c, 1)
+        }
+        sleep_ms(50)
+        assert resting<Count>(c) == 1
+        assert seen.with<Seen, u64>({ mut s => s.done }) == 1000 && seen.with<Seen, u64>({ mut s => s.sum }) == 499_500 + 42_000
+        assert seen.with<Seen, u64>({ mut s => s.most }) == 1
+    } }
+}
+
+test "crew: jobs at the same time each have a thread, and later ones use those" {
+    provide { std.Unsafe } { provide { Host } {
+        let c = Crew.new<Count>()
+        let seen = Global.new<Seen>(Seen {})
+        for _round in 0..250u64 {
+            // Four that wait for each other's end: none may have to wait for a thread.
+            let gate = Signal.new()
+            for n in 0..4u64 { assert start(c, Count { seen, n, gate: .Some(gate) }) }
+            let start = now()
+            while seen.with<Seen, u64>({ mut s => s.now }) < 4 && start.elapsed() < 20.0 { sleep_ms(0) }
+            assert seen.with<Seen, u64>({ mut s => s.now }) == 4
+            gate.set()
+            rest(c, 4)
+        }
+        sleep_ms(50)
+        assert resting<Count>(c) == 4
+        assert seen.with<Seen, u64>({ mut s => s.done }) == 1000 && seen.with<Seen, u64>({ mut s => s.most }) == 4
+        assert seen.with<Seen, u64>({ mut s => s.threads.len() }) == 4
+
+        // One job at a time is done by the thread that fell asleep last, not by each in turn. (On a busy PC it may not sleep yet.)
+        seen.with<Seen, ()> { mut s => s.threads.clear() }
+        for n in 0..200u64 {
+            assert start(c, Count { seen, n })
+            rest(c, 4)
+            sleep_ms(1)
+        }
+        assert seen.with<Seen, u64>({ mut s => s.threads.len() }) < 4
+    } }
+}
+
+test "crew: many threads may give jobs" {
+    provide { std.Unsafe } { provide { Host } {
+        let c = Crew.new<Count>()
+        let seen = Global.new<Seen>(Seen {})
+        let givers: Vec<std.sys.Thread<()>> = []
+        for _i in 0..4u64 {
+            match move (std.sys.Thread.spawn((c, seen), named("gives")) { move j => { for n in 0..500u64 { let _ = start(j.0, Count { seen: j.1, n }) } } }) {
+                .Ok(t) => givers.push(move t)
+                .Err(_) => { assert false }
+            }
+        }
+        for t in move givers { std.sys.Thread.join(move t) }
+        let start = now()
+        while seen.with<Seen, u64>({ mut s => s.done }) < 2000 && start.elapsed() < 20.0 { sleep_ms(1) }
+        // None was lost or done twice.
+        assert seen.with<Seen, u64>({ mut s => s.done }) == 2000 && seen.with<Seen, u64>({ mut s => s.sum }) == 4 * 124_750
+    } }
+}

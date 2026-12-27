@@ -1,0 +1,529 @@
+/// The same as `jsonc` for the one TOML file among them, Codex's `config.toml`, where a server is a table of its
+/// own. Port of `src/mcp/connect/toml.rs`.
+///
+/// ```toml
+/// [mcp_servers.bloodbox]
+/// command = 'C:\Apps\Bloodbox.exe'
+/// args = ["--mcp"]
+/// ```
+///
+/// Ours goes to the end of the file, and is cut out again with the tables in it. The rest is only read: to tell
+/// headers from text that looks like one, and to prove that nothing else changed.
+namespace mcp.connect.toml
+
+priv const LIST: str = "mcp_servers"
+priv const MAX_DEPTH: u32 = 64
+
+priv enum What {
+    /// `[a.b]`, or `[[a.b]]` if `list`.
+    Head { path: Vec<str>, list: bool }
+    /// `a.b = value`
+    Pair { key: Vec<str>, value: mcp.json.Json, at: mcp.connect.text.Span }
+}
+
+/// A header or a pair, and the lines it takes up, line break included.
+priv struct Stmt { lines: mcp.connect.text.Span, what: What }
+
+// ------------------------------------------------------------------ reading
+
+priv struct Scan { i: u64 }
+
+priv fn Scan.peek(s: Scan, t: str) -> u8 { mcp.connect.text.peek(t, s.i) }
+
+priv fn Scan.eat(mut s: Scan, t: str, c: u8) -> bool {
+    let hit = s.peek(t) == c
+    if hit { s.i += 1 }
+    hit
+}
+
+priv fn Scan.need(mut s: Scan, t: str, c: u8) fails { mcp.connect.Fail } { if !s.eat(t, c) { fail .Broken } }
+
+priv fn Scan.spaces(mut s: Scan, t: str) { s.i = mcp.connect.text.after_blanks(t, s.i) }
+
+/// Takes a line break, if there is one here.
+priv fn Scan.line_break(mut s: Scan, t: str) -> bool {
+    let n: u64 = if std.text.matches_at(t, s.i, "\r\n") { 2 } else if s.peek(t) == '\n' { 1 } else { 0 }
+    s.i += n
+    n > 0
+}
+
+priv fn is_control(b: u8) -> bool { b < ' ' || b == 0x7F }
+
+/// Takes a comment, if there is one here, but not the line break after it.
+priv fn Scan.comment(mut s: Scan, t: str) fails { mcp.connect.Fail } {
+    if s.peek(t) != '#' { return }
+    s.i = std.text.skip_bytes(t, s.i) { b => !is_control(b) || b == '\t' }
+    if s.i < t.len() && s.peek(t) != '\n' && !std.text.matches_at(t, s.i, "\r\n") && !(s.peek(t) == '\r' && s.i + 1 == t.len()) { fail .Broken }
+}
+
+/// Nothing but a comment may follow on the line.
+priv fn Scan.line_end(mut s: Scan, t: str) fails { mcp.connect.Fail } {
+    s.spaces(t)
+    s.comment(t)?
+    if !s.line_break(t) && s.i < t.len() { fail .Broken }
+}
+
+/// White space, line breaks and comments, as they may be inside an array.
+priv fn Scan.gap(mut s: Scan, t: str) fails { mcp.connect.Fail } {
+    while true {
+        s.spaces(t)
+        s.comment(t)?
+        if !s.line_break(t) { return }
+    }
+}
+
+/// `a."b c".d`, and the spaces around it.
+priv fn Scan.key(mut s: Scan, t: str) -> Vec<str> fails { mcp.connect.Fail } {
+    let path: Vec<str> = []
+    while true {
+        s.spaces(t)
+        if s.peek(t) == '"' || s.peek(t) == '\'' {
+            path.push(s.string(t, false)?)
+        } else {
+            let from = s.i
+            s.i = std.text.skip_bytes(t, from) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+            if s.i == from { fail .Broken }
+            path.push(t[from..s.i].clone())
+        }
+        s.spaces(t)
+        if !s.eat(t, '.') { break }
+    }
+    path
+}
+
+/// What a string says. There are four kinds: 'as it is' and "with escapes", and both `long`, over several
+/// lines between triple quotes.
+priv fn Scan.string(mut s: Scan, t: str, long: bool) -> str fails { mcp.connect.Fail } {
+    let q = s.peek(t)
+    let raw = q == '\''
+    let is_long = long && std.text.matches_at(t, s.i, if raw { "'''" } else { "\"\"\"" })
+    s.i += if is_long { 3 } else { 1 }
+    // Right after the opening quotes a line break doesn't count.
+    if is_long { let _ = s.line_break(t) }
+    let out = ""
+    while true {
+        let from = s.i
+        s.i = std.text.skip_bytes(t, from) { b => b != q && (raw || b != '\\') && (!is_control(b) || b == '\t') }
+        out.push(t[from..s.i])
+        let c = s.peek(t)
+        if c == q {
+            if !is_long { s.i += 1; break }
+            // Up to two quotes may stand right before the closing ones.
+            let at = s.i
+            s.i = std.text.skip_bytes(t, at) { b => b == q }
+            let run = s.i - at
+            out.push(t[at..if run >= 3 { s.i - 3 } else { s.i }])
+            if run > 5 { fail .Broken }
+            if run >= 3 { break }
+        } else if c == '\\' {
+            s.escape(t, is_long, mut out)?
+        } else if is_long && s.line_break(t) {
+            out.push("\n")
+        } else { fail .Broken }
+    }
+    out
+}
+
+priv fn Scan.escape(mut s: Scan, t: str, long: bool, mut out: str) fails { mcp.connect.Fail } {
+    s.i += 1
+    let c = s.peek(t)
+    if long && mcp.connect.text.is_space(c) {
+        // At the end of a line: the text goes on with the next word.
+        s.spaces(t)
+        if !s.line_break(t) { fail .Broken }
+        s.i = mcp.connect.text.after_space(t, s.i)
+        return
+    }
+    s.i += 1
+    let digits: u64 = 0
+    match c {
+        'x' => digits = 2
+        'u' => digits = 4
+        'U' => digits = 8
+        '"' => out.push("\"")
+        '\\' => out.push("\\")
+        'b' => out.push_byte(8)
+        't' => out.push("\t")
+        'n' => out.push("\n")
+        'f' => out.push_byte(12)
+        'r' => out.push("\r")
+        'e' => out.push_byte(0x1B)
+        _ => fail .Broken
+    }
+    if digits == 0 { return }
+    let end = std.text.skip_bytes(t, s.i) { b => std.text.is_ascii_hexdigit(b) }
+    if end < s.i + digits { fail .Broken }
+    let code = std.num.parse_u64_radix(t[s.i..s.i + digits], 16) ?? 0x11_0000
+    if code >= 0x11_0000 || (code >= 0xD800 && code < 0xE000) { fail .Broken }
+    out.push_scalar(code.to_u32())
+    s.i += digits
+}
+
+priv fn Scan.value(mut s: Scan, t: str, depth: u32) -> mcp.json.Json fails { mcp.connect.Fail } {
+    if depth > MAX_DEPTH { fail .Broken }
+    match s.peek(t) {
+        '"' | '\'' => .Str(s.string(t, true)?)
+        '[' => {
+            s.i += 1
+            let items: Vec<mcp.json.Json> = []
+            while true {
+                s.gap(t)?
+                if s.eat(t, ']') { break }
+                items.push(s.value(t, depth + 1)?)
+                s.gap(t)?
+                if !s.eat(t, ',') && s.peek(t) != ']' { fail .Broken }
+            }
+            .Arr(items)
+        }
+        '{' => {
+            s.i += 1
+            let doc = Doc.new()
+            while true {
+                s.gap(t)?
+                if s.eat(t, '}') { break }
+                let key = s.key(t)?
+                s.need(t, '=')?
+                s.spaces(t)
+                doc.put(0, key, s.value(t, depth + 1)?)?
+                s.gap(t)?
+                if !s.eat(t, ',') && s.peek(t) != '}' { fail .Broken }
+            }
+            table_json(doc, 0)
+        }
+        _ => s.scalar(t)?
+    }
+}
+
+priv fn is_part(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' || b == '_' || b == ':' }
+
+/// true, false, a number or a date. Only what a plain number says is worked out; the rest stays as written.
+priv fn Scan.scalar(mut s: Scan, t: str) -> mcp.json.Json fails { mcp.connect.Fail } {
+    let from = s.i
+    s.i = std.text.skip_bytes(t, from) { b => is_part(b) }
+    // "2026-12-24 18:00:00" is one date.
+    if s.i - from == 10 && t.byte(from + 4) == '-' && s.peek(t) == ' ' && std.text.is_ascii_digit(mcp.connect.text.peek(t, s.i + 1)) {
+        s.i = std.text.skip_bytes(t, s.i + 1) { b => is_part(b) }
+    }
+    let w = t[from..s.i].clone()
+    if w == "true" { return .Bool(true) }
+    if w == "false" { return .Bool(false) }
+    let digits: view str = w[std.text.skip_bytes(w, 0) { b => b == '+' || b == '-' }..]
+    if !std.text.is_ascii_digit(mcp.connect.text.peek(digits, 0)) && digits != "inf" && digits != "nan" { fail .Broken }
+    let plain = std.text.replace(w, "_", "")
+    if (try std.num.parse_i64(plain)).ok() is .Some(i) { return .Int(i) }
+    if (try std.num.parse_f64(plain)).ok() is .Some(f) && std.f64.is_finite(f) { return .Num(f) }
+    .Str(w)
+}
+
+/// The headers and pairs of a document, in order.
+priv fn scan(t: str) -> Vec<Stmt> fails { mcp.connect.Fail } {
+    let s = Scan { i: mcp.connect.text.start(t) }
+    let out: Vec<Stmt> = []
+    while true {
+        let from = s.i
+        s.spaces(t)
+        if s.i >= t.len() { break }
+        let c = s.peek(t)
+        if c == '#' || c == '\n' || c == '\r' { s.line_end(t)?; continue }
+        let what: What = if c == '[' {
+            s.i += 1
+            let list = s.eat(t, '[')
+            let path = s.key(t)?
+            s.need(t, ']')?
+            if list { s.need(t, ']')? }
+            .Head { path, list }
+        } else {
+            let key = s.key(t)?
+            s.need(t, '=')?
+            s.spaces(t)
+            let from = s.i
+            let value = s.value(t, 0)?
+            .Pair { key, value, at: mcp.connect.text.Span { from, to: s.i } }
+        }
+        s.line_end(t)?
+        out.push(Stmt { lines: mcp.connect.text.Span { from, to: s.i }, what })
+    }
+    out
+}
+
+// ------------------------------------------------------------------ what a document says
+
+/// What brought a table about. That decides who may add to it.
+@derive(Copy, Eq)
+priv enum Made {
+    /// A header of a table inside it.
+    Passing
+    Header
+    Dots
+}
+
+/// Tables name the tables in them by their number.
+priv enum Node {
+    /// An inline table is one too: nothing can be added to it.
+    Value(mcp.json.Json)
+    Table(u64)
+    List(u64)
+}
+
+priv struct Table { made: Made, items: Vec<(str, Node)> }
+
+/// `tables[0]` is the document itself. `lists`: the `[[tables]]`.
+priv struct Doc { tables: Vec<Table>, lists: Vec<Vec<u64>> }
+
+priv fn Doc.new() -> Doc { Doc { tables: [Table { made: .Passing, items: [] }], lists: [] } }
+
+priv fn Table.find(t: Table, key: str) -> Option<u64> { t.items.find_index { x => x.0 == key } }
+
+priv fn Doc.make(mut d: Doc, made: Made) -> u64 {
+    d.tables.push(Table { made, items: [] })
+    d.tables.len() - 1
+}
+
+/// The table called `key` in table `t`, made if it isn't there. Of a list of tables, the last one.
+priv fn Doc.enter(mut d: Doc, t: u64, key: str, made: Made) -> u64 fails { mcp.connect.Fail } {
+    let .Some(i) = d.tables[t].find(key) else {
+        let new = d.make(made)
+        d.tables[t].items.push((key.clone(), .Table(new)))
+        return new
+    }
+    match d.tables[t].items[i].1 {
+        // Dots don't reach into what a header has made.
+        .Table(x) if made == .Dots && d.tables[x].made == .Header => fail .Broken
+        .Table(x) => x
+        .List(x) if made != .Dots => d.lists[x][d.lists[x].len() - 1]
+        _ => fail .Broken
+    }
+}
+
+/// The table all but the last step of `path` lead to.
+priv fn Doc.way(mut d: Doc, from: u64, path: [str], made: Made) -> u64 fails { mcp.connect.Fail } {
+    let t = from
+    for i in 0..path.len() - 1 { t = d.enter(t, path[i], made)? }
+    t
+}
+
+priv fn Doc.put(mut d: Doc, from: u64, key: [str], move value: mcp.json.Json) fails { mcp.connect.Fail } {
+    let t = d.way(from, key, .Dots)?
+    let last = key[key.len() - 1]
+    if d.tables[t].find(last) is .Some(_) { fail .Broken }
+    d.tables[t].items.push((last.clone(), .Value(move value)))
+}
+
+/// The table a header starts.
+priv fn Doc.head(mut d: Doc, path: [str], list: bool) -> u64 fails { mcp.connect.Fail } {
+    let t = d.way(0, path, .Passing)?
+    let last = path[path.len() - 1]
+    let .Some(i) = d.tables[t].find(last) else {
+        let new = d.make(.Header)
+        if list {
+            d.lists.push([new])
+            d.tables[t].items.push((last.clone(), .List(d.lists.len() - 1)))
+        } else {
+            d.tables[t].items.push((last.clone(), .Table(new)))
+        }
+        return new
+    }
+    match d.tables[t].items[i].1 {
+        .List(x) if list => {
+            let n = x
+            let new = d.make(.Header)
+            d.lists[n].push(new)
+            new
+        }
+        .Table(x) if !list && d.tables[x].made == .Passing => {
+            let n = x
+            d.tables[n].made = .Header
+            n
+        }
+        _ => fail .Broken
+    }
+}
+
+priv fn table_json(d: Doc, t: u64) -> mcp.json.Json { .Obj([(x.0.clone(), d.json(x.1)) for x in d.tables[t].items]) }
+
+priv fn Doc.json(d: Doc, n: Node) -> mcp.json.Json {
+    match n {
+        .Value(v) => v.clone()
+        .Table(t) => table_json(d, t)
+        .List(l) => .Arr([table_json(d, t) for t in d.lists[l]])
+    }
+}
+
+/// Our entry, however it is written.
+priv fn Doc.ours(d: Doc) -> Option<mcp.json.Json> {
+    let i = d.tables[0].find(LIST)?
+    match d.tables[0].items[i].1 {
+        .Value(v) => if v.get(brand.ID) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        .Table(t) => if d.tables[t].find(brand.ID) is .Some(k) { .Some(d.json(d.tables[t].items[k].1)) } else { .None }
+        .List(_) => .None
+    }
+}
+
+/// Takes our entry out, and the list of servers too if it was only there for our sake.
+priv fn Doc.take(mut d: Doc) {
+    let .Some(i) = d.tables[0].find(LIST) else { return }
+    let .Table(t) = d.tables[0].items[i].1 else { return }
+    let list = t
+    let .Some(k) = d.tables[list].find(brand.ID) else { return }
+    let _ = d.tables[list].items.try_remove(k)
+    if d.tables[list].items.is_empty() && d.tables[list].made == .Passing { let _ = d.tables[0].items.try_remove(i) }
+}
+
+priv fn read(t: str) -> Doc fails { mcp.connect.Fail } {
+    let doc = Doc.new()
+    let here: u64 = 0
+    for s in move scan(t)? {
+        match move s.what {
+            .Head { path, list } => here = doc.head(path, list)?
+            .Pair { key, value, .. } => doc.put(here, key, move value)?
+        }
+    }
+    doc
+}
+
+/// Our entry, however it is written.
+pub fn get(t: str) -> Option<mcp.json.Json> fails { mcp.connect.Fail } { read(t)?.ours() }
+
+// ------------------------------------------------------------------ changing
+
+/// `t` with our table at the end. There must be none yet.
+pub fn add(t: str, entry: mcp.json.Json) -> str fails { mcp.connect.Fail } {
+    let old = read(t)?
+    if old.tables[0].find(LIST) is .Some(i) {
+        // Nothing can be added to `mcp_servers = { … }`, and `[[mcp_servers]]` would be something else.
+        let .Table(list) = old.tables[0].items[i].1 else { fail .Shape }
+        if old.tables[list].find(brand.ID) is .Some(_) { fail .Shape }
+    }
+    let nl = mcp.connect.text.newline(t, t.len())
+    let empty = mcp.connect.text.blank(t)
+    let ends = empty || t.ends_with("\n")
+    let new = if empty { "" } else { "$t$nl${if ends { "" } else { nl }}" }
+    new.push("[$LIST.${brand.ID}]")
+    if entry is .Obj(members) {
+        for m in members { new.push("$nl${m.0} = ${render(m.1)}") }
+    }
+    // A file without a line break at its end stays one. That also tells `cut` what was there.
+    if ends { new.push(nl) }
+    prove(t, new, .Some(entry))?
+    new
+}
+
+/// `t` with another value for `key` in our table, which must have a header of its own.
+pub fn set(t: str, key: str, value: mcp.json.Json) -> str fails { mcp.connect.Fail } {
+    let stmts = scan(t)?
+    let .Some(head) = (stmts.find_index { s => s.what is .Head { path, list } && !list && path.len() == 2 && ours(path) }) else { fail .Shape }
+    let end = stmts[head].lines.to
+    let edit: Option<mcp.connect.text.Edit> = .None
+    for i in head + 1..stmts.len() {
+        let .Pair { key: k, at, .. } = stmts[i].what else { break }
+        end = stmts[i].lines.to
+        if k.len() == 1 && k[0] == key { edit = .Some(mcp.connect.text.Edit { at, new: render(value) }) }
+    }
+    if edit is .None {
+        let nl = mcp.connect.text.newline(t, end)
+        let line = "$key = ${render(value)}"
+        edit = .Some(mcp.connect.text.Edit { at: mcp.connect.text.Span { from: end, to: end }, new: if t[0..end].ends_with("\n") { "$line$nl" } else { "$nl$line" } })
+    }
+    let .Some(e) = move edit else { fail .Shape }
+    let new = mcp.connect.text.splice(t, [move e])
+    let .Some(want) = get(t)? else { fail .Shape }
+    want.set(key, value.clone())
+    prove(t, new, .Some(want))?
+    new
+}
+
+/// `t` without our table and the tables in it.
+pub fn cut(t: str) -> str fails { mcp.connect.Fail } {
+    let stmts = scan(t)?
+    let edits: Vec<mcp.connect.text.Edit> = []
+    let i: u64 = 0
+    while i < stmts.len() {
+        let from = stmts[i].lines.from
+        let hit = stmts[i].what is .Head { path, .. } && ours(path)
+        i += 1
+        if !hit { continue }
+        while i < stmts.len() && stmts[i].what is .Pair { .. } { i += 1 }
+        // Up to the last pair: comments after that are about what comes next.
+        let at = and_space(t, mcp.connect.text.Span { from, to: stmts[i - 1].lines.to })
+        if edits.len() > 0 { at.from = std.num.max(at.from, edits[edits.len() - 1].at.to) }
+        edits.push(mcp.connect.text.Edit { at, new: "" })
+    }
+    let new = mcp.connect.text.splice(t, edits)
+    prove(t, new, .None)?
+    new
+}
+
+priv fn ours(path: [str]) -> bool { path.len() >= 2 && path[0] == LIST && path[1] == brand.ID }
+
+/// Where the line break right before `at` starts.
+priv fn back(t: str, at: u64) -> Option<u64> {
+    if at == 0 || t.byte(at - 1) != '\n' { return .None }
+    .Some(if at > 1 && t.byte(at - 2) == '\r' { at - 2 } else { at - 1 })
+}
+
+/// The lines of a table together with the empty line that set it apart.
+priv fn and_space(t: str, lines: mcp.connect.text.Span) -> mcp.connect.text.Span {
+    let .Some(line) = back(t, lines.from) else { return lines }
+    let last = lines.to == t.len()
+    // `add` put two line breaks after a last line that had none.
+    if last && !t.ends_with("\n") { return mcp.connect.text.Span { from: back(t, line) ?? line, to: lines.to } }
+    let c = mcp.connect.text.peek(t, lines.to)
+    let below = last || c == '\n' || c == '\r'
+    if below && back(t, line) is .Some(_) { mcp.connect.text.Span { from: line, to: lines.to } } else { lines }
+}
+
+/// Apart from our entry the two must say the same, and in the new one ours must say `want`.
+priv fn prove(old: str, new: str, want: Option<view mcp.json.Json>) fails { mcp.connect.Fail } {
+    let (a, b) = (read(old)?, read(new)?)
+    let right = match (b.ours(), want) {
+        (.Some(o), .Some(w)) => alike(o, w)
+        (.None, .None) => true
+        _ => false
+    }
+    a.take()
+    b.take()
+    if !right || !alike(table_json(a, 0), table_json(b, 0)) { fail .Shape }
+}
+
+/// The same, whatever order it is in: tables have none.
+priv fn alike(a: mcp.json.Json, b: mcp.json.Json) -> bool {
+    match (a, b) {
+        (.Obj(x), .Obj(y)) => {
+            if x.len() != y.len() { return false }
+            for m in x {
+                let .Some(w) = b.get(m.0) else { return false }
+                if !alike(m.1, w) { return false }
+            }
+            true
+        }
+        (.Arr(x), .Arr(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !alike(x[i], y[i]) { return false } }
+            true
+        }
+        _ => a == b
+    }
+}
+
+priv fn render(v: mcp.json.Json) -> str {
+    match v {
+        // 'C:\Apps' reads better than "C:\\Apps", but there is no way to write an apostrophe in it.
+        .Str(s) => if s.contains("\\") && plain(s) { "'$s'" } else { mcp.json.quote(s) }
+        .Arr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(render(items[i]))
+            }
+            out.push("]")
+            out
+        }
+        _ => v.text()
+    }
+}
+
+/// No apostrophe and no control character in it.
+priv fn plain(s: str) -> bool {
+    for c in s.chars() { if c == '\'' || c < 0x20 || (c >= 0x7F && c < 0xA0) { return false } }
+    true
+}

@@ -1,0 +1,53 @@
+/// Colours as egui keeps them: 8 bits a channel, sRGB, already multiplied by their alpha.
+namespace gui
+
+@derive(Copy, Eq, Show, Hash)
+@repr(C)
+pub struct Color { pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub a: u8 = 0 }
+
+pub const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+
+/// An opaque colour.
+@inline
+pub fn rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
+
+/// `from_rgba_unmultiplied`: a colour and how opaque it is.
+@inline
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    if a == 0 { return CLEAR }
+    if a == 255 { return Color { r, g, b, a } }
+    let k = a.to_f32() / 255.0
+    Color { r: nearest(r.to_f32() * k), g: nearest(g.to_f32() * k), b: nearest(b.to_f32() * k), a }
+}
+
+/// `from_rgba_premultiplied`
+@inline
+pub fn premul(r: u8, g: u8, b: u8, a: u8) -> Color { Color { r, g, b, a } }
+
+/// Black, `a` opaque.
+@inline
+pub fn black(a: u8) -> Color { Color { r: 0, g: 0, b: 0, a } }
+
+@inline
+priv fn nearest(v: f32) -> u8 { (v + 0.5).to_u8() }
+
+/// `gamma_multiply`: the same colour, `k` times as opaque.
+@inline
+pub fn Color.faded(c: Color, k: f32) -> Color {
+    Color { r: nearest(c.r.to_f32() * k), g: nearest(c.g.to_f32() * k), b: nearest(c.b.to_f32() * k), a: nearest(c.a.to_f32() * k) }
+}
+
+/// A line's width and colour. Width 0 draws nothing.
+@derive(Copy, Eq, Show, Hash)
+pub struct Stroke { pub width: f32 = 0.0, pub color: Color = CLEAR }
+
+pub const NO_STROKE: Stroke = Stroke { width: 0.0, color: Color { r: 0, g: 0, b: 0, a: 0 } }
+@inline
+pub fn stroke(width: f32, color: Color) -> Stroke { Stroke { width, color } }
+pub fn Stroke.is_empty(s: Stroke) -> bool { s.width <= 0.0 || s.color == CLEAR }
+
+/// Where a shape's outline runs.
+@derive(Copy, Eq, Show)
+pub enum StrokeKind { Inside, Middle, Outside }

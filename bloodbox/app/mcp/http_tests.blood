@@ -1,0 +1,257 @@
+/// Port of the tests in src/mcp/http.rs.
+namespace mcp.http
+
+const IDLE: f64 = 5.0
+
+/// A connected pair: (server side, client side).
+priv fn pair() -> (Conn, os.Tcp) needs { os.Host } {
+    let d = mcp.must(os.Door.open(0).ok())
+    let c = mcp.must(os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), d.port, 0), 5.0))
+    let s = mcp.must(if d.accept() is .Guest(t, _) { .Some(t) } else { .None })
+    d.close()
+    (Conn.new(s), c)
+}
+
+priv fn read(raw: [u8]) -> Result<Request, Fail> needs { os.Host } {
+    let (s, c) = pair()
+    assert c.send(raw)
+    c.no_more()
+    let r = try s.read_request(IDLE)
+    s.close()
+    c.close()
+    r
+}
+
+priv fn good(raw: str) -> Request needs { os.Host } {
+    match move read(mcp.bytes(raw)) {
+        .Ok(r) => move r
+        .Err(f) => {
+            assert f == .Bad(0, "none")
+            Request {}
+        }
+    }
+}
+
+/// 200 for a request that is taken, 0 for a client that is gone.
+priv fn status(raw: str) -> u16 needs { os.Host } {
+    match read(mcp.bytes(raw)) {
+        .Ok(_) => 200
+        .Err(.Gone) => 0
+        .Err(.Bad(s, _)) => s
+    }
+}
+
+priv fn body_is(r: Request, text: str) -> bool { std.text.from_utf8_lossy(r.body) == text }
+
+test "reads requests" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let r = good("POST /mcp?a=b HTTP/1.1\r\nHost: 127.0.0.1:4527\r\nCONTENT-length: 5\r\nX: a:b \r\n\r\nhello")
+        assert r.method == "POST" && r.path == "/mcp" && body_is(r, "hello") && r.keep_alive
+        assert r.headers.get("host") == .Some("127.0.0.1:4527") && r.headers.get("x") == .Some("a:b") && r.headers.get("y") is .None
+        let r = good("POST http://127.0.0.1:4527/mcp HTTP/1.0\r\n\r\n")
+        assert r.path == "/mcp" && r.body.len() == 0 && !r.keep_alive
+        let r = good("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: Close\r\n\r\n5;x=y\r\nhello\r\n6\r\n world\r\n0\r\nT: 1\r\n\r\n")
+        assert body_is(r, "hello world") && !r.keep_alive
+    } }
+}
+
+/// Every way to split a request into packets gives the same request, and two on one connection stay apart.
+test "packets do not matter" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let all: str = "POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nPOST /b HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi"
+        for cut in 1..all.len() {
+            let (s, c) = pair()
+            assert c.send(mcp.bytes(all[0..cut]))
+            let t = mcp.must((std.sys.Thread.spawn((c, all[cut..].clone()), os.named("rest")) { move j =>
+                os.sleep_ms(1)
+                let _ = j.0.send(mcp.bytes(j.1))
+            }).ok())
+            let .Ok(r) = try s.read_request(IDLE) else { assert false; return }
+            assert r.path == "/mcp" && body_is(r, "abcde")
+            let .Ok(r) = try s.read_request(IDLE) else { assert false; return }
+            assert r.path == "/b" && body_is(r, "hi")
+            t.join()
+            c.close()
+            s.close()
+        }
+    } }
+}
+
+test "refuses bad requests" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert status("nonsense\r\n\r\n") == 400
+        assert status("GET / HTTP/2\r\n\r\n") == 505
+        assert status("POST / HTTP/1.1\r\nno colon\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nHost : x\r\n\r\n") == 400 // smuggling classic: space before the colon
+        assert status("POST / HTTP/1.1\r\nA: b\r\n folded\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx") == 400
+        assert status("POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\nx") == 400
+        assert status("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX") == 400
+        assert status("POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") == 413
+        assert status("GET / HTTP/1.1\r\nA: ${"x".repeat(40_000)}\r\n\r\n") == 431
+        // Cut off: the client is gone, there is nobody to answer.
+        assert status("") == 0
+        assert status("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab") == 0
+        assert status("POST / HTTP/1.1\r\nHos") == 0
+        // Sizes that would be too big for a number, and chunks that add up to too much.
+        assert status("POST / HTTP/1.1\r\nContent-Length: 999999999999\r\n\r\n") == 413
+        assert status("POST / HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n") == 400
+        assert status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\nab") == 0
+        assert status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1ffffffff\r\nab") == 400
+    } }
+}
+
+test "too much in chunks" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (s, c) = pair()
+        let t = mcp.must((std.sys.Thread.spawn(c, os.named("much")) { move c =>
+            let _ = c.send(mcp.bytes("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"))
+            let part: str = "10000\r\n${"x".repeat(65536)}\r\n"
+            for _ in 0..80u64 { if !c.send(mcp.bytes(part)) { break } }
+        }).ok())
+        assert (try s.read_request(IDLE)).err() == .Some(.Bad(413, "request too large"))
+        s.close()
+        t.join()
+        c.close()
+    } }
+}
+
+test "an idle connection times out" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (s, c) = pair()
+        let t = os.now()
+        assert (try s.read_request(0.06)).err() == .Some(.Gone)
+        assert t.elapsed() >= 0.05 && t.elapsed() < 2.0
+        s.close()
+        c.close()
+    } }
+}
+
+test "notices a hang up" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let (s, c) = pair()
+        assert !s.tcp.gone()
+        c.close()
+        let start = os.now()
+        while !s.tcp.gone() {
+            assert start.elapsed() < 2.0
+            os.sleep_ms(5)
+        }
+        s.close()
+    } }
+}
+
+/// The bridge's client reads what the server writes: plain replies, event streams, errors.
+test "client and server agree" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Ok(d) = os.Door.open(0) else { assert false; return }
+        let t = mcp.must((std.sys.Thread.spawn(d, os.named("serves")) { move d => serves_three(d) }).ok())
+        let (st, session, got) = asks(d.port)
+        assert st == 200 && session == .Some("abc") && got == ["{\"r\":\"é\"}"]
+        let (st, session, got) = asks(d.port)
+        assert st == 200 && session is .None && got == ["{\"n\":1}", "{\"n\":2}"]
+        let (st, session, got) = asks(d.port)
+        assert st == 202 && session is .None && got.is_empty()
+        assert t.join() == 3
+        d.close()
+    } }
+}
+
+/// How many requests went well.
+priv fn serves_three(d: os.Door) -> u64 needs { os.Host } {
+    let well: u64 = 0
+    for i in 0..3u64 {
+        let .Guest(tcp, _) = d.accept() else { return well }
+        let s = Conn.new(tcp)
+        let .Ok(r) = try s.read_request(IDLE) else { return well }
+        let right = body_is(r, "{\"q\":1}") && r.headers.get("a") == .Some("b") && !r.keep_alive
+        let sent = if i == 0 { (try reply(tcp, 200, "application/json", "Mcp-Session-Id: abc\r\n", "{\"r\":\"é\"}", false)).is_ok() } else if i == 1 {
+            let begun = (try start_events(tcp)).is_ok() && (try event(tcp, "{\"n\":1}")).is_ok() && (try still_here(tcp)).is_ok()
+            os.sleep_ms(20)
+            begun && (try event(tcp, "{\"n\":2}")).is_ok() && (try end_events(tcp)).is_ok()
+        } else { (try reply(tcp, 202, "", "", "", false)).is_ok() }
+        if right && sent { well += 1 }
+        s.close()
+    }
+    well
+}
+
+priv fn asks(port: u16) -> (u16, Option<str>, Vec<str>) needs { os.Host } {
+    let tcp = mcp.must(os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), port, 0), 5.0))
+    let c = Conn.new(tcp)
+    let got: Vec<str> = []
+    let r = try c.post("127.0.0.1", "A: b\r\n", "{\"q\":1}", IDLE) { m => got.push(m.clone()) }
+    c.close()
+    let (status, session) = mcp.must(r.ok())
+    (status, session, got)
+}
+
+/// Whatever arrives, in whatever pieces, is taken or refused: nothing ends the program.
+test "random and cut off requests never trap" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let d = mcp.json.Dice { seed: 20261226 }
+        let pieces: Vec<str> = [
+            "POST ", "GET ", "/mcp", "?", "#", " HTTP/1.1", " HTTP/1.0", " HTTP/2", "\r\n", "\r\n", "\r\n\r\n", "\n", "\r", "Host: 127.0.0.1", ":", " ", "\t"
+            "Content-Length: ", "Transfer-Encoding: chunked", "Transfer-Encoding: ", "Expect: 100-continue", "Connection: close", "5", "0", "ffffffff", "123456789012", "é", "\u{FEFF}", "a", ";x"
+        ]
+        let whole: str = "POST /mcp?x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nX: é\r\n\r\n3;a\r\nabc\r\n10\r\n0123456789abcdef\r\n0\r\nT: 1\r\n\r\n"
+        let taken: u64 = 0
+        for n in 0..1500u64 {
+            let raw: Vec<u8> = []
+            if n % 3 == 0 {
+                for _ in 0..d.below(14) { raw.push_bytes(mcp.bytes(pieces[d.below(pieces.len())])) }
+            } else if n % 3 == 1 {
+                // The whole one, cut off anywhere.
+                raw.push_bytes(mcp.bytes(whole)[0..d.below(whole.len() + 1)])
+            } else {
+                // The whole one with a few bytes changed.
+                raw.push_bytes(mcp.bytes(whole))
+                for _ in 0..1 + d.below(3) {
+                    let at = d.below(raw.len())
+                    raw[at] = (d.next() & 0xFF).to_u8()
+                }
+            }
+            if read(raw).is_ok() { taken += 1 }
+        }
+        // Some of it is even valid.
+        assert taken > 20 && taken < 1500
+        for _ in 0..20_000u64 {
+            let b: Vec<u8> = [(d.next() & 0xFF).to_u8() for _ in 0..d.below(12)]
+            let _ = chunk_size(b)
+            let text = std.text.from_utf8_lossy(b)
+            let _ = status_of(text)
+            let _ = try first_line(text)
+            let _ = try parse_headers(mcp.lines(text), 0, 400)
+        }
+    } }
+}
+
+/// The client doesn't trust its server either.
+test "random replies never trap" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let d = mcp.json.Dice { seed: 77 }
+        let whole: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: a\r\nTransfer-Encoding: chunked\r\n\r\n12\r\ndata: {\"n\":1}\n\ndat\r\n6\r\na: x\n\n\r\n0\r\n\r\n"
+        for n in 0..600u64 {
+            let raw: Vec<u8> = mcp.bytes(whole).to_vec()
+            if n % 2 == 0 { raw.truncate(d.below(raw.len() + 1)) } else {
+                for _ in 0..1 + d.below(3) {
+                    let at = d.below(raw.len())
+                    raw[at] = (d.next() & 0xFF).to_u8()
+                }
+            }
+            let (s, c) = pair()
+            assert c.send(raw)
+            c.no_more()
+            let messages: u64 = 0
+            let _ = try s.post("127.0.0.1", "", "{}", IDLE) { _m => messages += 1 }
+            assert messages <= 3
+            s.close()
+            c.close()
+        }
+    } }
+}

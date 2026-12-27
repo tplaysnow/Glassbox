@@ -1,0 +1,194 @@
+/// The first phase of a sweep: who is there. Port of `discover` in `src/net/scan.rs`.
+namespace net.scan
+
+/// Share of the progress bar for discovery (identification gets the rest).
+priv const DISCOVERY_SHARE: f32 = 0.6
+/// At most this many addresses waiting for an ARP answer at once.
+priv const KICK_WINDOW: u64 = 128
+/// An unanswered kick stops counting against the window after this many seconds.
+priv const IN_FLIGHT_FOR: f64 = 0.5
+/// Kicks per 25 ms tick.
+priv const KICKS_PER_TICK: u64 = 16
+/// Windows tries ARP 3 times, a second apart; after this an address is settled either way.
+priv const SETTLE_AFTER: f64 = 3.3
+priv const DISCOVERY_LIMIT: f64 = 25.0
+
+@derive(Copy, Eq)
+priv enum Host {
+    Waiting
+    /// Being re-confirmed by the resolver crew.
+    Resolving
+    Kicked(os.Instant)
+    Done
+}
+
+/// Discovery's share of the progress bar so far. An address counts fully once answered or given up on; one
+/// waiting on ARP earns credit as its time runs out, so the bar keeps moving through the quiet tail.
+priv fn discovery_progress(state: [Host], now: os.Instant) -> f32 {
+    let credit: f32 = 0.0
+    for s in state {
+        credit += match s {
+            .Waiting => 0.0
+            .Resolving => 0.5
+            .Kicked(at) => 0.2 + 0.8 * std.f32.min(now.since(at).to_f32() / SETTLE_AFTER.to_f32(), 1.0)
+            .Done => 1.0
+        }
+    }
+    DISCOVERY_SHARE * credit / std.num.max(state.len(), 1).to_f32()
+}
+
+/// Everyone who answered, sorted by address.
+priv struct Found { all: Vec<Answer> = [] }
+
+priv fn Found.place(f: Found, ip: std.sys.Ipv4Addr) -> (u64, bool) {
+    let i = f.all.view_of().partition_point() { a => a.ip.bits() < ip.bits() }
+    (i, i < f.all.len() && f.all[i].ip == ip)
+}
+
+priv fn Found.has(f: Found, ip: std.sys.Ipv4Addr) -> bool { f.place(ip).1 }
+
+/// True when `ip` is new.
+priv fn Found.add(mut f: Found, ip: std.sys.Ipv4Addr, mac: [u8; 6]) -> bool {
+    let (i, there) = f.place(ip)
+    if there { f.all[i].mac = mac } else { let _ = try f.all.insert(i, Answer { ip, mac }) }
+    !there
+}
+
+/// Where `ip` is in `hosts`: sorted, but for a gateway from elsewhere, which comes first.
+priv fn host_index(hosts: Vec<std.sys.Ipv4Addr>, ip: std.sys.Ipv4Addr) -> Option<u64> {
+    if hosts.is_empty() { return .None }
+    if hosts[0] == ip { return .Some(0) }
+    let i = 1 + hosts.view_of()[1..].partition_point() { h => h.bits() < ip.bits() }
+    if i < hosts.len() && hosts[i] == ip { .Some(i) } else { .None }
+}
+
+/// Confirms cached neighbors, then asks every other address, and streams who answers into the table.
+priv fn discover(r: Run) -> Found needs { os.Host } {
+    let t0 = os.now()
+    let found = Found {}
+    let to_resolve: Vec<std.sys.Ipv4Addr> = []
+    for n in net.probe.neighbor_table() {
+        if !is_other(r, n) { continue }
+        let .Some(mac) = n.mac else { continue }
+        match n.state {
+            .Reachable | .Permanent => { let _ = found.add(n.ip, mac) }
+            .Stale | .Delay | .Probe => to_resolve.push(n.ip)
+            _ => {}
+        }
+    }
+    // Devices from earlier scans: ask for them directly (answers in milliseconds when present).
+    let previous = r.sink.with() { mut tab => [d.ip for d in tab.devices if !d.is_self] }
+    for ip in previous {
+        if in_subnet(r, ip) && !found.has(ip) && !to_resolve.contains(ip) && !r.self_ips.contains(ip) { to_resolve.push(ip) }
+    }
+    admit(r, found.all, 0.0)
+
+    let state: Vec<Host> = Vec.with_capacity(r.t.hosts.len())
+    for ip in r.t.hosts {
+        state.push(if r.self_ips.contains(ip) || found.has(ip) { .Done } else if to_resolve.contains(ip) { .Resolving } else { .Waiting })
+    }
+    let order = kick_order(r.t, [a.ip for a in found.all], to_resolve, state)
+
+    let kick = udp_bound(r.t.local_ip)
+    if kick == 0 { r.sink.with() { mut tab => tab.error = .Some("Couldn't open a network socket for discovery.") } }
+    let event = os.Kernel.create_event(.None, 0, 0, .None)
+    let crew = start_crew(to_resolve, .Resolve(r.t.iface_index), 32, r.sink, r.cancel, event)
+
+    let (cursor, fresh): (u64, Vec<Answer>) = (0, [])
+    let (next_harvest, next_publish) = (os.now(), os.now().plus(0.15))
+    while !r.cancel.is_set() && t0.elapsed() <= DISCOVERY_LIMIT {
+        // Answers from the resolver crew.
+        let (replies, _done, over) = collect(crew)
+        for a in replies {
+            if host_index(r.t.hosts, a.ip) is .Some(i) { state[i] = .Done }
+            if a.mac is .Some(m) && found.add(a.ip, m) { fresh.push(Answer { ip: a.ip, mac: m }) }
+        }
+        if over { for s in mut state { if s == Host.Resolving { s = .Done } } }
+        if os.now() >= next_harvest {
+            next_harvest = os.now().plus(0.1)
+            harvest(r, mut state, mut found, mut fresh)
+        }
+        let now = os.now()
+        if kick == 0 {
+            for s in mut state { if s == Host.Waiting { s = .Done } }
+        } else { kick_next(r, kick, order, mut cursor, mut state, now) }
+        let all_done = over && all_settled(state)
+        if all_done || now >= next_publish {
+            next_publish = os.now().plus(0.15)
+            admit(r, fresh, discovery_progress(state, os.now()))
+            fresh.clear()
+        }
+        if all_done { break }
+        // Kicks are paced by the clock; the quiet tail only needs waking when something is due.
+        if cursor < order.len() { os.sleep_ms(25) } else { wait_until(event, earlier(next_harvest, next_publish)) }
+    }
+    if !fresh.is_empty() { admit(r, fresh, 0.0) }
+    // A cancelled crew may still set the event: then it has to stay.
+    if part_with(move crew) { let _ = os.Kernel.close(event) }
+    if kick != 0 { close_socket(kick) }
+    found
+}
+
+priv fn all_settled(state: Vec<Host>) -> bool {
+    for s in state { if s != Host.Done { return false } }
+    true
+}
+
+/// On the scanned interface and subnet, and not this PC.
+priv fn is_other(r: Run, n: net.probe.Neighbor) -> bool { n.if_index == r.t.iface_index && in_subnet(r, n.ip) && !r.self_ips.contains(n.ip) }
+
+/// The addresses still to ask: the /24s that already have devices (and this PC's) first, since DHCP pools are
+/// contiguous; then everything else in address order.
+priv fn kick_order(t: ScanTarget, seen: Vec<std.sys.Ipv4Addr>, to_resolve: Vec<std.sys.Ipv4Addr>, state: Vec<Host>) -> Vec<u64> {
+    let hot: Vec<u32> = [t.local_ip.bits() >> 8]
+    if t.gateway is .Some(g) { hot.push(g.bits() >> 8) }
+    for ip in seen { if !hot.contains(ip.bits() >> 8) { hot.push(ip.bits() >> 8) } }
+    for ip in to_resolve { if !hot.contains(ip.bits() >> 8) { hot.push(ip.bits() >> 8) } }
+    let order: Vec<u64> = Vec.with_capacity(state.len())
+    for first in [true, false] {
+        for i in 0..state.len() { if state[i] == Host.Waiting && hot.contains(t.hosts[i].bits() >> 8) == first { order.push(i) } }
+    }
+    // The hosts are in order already, but for a gateway from elsewhere.
+    tidy(mut order) { a, b =>
+        let (x, y) = (t.hosts[a].bits(), t.hosts[b].bits())
+        let (hot_x, hot_y) = (hot.contains(x >> 8), hot.contains(y >> 8))
+        if hot_x == hot_y { x <= y } else { hot_x }
+    }
+    order
+}
+
+/// Reads who answered from the neighbor table, and gives up on those who had their time.
+priv fn harvest(r: Run, mut state: Vec<Host>, mut found: Found, mut fresh: Vec<Answer>) needs { os.Host } {
+    let table = net.probe.neighbor_table()
+    let now = os.now()
+    for n in table {
+        if !is_other(r, n) { continue }
+        let slot = host_index(r.t.hosts, n.ip)
+        if n.state is .Reachable | .Permanent && n.mac is .Some(m) {
+            if found.add(n.ip, m) { fresh.push(Answer { ip: n.ip, mac: m }) }
+            if slot is .Some(i) && state[i] != Host.Resolving { state[i] = .Done }
+        } else if n.state is .Unreachable && slot is .Some(i) && state[i] is .Kicked(at) && now.since(at) >= 0.3 {
+            // Ignore the "unreachable" left over from an earlier scan until our kick had time to
+            // turn it back into an ARP attempt.
+            state[i] = .Done
+        }
+    }
+    for s in mut state { if s is .Kicked(at) && now.since(at) >= SETTLE_AFTER { s = .Done } }
+}
+
+/// Kick the next addresses, keeping at most KICK_WINDOW unanswered ones in flight: one byte to the discard port,
+/// which makes Windows ask for the address.
+priv fn kick_next(r: Run, socket: u64, order: Vec<u64>, mut cursor: u64, mut state: Vec<Host>, now: os.Instant) needs { os.Host } {
+    if cursor == order.len() { return }
+    let in_flight: u64 = 0
+    for s in state { if s is .Kicked(at) && now.since(at) < IN_FLIGHT_FOR { in_flight += 1 } }
+    let budget = std.num.min(KICK_WINDOW.saturating_sub(in_flight), KICKS_PER_TICK)
+    while budget > 0 && cursor < order.len() {
+        let i = order[cursor]
+        cursor += 1
+        if state[i] != Host.Waiting { continue }
+        let _ = send_to(socket, [0], r.t.hosts[i], 9)
+        state[i] = .Kicked(now)
+        budget -= 1
+    }
+}

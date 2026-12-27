@@ -1,0 +1,39 @@
+/// AI apps on the PC of `app.lab`: made-up ones in every state. In `mcp.connect`'s namespace, to look into the connector.
+namespace mcp.connect
+
+/// The demo's list. Setting an app up takes a second there, too, but on the lab's clock and without a thread.
+pub struct LabApps {
+    pub list: Connector
+    /// When each waiting job is done, in the order of `State.jobs`.
+    priv due: Vec<os.Instant> = []
+    priv last: os.Instant
+}
+
+/// Call it under the lab's clock.
+pub fn LabApps.new() -> LabApps needs { os.Host } {
+    let list = made(os.Waker.none(), .None, demo(), true)
+    // It looks as if its worker was at work, so nobody starts one.
+    with(list) { mut s => s.busy = true }
+    LabApps { list, last: os.now() }
+}
+
+/// Before a frame: ends what has taken long enough. True if that changed something.
+pub fn LabApps.before_frame(mut l: LabApps) -> bool needs { os.Host } {
+    let any = false
+    while l.due.len() > 0 && l.due[0] <= os.now() {
+        l.due.drop_front(1)
+        let job: Option<Job> = with(l.list) { mut s => try s.jobs.remove(0) }
+        if job is .Some(j) { pretend(l.list, j) }
+        any = true
+    }
+    any
+}
+
+/// After a frame: what was clicked in it takes a second from now, or from the end of the job before it.
+pub fn LabApps.after_frame(mut l: LabApps) needs { os.Host } {
+    let jobs = with(l.list) { mut s => s.jobs.len() }
+    while l.due.len() < jobs {
+        l.last = std.num.max(l.last, os.now()).plus(1.0)
+        l.due.push(l.last)
+    }
+}

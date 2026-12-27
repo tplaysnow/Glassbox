@@ -1,0 +1,458 @@
+/// The window: what winit, glutin, egui-winit and eframe do around the app's frames.
+///
+/// ```blood
+/// let .Some(w) = gui.Window.open(gui.WindowOptions { title: brand.NAME }) else { return 1 }
+/// let input = gui.Input {}
+/// while w.next(mut input) { let out = gui.Output {}; let f = app.frame(input, mut out); w.present(f, mut out) }
+/// ```
+///
+/// Two threads share the work. The window belongs to a thread of its own, which only listens to Windows and takes
+/// notes (`platform\proc.blood`). Frames are made and drawn on the thread that called `open`. That way the picture
+/// keeps moving while Windows runs its own loop to move or size the window, and the program can be written as a
+/// plain loop. While the size changes, the window's thread waits for the frame of the new size, so nothing stretches.
+namespace gui
+
+pub struct WindowOptions {
+    pub title: str = ""
+    /// The inside, in points.
+    pub size: Vec2 = Vec2 { x: 1200.0, y: 780.0 }
+    pub min_size: Vec2 = Vec2 { x: 780.0, y: 520.0 }
+    /// Top left, in points. `centered` wins.
+    pub position: Option<Pos2> = .None
+    pub centered: bool = false
+    /// False keeps the window hidden for good.
+    pub visible: bool = true
+    /// False shows the window without taking the keyboard from the program in front.
+    pub active: bool = true
+    /// 64 by 64 RGBA pixels, not premultiplied. `.None` is the program's own icon.
+    pub icon: Option<Vec<u8>> = .None
+}
+
+pub struct Window {
+    priv inbox: platform.Inbox
+    priv handle: u64
+    priv painter: Option<platform.Painter> = .None
+    priv pictures: Vec<platform.Picture> = []
+    priv timer: u64
+    priv born: os.Instant
+    /// When the next frame is needed even if nothing happens.
+    priv due: Option<os.Instant> = .Some(os.Instant { ns: 0 })
+    priv last: os.Instant
+    priv records: Vec<platform.Record> = []
+    /// Text from an input method that isn't complete yet.
+    priv composing: Vec<u16> = []
+    priv shots: Vec<Screenshot> = []
+    priv w: u32 = 0
+    priv h: u32 = 0
+    priv ppp: f32 = 1.0
+    priv visible: bool
+    priv shown: bool = false
+    priv closing: bool = false
+    priv closed: bool = false
+    priv failed: bool = false
+    priv cursor: Option<Cursor> = .None
+    priv ime: Option<Rect> = .None
+    priv ime_known: bool = false
+    /// Lab runs: seconds a frame lasts, and which frame is next.
+    priv step: f64 = 0.0
+    priv frame: u64 = 0
+}
+
+/// What the window's thread needs to make the window. All its texts are here, and the screen: a thread that never allocates
+/// anything small costs 1 MB less, and all this one does later is to pass on messages.
+priv struct FramePlan { inbox: platform.Inbox, options: WindowOptions, class: Vec<u16>, title: Vec<u16>, screen: Vec2, ready: os.Signal }
+
+/// A window that is being made.
+pub struct Opening { priv inbox: platform.Inbox, priv born: os.Instant, priv ready: os.Signal, priv icon: Option<Vec<u8>>, priv visible: bool }
+
+/// Opens the window, still hidden: it appears with its first frame. `.None` if Windows won't make one.
+pub fn Window.open(move o: WindowOptions) -> Option<Window> needs { os.Host } {
+    let .Some(w) = Window.begin(move o) else { return .None }
+    w.finish()
+}
+
+/// Has a thread make the window. Meanwhile the program can start everything that only needs the `waker`; then it calls `finish`.
+pub fn Window.begin(move o: WindowOptions) -> Option<Opening> needs { os.Host } {
+    let born = os.now()
+    // Every screen has its own scale and we draw for it: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, or without V2.
+    if os.User.set_dpi_awareness(-4) == 0 { let _ = os.User.set_dpi_awareness(-3) }
+    let w = Opening { inbox: platform.Inbox.new(), born, ready: os.Signal.new(), icon: std.mem.take(mut o.icon), visible: o.visible }
+    let plan = FramePlan { inbox: w.inbox, class: os.wide(CLASS), title: os.wide(o.title), screen: primary_screen(), options: move o, ready: w.ready }
+    if !os.launched(std.sys.Thread.spawn(move plan, os.named("window")) { move p => window_thread(move p) }) { return .None }
+    .Some(move w)
+}
+
+pub fn Opening.waker(w: Opening) -> os.Waker { waker_of(w.inbox) }
+
+/// Loads the graphics driver and waits for the window.
+pub fn Opening.finish(move w: Opening) -> Option<Window> needs { os.Host } {
+    platform.load_driver()
+    w.ready.wait_forever()
+    let hwnd = w.inbox.get(platform.HWND)
+    if hwnd == 0 { return .None }
+    // Nobody waits for the icons, and their thread ends.
+    let _ = os.launched(std.sys.Thread.spawn((hwnd, std.mem.take(mut w.icon)), os.small("icon")) { move j => set_icons(j.0, j.1) })
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803), or an ordinary timer
+    let timer = os.User.create_timer(.None, .None, 2, 0x1F_0003)
+    if timer == 0 { timer = os.User.create_timer(.None, .None, 0, 0x1F_0003) }
+    .Some(Window { inbox: w.inbox, handle: hwnd, timer, born: w.born, last: w.born, visible: w.visible })
+}
+
+/// `picture`: `WindowOptions.icon`.
+priv fn set_icons(hwnd: u64, picture: Option<Vec<u8>>) needs { os.Host } {
+    let icon = if picture is .Some(i) { [b for b in i] } else { platform.render_icon(64) }
+    // ICON_BIG for the taskbar, then ICON_SMALL
+    for k in [(1u64, 11i32), (0, 49)] { let _ = os.User.send_message(hwnd, 0x80, k.0, platform.make_icon(icon, k.1).to_i64()) }
+}
+
+priv fn waker_of(b: platform.Inbox) -> os.Waker { os.Waker { at: b.at + 8 * platform.HWND } }
+
+/// winit's name for its window class.
+priv const CLASS: str = "Window Class"
+// WS_CAPTION, _SYSMENU, _SIZEBOX, _MINIMIZEBOX, _MAXIMIZEBOX, _CLIPSIBLINGS, _CLIPCHILDREN: Windows only snaps,
+// animates and minimizes windows that have these. WM_NCCALCSIZE takes the frame away again.
+priv const STYLE: u32 = 0x06CF_0000
+// WS_EX_APPWINDOW, _WINDOWEDGE, _ACCEPTFILES
+priv const EX_STYLE: u32 = 0x4_0110
+
+priv fn window_thread(move p: FramePlan) needs { os.Host } {
+    let hwnd = create(p.inbox, p)
+    p.inbox.put(platform.HWND, hwnd)
+    p.ready.set()
+    if hwnd == 0 { return }
+    let m = os.Message {}
+    while os.User.get_message(mut m, 0, 0, 0) > 0 {
+        let _ = os.User.translate_message(m)
+        let _ = os.User.dispatch_message(m)
+    }
+}
+
+/// The primary screen's size in points, or zero.
+priv fn primary_screen() -> Vec2 needs { os.Host } {
+    // MONITOR_DEFAULTTOPRIMARY
+    let monitor = os.User.monitor_from_point(0, 1)
+    let info = os.MonitorInfo {}
+    if os.User.monitor_info(monitor, mut info) == 0 { return Vec2 {} }
+    let scale = (dpi_of(monitor).to_f64() / 96.0)
+    vec2(((info.monitor.right - info.monitor.left).to_f64() / scale).to_f32(), ((info.monitor.bottom - info.monitor.top).to_f64() / scale).to_f32())
+}
+
+/// `GetDpiForMonitor`, from a library Windows 8.1 brought.
+priv fn dpi_of(monitor: u64) -> u32 needs { os.Host } {
+    let shcore = os.Kernel.load_library(os.wide("shcore.dll"), 0, 0x800)
+    let at = os.addr(os.Kernel.proc_address(shcore, c"GetDpiForMonitor"))
+    if shcore == 0 || at == 0 { return os.User.dpi_for_system() }
+    let out = os.alloc(8)
+    defer { os.free(out) }
+    if os.Call.c4(at, monitor, 0, out, out + 4).to_i32() == 0 { os.load_u32(out) } else { os.User.dpi_for_system() }
+}
+
+/// The largest width and height of any screen, in pixels.
+priv fn biggest_screen() -> (u32, u32) needs { os.Host } {
+    let at = os.alloc(8)
+    defer { os.free(at) }
+    let _ = os.User.enum_monitors(0, .None, os.User.monitor_proc(), at.to_i64())
+    (os.load_u32(at), os.load_u32(at + 4))
+}
+
+priv fn pixels(points: f32, ppp: f32) -> i32 { std.f32.round(ppp * points).to_i32() }
+
+/// Where a window of `size` goes so that it is in the middle of `screen` (all in points).
+pub fn centered_at(screen: Vec2, size: Vec2) -> Option<Pos2> {
+    if screen.x > 0.0 && screen.y > 0.0 { .Some(pos2((screen.x - size.x) / 2.0, (screen.y - size.y) / 2.0)) } else { .None }
+}
+
+priv fn create(b: platform.Inbox, p: FramePlan) -> u64 needs { os.Host } {
+    let o = p.options
+    let instance = os.Kernel.module_handle(.None)
+    let name = os.alloc(p.class.len() * 2)
+    let _ = os.Kernel.copy_in_wide(os.ptr(name), p.class, std.ffi.CSize.from_u64(p.class.len() * 2))
+    // CS_HREDRAW | CS_VREDRAW. (A second window finds the class already there.)
+    let _ = os.User.register_class(os.WindowClass { style: 3, wnd_proc: os.User.window_proc(), instance, class_name: name })
+    os.free(name)
+    b.put(platform.CURSOR, load_cursor(.Default))
+    b.set(platform.ACTIVATES, o.active)
+    let unset = -2_147_483_648i32
+    let hwnd = os.User.create_window(EX_STYLE, p.class, p.title, STYLE, unset, unset, unset, unset, 0, 0, instance, b.at)
+    if hwnd == 0 { return 0 }
+
+    // The window is see-through where a frame is: "blur" everything behind an empty region.
+    let empty = os.Gdi.create_rect_region(0, 0, -1, -1)
+    let _ = os.Dwm.blur_behind(hwnd, os.BlurBehind { flags: 3, enable: 1, rgn: empty })
+    let _ = os.Gdi.delete_object(empty)
+    // SM_DIGITIZER has NID_READY: a touch screen. TWF_WANTPALM: no waiting to tell a finger from a palm.
+    if os.User.system_metric(94) & 0x80 != 0 { let _ = os.User.register_touch(hwnd, 2) }
+
+    let dpi = os.User.dpi_for_window(hwnd)
+    b.put(platform.DPI, dpi.to_u64())
+    let ppp = b.ppp()
+    let (most_w, most_h) = biggest_screen()
+    let size = if most_w > 0 && most_h > 0 { vec2(std.f32.min(o.size.x, most_w.to_f32() / ppp), std.f32.min(o.size.y, most_h.to_f32() / ppp)) } else { o.size }
+    b.put(platform.MIN_WIDTH, pixels(o.min_size.x, ppp).to_u64())
+    b.put(platform.MIN_HEIGHT, pixels(o.min_size.y, ppp).to_u64())
+    let place = if o.centered { centered_at(p.screen, size) } else { o.position }
+    let (x, y, stay) = if place is .Some(at) { (pixels(at.x, ppp), pixels(at.y, ppp), 0u32) } else { (0i32, 0i32, os.SWP_NOMOVE) }
+    let w = std.num.max(pixels(size.x, ppp), pixels(o.min_size.x, ppp))
+    let h = std.num.max(pixels(size.y, ppp), pixels(o.min_size.y, ppp))
+    let _ = os.User.set_window_pos(hwnd, 0, x, y, w, h, os.SWP_NOZORDER | os.SWP_NOACTIVATE | os.SWP_FRAMECHANGED | stay)
+    // A move to a screen with another scale has changed the size on the way.
+    if b.get(platform.DPI) != dpi.to_u64() {
+        let k = b.ppp()
+        b.put(platform.MIN_WIDTH, pixels(o.min_size.x, k).to_u64())
+        b.put(platform.MIN_HEIGHT, pixels(o.min_size.y, k).to_u64())
+    }
+    hwnd
+}
+
+/// The window's `HWND`.
+pub fn Window.hwnd(w: Window) -> u64 { w.handle }
+/// For the threads that have something new to show.
+pub fn Window.waker(w: Window) -> os.Waker { waker_of(w.inbox) }
+/// The window closed because this PC's graphics can't draw it.
+pub fn Window.has_failed(w: Window) -> bool { w.failed }
+
+/// Makes the OpenGL context. False if it is no use.
+priv fn Window.has_painter(mut w: Window) -> bool needs { os.Host } {
+    if w.painter is .Some(_) { return true }
+    if w.failed { return false }
+    w.painter = platform.make_painter(w.handle, CLASS)
+    if w.painter is .Some(p) { p.wait_for_screen(w.step == 0.0); return true }
+    w.failed = true
+    false
+}
+
+/// The largest texture the graphics card takes, in pixels a side: egui sizes its font atlas by it. Waits for the
+/// driver, so ask late.
+pub fn Window.max_texture_side(mut w: Window) -> u32 needs { os.Host } {
+    if w.has_painter() && w.painter is .Some(p) { p.max_side } else { 2048 }
+}
+
+/// For lab runs: from now on frame `n` happens at `n * step` seconds, frames follow each other without waiting for
+/// the screen, and what the user does is ignored.
+pub fn Window.use_fixed_clock(mut w: Window, step: f64) needs { os.Host } {
+    w.step = step
+    w.frame = 0
+    if w.painter is .Some(p) { p.wait_for_screen(step == 0.0) }
+}
+
+/// For lab runs: as if Windows had scaled the screen to `scale` times 96 dots per inch. The window keeps its pixels.
+pub fn Window.pretend_scale(w: Window, scale: f32) needs { os.Host } { w.inbox.put(platform.DPI, std.f32.round(scale * 96.0).to_u64()) }
+
+/// Waits until a frame is due: something happened, somebody woke the window, or the time the last frame asked for
+/// has come. Then describes the window and what happened. False when the window has closed.
+pub fn Window.next(mut w: Window, mut input: Input) -> bool needs { os.Host } {
+    if w.closed { return false }
+    let b = w.inbox
+    w.records.clear()
+    let asked = false
+    loop {
+        if w.closing || w.failed || b.is(platform.CLOSING) { w.shut(); return false }
+        if b.take(mut w.records) { asked = true }
+        if w.step > 0.0 { w.records.clear(); break }
+        let now = os.now()
+        // Minimized, no swap slows down a program that always wants the next frame.
+        let rest = if b.is(platform.MINIMIZED) { 0.010 - now.since(w.last) } else { 0.0 }
+        if rest > 0.0 { w.sleep(.Some(rest), false); continue }
+        if asked { break }
+        let left: Option<f64> = if w.due is .Some(t) { .Some(t.since(now)) } else { .None }
+        if left is .Some(s) && s <= 0.0 { break }
+        w.sleep(left, true)
+    }
+    w.last = os.now()
+    w.w = b.get(platform.WIDTH).to_u32()
+    w.h = b.get(platform.HEIGHT).to_u32()
+    w.ppp = b.scale()
+    input.ppp = w.ppp
+    input.screen = rect_at(Pos2 {}, w.w.to_f32() / w.ppp, w.h.to_f32() / w.ppp)
+    input.time = if w.step > 0.0 { w.frame.to_f64() * w.step } else { w.last.since(w.born) }
+    input.focused = w.step > 0.0 || b.is(platform.FOCUSED)
+    input.minimized = b.is(platform.MINIMIZED)
+    input.maximized = b.is(platform.MAXIMIZED)
+    input.woken = b.take_woken() && w.step == 0.0
+    input.mods = platform.mods_of(b.get(platform.MODS).to_u32())
+    input.events.clear()
+    for i in 0..w.records.len() { w.translate(w.records[i], mut input.events) }
+    w.frame += 1
+    true
+}
+
+/// Sleeps until something wakes the window (if `listen`) or `secs` have passed.
+priv fn Window.sleep(w: Window, secs: Option<f64>, listen: bool) needs { os.Host } {
+    let timed = secs is .Some(_)
+    if secs is .Some(s) {
+        // Negative: from now on, in 100 ns.
+        let due = -std.num.max((s * 1.0e7).to_i64(), 1)
+        let _ = os.User.set_timer(w.timer, mut due, 0, .None, .None, 0)
+    }
+    let wake = w.inbox.get(platform.WAKE)
+    let (n, handles): (u32, [u64; 2]) = if !listen { (1, [w.timer, 0]) } else if timed { (2, [wake, w.timer]) } else { (1, [wake, 0]) }
+    loop {
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE: COM may have made an invisible window on this thread, and messages to it
+        // must not go unanswered.
+        if os.User.wait_messages(n, handles, os.WAIT_FOREVER, 0x4FF, 4) != n { return }
+        let m = os.Message {}
+        while os.User.peek_message(mut m, 0, 0, 0, 1) != 0 { let _ = os.User.translate_message(m); let _ = os.User.dispatch_message(m) }
+    }
+}
+
+priv fn Window.translate(mut w: Window, r: platform.Record, mut out: Vec<Event>) needs { os.Host } {
+    match r.kind {
+        .Moved => out.push(.PointerMoved(pos2(r.x, r.y)))
+        .Pressed => out.push(press_event(r, true))
+        .Released => out.push(press_event(r, false))
+        .Gone => out.push(.PointerGone)
+        .Wheel => out.push(.Wheel { unit: .Line, delta: vec2(r.x, r.y), mods: platform.mods_of(r.mods) })
+        .KeyDown => if platform.key_events(r, mut out) && platform.clipboard_text() is .Some(s) { out.push(.Paste(s)) }
+        .KeyUp => { let _ = platform.key_events(r, mut out) }
+        .Text => if platform.typed(r) is .Some(s) { out.push(.Text(s)) }
+        .Focused => out.push(.Focus(true))
+        .Unfocused => out.push(.Focus(false))
+        .ImeOn => out.push(.Ime(.Enabled))
+        .ImeOff => out.push(.Ime(.Disabled))
+        .ImePart => for i in 0..r.units.to_u64() { w.composing.push(r.text[i]) }
+        .ImePreedit => out.push(.Ime(.Preedit(w.take_composing())))
+        .ImeCommit => out.push(.Ime(.Commit(w.take_composing())))
+    }
+}
+
+/// The text of the `ImePart`s so far.
+priv fn Window.take_composing(mut w: Window) -> str {
+    let units: Vec<u16> = std.mem.take(mut w.composing)
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn press_event(r: platform.Record, pressed: bool) -> Event {
+    let button: Button = match r.code {
+        0 => .Primary
+        1 => .Secondary
+        2 => .Middle
+        3 => .Extra1
+        _ => .Extra2
+    }
+    .PointerButton { pos: pos2(r.x, r.y), button, pressed, mods: platform.mods_of(r.mods) }
+}
+
+/// Draws `frame`, shows it, and does what `out` asks for. Pictures are there right after (`take_screenshots`).
+pub fn Window.present(mut w: Window, frame: Frame, mut out: Output) needs { os.Host } {
+    let asked_at = os.now()
+    w.due = if out.repaint_after <= 0.0 { .Some(os.Instant { ns: 0 }) } else if out.repaint_after < 1.0e9 { .Some(asked_at.plus(out.repaint_after)) } else { .None }
+    if out.copied is .Some(s) { let _ = platform.set_clipboard_text(s) }
+    out.copied = .None
+    w.show_cursor(out.cursor)
+    if !w.has_painter() { return }
+    let .Some(p) = w.painter else { return }
+    p.upload(mut w.pictures, out.textures)
+    out.textures.clear()
+
+    // Minimized there is nothing to see: no drawing, and no swap either.
+    let b = w.inbox
+    if w.w > 0 && w.h > 0 && !(w.shown && b.is(platform.MINIMIZED)) {
+        let (pw, ph) = (w.w.to_i32(), w.h.to_i32())
+        p.draw(w.pictures, frame, pw, ph, w.ppp)
+        for tag in out.screenshots { w.shots.push(Screenshot { tag, w: w.w, h: w.h, rgba: platform.read_back(pw, ph) }) }
+        // The first frame is ready: now the window may appear, with something in it.
+        if !w.shown {
+            w.shown = true
+            b.put(platform.DRAWN_W, w.w.to_u64())
+            b.put(platform.DRAWN_H, w.h.to_u64())
+            if w.visible { let _ = os.User.send_message(w.handle, platform.DO, platform.DO_SHOW, 0) }
+        }
+        let _ = os.Gdi.swap_buffers(p.dc)
+        b.put(platform.DRAWN_W, w.w.to_u64())
+        b.put(platform.DRAWN_H, w.h.to_u64())
+        if b.is(platform.AWAITED) { let _ = os.Kernel.set_event(b.get(platform.DRAWN)) }
+    }
+    out.screenshots.clear()
+    for c in out.commands { w.obey(c) }
+    out.commands.clear()
+}
+
+/// The pictures that the frames since the last call were asked for, oldest first.
+pub fn Window.take_screenshots(mut w: Window) -> Vec<Screenshot> {
+    let out: Vec<Screenshot> = []
+    std.mem.swap(mut out, mut w.shots)
+    out
+}
+
+/// Tells an input method (Chinese, Japanese, Korean) where the text cursor is, in points, or that nothing is being
+/// typed. Until the first call it may always compose, at the top left.
+pub fn Window.set_ime(mut w: Window, cursor: Option<Rect>) needs { os.Host } {
+    if w.ime_known && w.ime == cursor { return }
+    if !w.ime_known || (w.ime is .Some(_)) != (cursor is .Some(_)) { w.order(platform.DO_IME, if cursor is .Some(_) { 1 } else { 0 }) }
+    w.ime = cursor
+    w.ime_known = true
+    if cursor is .Some(r) {
+        let edges = [r.min.x, r.min.y, r.width(), r.height()]
+        for i in 0..4u64 { w.inbox.put(platform.IME_AREA + i, (edges[i] * w.ppp).to_i32().to_u64()) }
+        w.order(platform.DO_IME_PLACE, 0)
+    }
+}
+
+/// Draws everything `zoom` times as big from the next frame on (egui's zoom factor: Ctrl with +, - and 0). The
+/// window keeps its size, so `Input.screen` gets smaller.
+pub fn Window.set_zoom(w: Window, zoom: f32) needs { os.Host } { w.inbox.put(platform.ZOOM, std.f32.to_bits(zoom).to_u64()) }
+
+/// Makes the taskbar button glow until the user comes to the window. Nothing happens if they are there.
+pub fn flash_window(hwnd: u64) needs { os.Host } {
+    if os.User.foreground() == hwnd { return }
+    // FLASHW_TRAY | FLASHW_TIMERNOFG
+    let _ = os.User.flash(os.FlashInfo { hwnd, flags: 2 | 12 })
+}
+
+/// Asks the window's thread to do something, without waiting for it.
+priv fn Window.order(w: Window, what: u64, arg: u64) needs { os.Host } { let _ = os.User.post_message(w.handle, platform.DO, what, arg.to_i64()) }
+
+priv fn load_cursor(c: Cursor) -> u64 needs { os.Host } {
+    let id: u64 = match c {
+        // Windows has no cursor for copying: winit shows the arrow too.
+        .Default | .Copy => 32512
+        .Text => 32513
+        .ResizeNwSe => 32642
+        .ResizeNeSw => 32643
+        .ResizeHorizontal => 32644
+        .ResizeVertical => 32645
+        .NotAllowed => 32648
+        .PointingHand => 32649
+    }
+    os.User.load_cursor(0, id)
+}
+
+priv fn Window.show_cursor(mut w: Window, c: Cursor) needs { os.Host } {
+    if w.cursor == .Some(c) { return }
+    // Once the pointer comes back, the cursor must be set again.
+    if !w.inbox.is(platform.POINTING) { w.cursor = .None; return }
+    w.cursor = .Some(c)
+    w.order(platform.DO_CURSOR, load_cursor(c))
+}
+
+priv fn Window.obey(mut w: Window, c: WindowCommand) needs { os.Host } {
+    match c {
+        .Close => w.closing = true
+        .Minimize => w.order(platform.DO_MINIMIZE, 0)
+        .Maximize(on) => if on != w.inbox.is(platform.MAXIMIZED) { w.order(if on { platform.DO_MAXIMIZE } else { platform.DO_RESTORE }, 0) }
+        .StartDrag => if w.inbox.is(platform.FOCUSED) { w.order(platform.DO_DRAG, 2) }
+        .StartResize(e) => w.order(platform.DO_DRAG, match e {
+            .West => 10
+            .East => 11
+            .North => 12
+            .NorthWest => 13
+            .NorthEast => 14
+            .South => 15
+            .SouthWest => 16
+            .SouthEast => 17
+        })
+        .RequestAttention => flash_window(w.handle)
+    }
+}
+
+/// Takes the window down.
+priv fn Window.shut(mut w: Window) needs { os.Host } {
+    w.closed = true
+    w.inbox.put(platform.CLOSING, 1)
+    if w.painter is .Some(p) {
+        let _ = os.Gl.make_current(0, 0)
+        let _ = os.Gl.delete_context(p.context)
+        let _ = os.User.release_dc(w.handle, p.dc)
+    }
+    let _ = os.User.send_message(w.handle, platform.DO, platform.DO_DESTROY, 0)
+}

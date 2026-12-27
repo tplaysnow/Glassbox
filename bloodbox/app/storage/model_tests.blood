@@ -1,0 +1,19 @@
+namespace storage
+
+test "paths, names and totals" {
+    let t = SpaceTree { root_path: "C:\\", nodes: [
+        Node { name: "C:\\", kind: .Dir, children: [1] }
+        Node { name: "Users", kind: .Dir, parent: 0, children: [2] }
+        Node { name: "a.mp4", kind: .File, parent: 1, size: 7 }
+    ] }
+    assert t.path(2) == "C:\\Users\\a.mp4" && t.path(0) == "C:\\" && t.ancestry(2) == [0, 1, 2]
+    assert t.node(9) is .None && t.path(NO_NODE) == "C:\\"
+    let v = Volume { letter: .Some('C'), root: "C:\\", is_system: true, total: 100, free: 25 }
+    assert v.short_name() == "C:" && v.display_name() == "Windows (C:)" && v.used() == 75 && v.fill() == 0.75
+    assert Volume { label: "Backup", root: "X" }.display_name() == "Backup" && Volume { root: "M:\\mnt\\" }.short_name() == "M:\\mnt\\"
+    assert Disk { bus: .Nvme, media: .Ssd }.kind_label() == "NVMe SSD"
+    let items: Vec<CleanItem> = [CleanItem { id: "a", action: .DeleteOld, safety: .Safe, size: .Some(5) }, CleanItem { id: "b", action: .Open, safety: .Review, size: .Some(9) }, CleanItem { id: "c", action: .Recycle, safety: .Safe }]
+    assert CleanupState { items }.reclaimable() == 5
+}
+
+test "a byte that is no letter gives no text" { assert letter_text('C') == "C" && letter_text(200) == "" && letter_text(255) == "" }

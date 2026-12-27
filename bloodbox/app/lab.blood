@@ -1,0 +1,287 @@
+/// `app.lab`: the app with a clock of its own and a made-up PC, for comparing it with the Rust reference frame by frame
+/// (PORTING.md, "The lab protocol"; `src/lab/mod.rs` of the reference is the same in Rust). It reads and changes
+/// nothing on this PC.
+namespace app.lab
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { os.Host } {
+        let .Some(dir) = os.env("GLASSBOX_LAB") else { return 2 }
+        let world = demo.World.new(os.env("GLASSBOX_LAB_DATA") ?? "")
+        let .Some(w) = open_window() else { return 1 }
+        provide { demo.LabClock } {
+            provide {
+                demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world)
+                demo.GpuLabDesk(world, (os.env("GLASSBOX_GPU_SCENARIO") ?? "").trim().lower(), os.env("GLASSBOX_GPU_PIDS") is .Some(_))
+            } { frames(mut w, world, LabRun.from_env(dir)) }
+        }
+        0
+    } }
+}
+
+priv enum LabStep {
+    Hover(gui.Pos2)
+    Click(gui.Pos2)
+    Down(gui.Pos2)
+    Up(gui.Pos2)
+    Wheel(gui.Pos2, f32, gui.Mods)
+    Key(gui.Key, gui.Mods)
+    Text(str)
+    Ime(gui.Ime)
+    SecondClick(gui.Pos2)
+}
+
+/// GLASSBOX_POINTER, on the lab's clock and with more kinds of steps than the app's own reader knows. What can't be
+/// read is dropped.
+pub struct LabScript {
+    priv times: Vec<f32> = []
+    priv steps: Vec<LabStep> = []
+    priv next: u64 = 0
+    /// What ends a click or a key press, at the start of the next frame.
+    priv after: Option<gui.Event> = .None
+}
+
+/// egui's names of the keys that the app knows.
+priv fn key_named(name: str) -> Option<gui.Key> {
+    let known: Option<gui.Key> = match name {
+        "Enter" | "Return" => .Some(.Enter)
+        "Escape" | "Esc" => .Some(.Escape)
+        "Tab" => .Some(.Tab)
+        "Space" | " " => .Some(.Space)
+        "Backspace" => .Some(.Backspace)
+        "Delete" => .Some(.Delete)
+        "Insert" => .Some(.Insert)
+        "Home" => .Some(.Home)
+        "End" => .Some(.End)
+        "PageUp" => .Some(.PageUp)
+        "PageDown" => .Some(.PageDown)
+        "ArrowLeft" | "Left" => .Some(.ArrowLeft)
+        "ArrowRight" | "Right" => .Some(.ArrowRight)
+        "ArrowUp" | "Up" => .Some(.ArrowUp)
+        "ArrowDown" | "Down" => .Some(.ArrowDown)
+        "Plus" => .Some(.Char('+'))
+        "Minus" => .Some(.Char('-'))
+        "Equals" => .Some(.Char('='))
+        _ => .None
+    }
+    if known is .Some(_) { return known }
+    // F1 to F35.
+    if name.len() >= 2 && name.byte(0) == 'F' && (try std.num.parse_u64(name[1..name.len()])).ok() is .Some(n) && n >= 1 && n <= 35 { return .Some(.F(n.to_u8())) }
+    let c = if name.len() == 1 { name.byte(0) } else if name.len() == 4 && name.starts_with("Num") { name.byte(3) } else { 0u8 }
+    if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (name.len() == 1 && (c == '+' || c == '-' || c == '=')) { .Some(.Char(c)) } else { .None }
+}
+
+/// `ctrlkey`, `shiftwheel` ...: the key held along with it.
+priv fn held_in(kind: str) -> gui.Mods { gui.Mods { ctrl: kind.starts_with("ctrl"), shift: kind.starts_with("shift") } }
+
+priv fn lab_step(kind: str, what: str) -> Option<LabStep> {
+    let n: Vec<f32> = []
+    for part in what.split(",") {
+        let v = std.num.parse_f32(part.trim()) ?? std.f32.NAN
+        if std.f32.is_finite(v) { n.push(v) }
+    }
+    if kind == "key" || kind == "ctrlkey" || kind == "shiftkey" { return if key_named(what.trim()) is .Some(k) { .Some(.Key(k, held_in(kind))) } else { .None } }
+    if kind == "text" { return .Some(.Text(what.clone())) }
+    if kind == "preedit" { return .Some(.Ime(.Preedit(what.clone()))) }
+    if kind == "commit" { return .Some(.Ime(.Commit(what.clone()))) }
+    if kind == "ime" { return .Some(.Ime(if what == "on" { .Enabled } else { .Disabled })) }
+    if (kind == "wheel" || kind == "ctrlwheel" || kind == "shiftwheel") && n.len() == 3 { return .Some(.Wheel(gui.pos2(n[0], n[1]), n[2], held_in(kind))) }
+    if n.len() != 2 { return .None }
+    let at = gui.pos2(n[0], n[1])
+    match kind { "hover" => .Some(.Hover(at)), "click" => .Some(.Click(at)), "rclick" => .Some(.SecondClick(at)), "down" => .Some(.Down(at)), "up" => .Some(.Up(at)), _ => .None }
+}
+
+pub fn LabScript.parse(spec: str) -> LabScript {
+    let s = LabScript {}
+    for part in spec.split(";") {
+        let line = part.trim()
+        let colon = std.text.find(line, ":") ?? line.len()
+        let at = std.text.rfind(line, "@") ?? line.len()
+        if colon == line.len() || at == line.len() || at < colon { continue }
+        let t = std.num.parse_f32(line[at + 1..line.len()].trim()) ?? std.f32.NAN
+        if !(t >= 0.0 && t <= 3600.0) { continue }
+        let .Some(step) = lab_step(line[0..colon].trim().lower(), line[colon + 1..at].clone()) else { continue }
+        let i = s.times.len()
+        while i > 0 && s.times[i - 1] > t { i -= 1 }
+        let _ = try s.times.insert(i, t)
+        let _ = try s.steps.insert(i, move step)
+    }
+    s
+}
+
+priv fn press(pos: gui.Pos2, pressed: bool, button: gui.Button = .Primary) -> gui.Event { .PointerButton { pos, button, pressed, mods: gui.Mods {} } }
+priv fn stroke_of(key: gui.Key, pressed: bool, mods: gui.Mods) -> gui.Event { .Key { key, pressed, repeat: false, mods } }
+
+/// The steps due at `now`. A press, a release and a key each end their frame, so that the app sees what a hand would
+/// have done; what else is due follows in the next frames.
+pub fn LabScript.feed(mut s: LabScript, now: f32, mut out: Vec<gui.Event>) {
+    if std.mem.take(mut s.after) is .Some(e) { out.push(e) }
+    while s.next < s.steps.len() && s.times[s.next] <= now {
+        let i = s.next
+        s.next += 1
+        match s.steps[i] {
+            .Hover(p) => out.push(.PointerMoved(p))
+            .Wheel(p, dy, mods) => { out.push(.PointerMoved(p)); out.push(.Wheel { unit: .Point, delta: gui.vec2(0.0, dy), mods }) }
+            .Text(t) => out.push(.Text(t.clone()))
+            .Ime(e) => out.push(.Ime(e.clone()))
+            .SecondClick(p) => { out.push(.PointerMoved(p)); out.push(press(p, true, .Secondary)); s.after = .Some(press(p, false, .Secondary)); return }
+            .Click(p) => { out.push(.PointerMoved(p)); out.push(press(p, true)); s.after = .Some(press(p, false)); return }
+            .Down(p) => { out.push(.PointerMoved(p)); out.push(press(p, true)); return }
+            .Up(p) => { out.push(.PointerMoved(p)); out.push(press(p, false)); return }
+            .Key(k, mods) => { out.push(stroke_of(k, true, mods)); s.after = .Some(stroke_of(k, false, mods)); return }
+        }
+    }
+}
+
+/// `frames.txt`: what each frame was made of, and when it wants the next one (-1: never).
+priv fn frame_line(n: u64, f: gui.Frame, after: f64) -> str {
+    "$n ${f.vertices.len()} ${f.indices.len()} ${f.calls.len()} ${if after < 1.0e9 { fmt.fixed(after, 6) } else { "-1" }}\n"
+}
+
+/// Writes a file as Rust's `fs::write` does. (`Fs.write` also waits until the disk has it, which takes seconds on a busy one.)
+priv fn save(path: str, bytes: Vec<u8>) needs { os.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Width, height, then the pixels.
+priv fn picture_file(s: gui.Screenshot) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(8, 0u8)
+    std.bytes.store_u32_le_slice(mut b, 0, s.w)
+    std.bytes.store_u32_le_slice(mut b, 4, s.h)
+    b.push_bytes(s.rgba)
+    b
+}
+
+priv fn text_in(path: str) -> str needs { os.Host } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// A line of a sheet is `<frame>|<R, S or M>|<size>|<x>|<y>|<width, or 0 for one row>|<rows>|<text>`.
+priv fn paint_sheet(mut ui: gui.Ui, sheet: str, frame: u64) {
+    for line in sheet.split("\n") {
+        let f: Vec<str> = []
+        let rest = line.clone()
+        while f.len() < 7 {
+            let bar = std.text.find(rest, "|") ?? rest.len()
+            if bar == rest.len() { break }
+            f.push(rest[0..bar].clone())
+            rest = rest[bar + 1..rest.len()].clone()
+        }
+        if f.len() < 7 { continue }
+        let here = std.num.parse_u64(f[0]) ?? std.u64.MAX
+        if here != frame { continue }
+        let n: Vec<f32> = []
+        for i in 2..7u64 { n.push(std.num.parse_f32(f[i]) ?? 0.0) }
+        let font = gui.Font { size: n[0], family: match f[1] { "R" => .Regular, "M" => .Mono, _ => .Semibold } }
+        let at = gui.pos2(n[1], n[2])
+        if n[3] == 0.0 { ui.text(at, .LeftTop, rest, font, gui.WHITE) } else {
+            let g = ui.rows_within(rest, n[3], n[4].to_u64(), font, gui.WHITE)
+            ui.galley(at, g)
+        }
+    }
+}
+
+/// Every corner of every triangle: x, y, u, v, colour. (GLASSBOX_LAB_VERTICES: finds differences too small for a pixel.)
+priv fn corner_file(f: gui.Frame) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(f.vertices.len() * 20, 0u8)
+    for i in 0..f.vertices.len() {
+        let v = f.vertices[i]
+        let at = [v.pos.x, v.pos.y, v.uv.x, v.uv.y]
+        for k in 0..4u64 { std.bytes.store_u32_le_slice(mut b, i * 20 + k * 4, at[k].to_bits()) }
+        b[i * 20 + 16] = v.color.r
+        b[i * 20 + 17] = v.color.g
+        b[i * 20 + 18] = v.color.b
+        b[i * 20 + 19] = v.color.a
+    }
+    b
+}
+
+/// Far off the screen, never in the way, never in front.
+priv fn open_window() -> Option<gui.Window> needs { os.Host } {
+    let o = app.window_options()
+    o.centered = false
+    o.position = .Some(gui.pos2(-6000.0, 60.0))
+    o.active = false
+    // GLASSBOX_LAB_SCALE=1.5 acts as if the screen were scaled to 150 %.
+    let scale = std.num.parse_f32((os.env("GLASSBOX_LAB_SCALE") ?? "").trim()) ?? 1.0
+    o.size = o.size.times(scale)
+    let w = gui.Window.open(move o)
+    if w is .Some(w) { w.pretend_scale(scale) }
+    w
+}
+
+/// What the run is asked for.
+priv struct LabRun { dir: str, step: f64, shots: Vec<u64> = [], logs: bool, script: LabScript }
+
+priv fn LabRun.from_env(dir: str) -> LabRun needs { os.Host } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let r = LabRun {
+        dir: dir.clone(), step: std.num.parse_f64((os.env("GLASSBOX_LAB_STEP") ?? "").trim()) ?? 0.016666668
+        logs: os.env("GLASSBOX_LAB_LOG") is .Some(_), script: LabScript.parse(os.env("GLASSBOX_POINTER") ?? "")
+    }
+    for p in (os.env("GLASSBOX_LAB_SHOTS") ?? "").split(",") {
+        let n = std.num.parse_u64(p.trim()) ?? std.u64.MAX
+        if n != std.u64.MAX { r.shots.push(n) }
+    }
+    r
+}
+
+/// Makes frames until the last picture is taken.
+priv fn frames(mut w: gui.Window, world: demo.World, move run: LabRun) needs { os.Host, desk.All } {
+    // The name is the reference's: it is wider than ours, and the tabs make room for it.
+    let hub = mcp.McpHub.for_lab(w.hwnd())
+    let a = shell.App.new(mut w, "Glassbox", hub, true)
+    a.procs.my_pid = demo.MY_PID
+    let apps = mcp.connect.LabApps.new()
+    a.ai.ui.use_apps(apps.list)
+    w.use_fixed_clock(run.step)
+    let input = gui.Input {}
+    let frame = gui.Frame {}
+    let out = gui.Output {}
+    let log = std.text.Builder.new()
+    // GLASSBOX_LAB_TIMES=1 writes times.txt: what every frame took, and how often the app allocated for it (without the made-up PC).
+    let timed = os.env("GLASSBOX_LAB_TIMES") is .Some(_)
+    let times = std.text.Builder.new()
+    // GLASSBOX_LAB_TEXT=<file>: instead of the app, a sheet of texts. (To compare characters.)
+    let sheet = match os.env("GLASSBOX_LAB_TEXT") { .Some(path) => text_in(path), .None => "" }
+    let corners = os.env("GLASSBOX_LAB_VERTICES") is .Some(_)
+    // GLASSBOX_LAB_MAXIMIZED=1: as if the window were maximized.
+    let maximized = os.env("GLASSBOX_LAB_MAXIMIZED") is .Some(_)
+    let n: u64 = 0
+    while w.next(mut input) {
+        let t = n.to_f64() * run.step
+        input.events.clear()
+        input.mods = gui.Mods {}
+        input.frame_dt = run.step.to_f32()
+        input.minimized = false
+        input.maximized = maximized
+        run.script.feed(t.to_f32(), mut input.events)
+        world.begin_frame(t)
+        if apps.before_frame() { a.ui.request_repaint() }
+        let (began, allocs) = (std.perf.now_ns(), std.perf.heap_allocs() - world.own_allocs())
+        if sheet == "" { a.frame(mut input, mut frame, mut out) } else {
+            a.ui.begin_frame(mut input)
+            paint_sheet(mut a.ui, sheet, n)
+            a.ui.end_frame(mut frame, mut out)
+        }
+        let (made, used) = (std.perf.now_ns(), std.perf.heap_allocs() - world.own_allocs() - allocs)
+        if run.logs { log.push_str(frame_line(n, frame, out.repaint_after)) }
+        if corners && run.shots.contains(n) { let _ = try save("${run.dir}\\f$n.vtx", corner_file(frame)) }
+        // What the app wants from Windows doesn't happen.
+        out.copied = .None
+        out.commands.clear()
+        if run.shots.contains(n) { out.screenshots.push(n) }
+        w.set_zoom(a.ui.zoom)
+        w.present(frame, mut out)
+        if timed { times.push_str("$n frame ${(made - began) / 1000} us, $used allocations, present ${(std.perf.now_ns() - made) / 1000} us\n") }
+        for s in move w.take_screenshots() { if s.tag == n { let _ = try save("${run.dir}\\f$n.rgba", picture_file(s)) } else { a.keep(move s) } }
+        hub.finish()
+        apps.after_frame()
+        if run.shots.contains(n) && !run.shots.any({ s => s > n }) { break }
+        n += 1
+    }
+    if run.logs { let _ = try save("${run.dir}\\frames.txt", std.bytes.of_str(log.to_str())) }
+    if timed { let _ = try save("${run.dir}\\times.txt", std.bytes.of_str(times.to_str())) }
+}

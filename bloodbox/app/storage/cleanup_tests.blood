@@ -1,0 +1,268 @@
+/// Tests of `cleanup.blood`, and what the tests of its parts share. Whatever is deleted here was made here, in a
+/// fresh folder of its own. Nothing calls `run`: it could reach the Recycle Bin or start programs.
+namespace storage.cleanup
+
+/// A new empty folder for one test: under GLASSBOX_TEST_SCRATCH if set, else the temp folder.
+priv fn scratch(case: str) -> str needs { os.Host } fails { std.sys.IoError } {
+    let base = util.trim_end_matches(os.env("GLASSBOX_TEST_SCRATCH") ?? (os.env("TEMP") ?? "."), "\\")
+    let p = "$base\\${brand.ID}-$case-${os.Kernel.current_process_id()}"
+    if exists(p) { std.sys.Fs.remove_tree(p)? }
+    std.sys.Fs.make_dir_all(p)?
+    p
+}
+
+priv fn exists(path: str) -> bool needs { os.Host } { attributes(path) is .Some(_) }
+
+priv fn units(s: str) -> Vec<u16> {
+    let w = os.wide(s)
+    let _ = w.try_pop()
+    w
+}
+
+/// `path` itself, opened for `access`: a link is not followed, and nobody is locked out.
+priv fn open_path(path: str, access: u32) -> Option<u64> needs { os.Host } {
+    let share = os.FILE_SHARE_READ | os.FILE_SHARE_WRITE | os.FILE_SHARE_DELETE
+    let h = os.Kernel.create_file(nul(storage.actions.long_path(path)), access, share, .None, os.OPEN_EXISTING, os.FILE_FLAG_BACKUP_SEMANTICS | os.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+    if h == os.INVALID_HANDLE { .None } else { .Some(h) }
+}
+
+/// Sets the creation, access and write times of a file or folder.
+priv fn set_times(path: str, created: u64, accessed: u64, written: u64) needs { os.Host } {
+    let h = open_path(path, FILE_WRITE_ATTRIBUTES) ?? 0
+    assert h != 0
+    let at = os.alloc(40)
+    os.store_u64(at, created)
+    os.store_u64(at + 8, accessed)
+    os.store_u64(at + 16, written)
+    assert set_info(h, FILE_BASIC_INFO, at, 40) == 0
+    os.free(at)
+    close(h)
+}
+
+/// Makes a file or folder two days old.
+priv fn age(path: str) needs { os.Host } {
+    let then = now_ticks() - 2 * DAY
+    set_times(path, then, then, then)
+}
+
+/// Waits for an antivirus that opens every new file: it would count as an app that has the file in use.
+priv fn new_file(path: str, bytes: u64) needs { os.Host } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, Vec.filled(bytes, 'x'))?
+    for _i in 0..100u64 {
+        let h = os.Kernel.create_file(os.wide(path), DELETE, 0, .None, os.OPEN_EXISTING, 0, 0)
+        if h != os.INVALID_HANDLE { close(h); return }
+        os.sleep_ms(20)
+    }
+}
+
+/// A file of `bytes` bytes, created, written and read two days ago.
+priv fn old_file(path: str, bytes: u64) needs { os.Host } fails { std.sys.IoError } {
+    new_file(path, bytes)?
+    age(path)
+}
+
+/// An antivirus scan of a new file can read it after `old_file` aged it, which makes it "accessed now".
+/// Ages the files again until they stay old.
+priv fn keep_old(files: [str]) needs { os.Host } {
+    for _i in 0..30u64 {
+        os.sleep_ms(200)
+        let day_ago = now_ticks() - DAY
+        let fresh: u64 = 0
+        for f in files {
+            let e = stat(storage.actions.long_path(f)) ?? Entry {}
+            if e.accessed > day_ago { age(f); fresh += 1 }
+        }
+        if fresh == 0 { return }
+    }
+    assert false // something keeps reading the test files
+}
+
+/// Turns the empty folder `dir` into a mount point (junction) to `target` through a handle of its own, the way
+/// another process can while `delete_old` holds `dir` pinned.
+priv fn set_mount_point(dir: str, target: str) needs { os.Host } {
+    let sub = os.wide("\\??\\$target")
+    let print = os.wide(target)
+    let names = (sub.len() + print.len()) * 2
+    let at = os.alloc(16 + names)
+    os.store_u32(at, 0xA000_0003) // IO_REPARSE_TAG_MOUNT_POINT
+    os.store_u16(at + 4, (8 + names).to_u16())
+    os.store_u16(at + 10, (sub.len() * 2 - 2).to_u16())
+    os.store_u16(at + 12, (sub.len() * 2).to_u16())
+    os.store_u16(at + 14, (print.len() * 2 - 2).to_u16())
+    let _ = os.Kernel.copy_in_wide(os.ptr(at + 16), sub, std.ffi.CSize.from_u64(sub.len() * 2))
+    let _ = os.Kernel.copy_in_wide(os.ptr(at + 16 + sub.len() * 2), print, std.ffi.CSize.from_u64(print.len() * 2))
+    let h = open_path(dir, os.GENERIC_WRITE) ?? 0
+    assert h != 0
+    let returned: u32 = 0
+    // FSCTL_SET_REPARSE_POINT
+    assert os.Kernel.device_io(h, 0x9_00A4, os.ptr(at), (16 + names).to_u32(), .None, 0, mut returned, .None) != 0
+    close(h)
+    os.free(at)
+}
+
+/// Gives a file a reparse tag of nobody's, the way cloud and dedup tools mark theirs. No privilege is needed.
+priv fn tag_file(path: str) needs { os.Host } {
+    // REPARSE_GUID_DATA_BUFFER: tag, length of the data (none), the tag's owner.
+    let at = os.alloc(24)
+    os.store_u32(at, 0x1234)
+    os.store_u64(at + 8, 0x1122_3344_5566_7788)
+    os.store_u64(at + 16, 0x99AA_BBCC_DDEE_FF00)
+    let h = open_path(path, os.GENERIC_WRITE) ?? 0
+    assert h != 0
+    let returned: u32 = 0
+    assert os.Kernel.device_io(h, 0x9_00A4, os.ptr(at), 24, .None, 0, mut returned, .None) != 0
+    close(h)
+    os.free(at)
+}
+
+/// Removes a file, an empty folder or a junction (never what it points to).
+priv fn unlink(path: str) needs { os.Host } {
+    let h = open_path(path, DELETE | FILE_READ_ATTRIBUTES) ?? 0
+    assert h != 0 && mark_delete(h, 0) == 0
+    close(h)
+}
+
+/// Where a plain path-based open of `path` lands.
+priv fn lands_at(path: str) -> str needs { os.Host } {
+    let .Some(h) = open_path(path, FILE_READ_ATTRIBUTES) else { return "" }
+    let real = real_path(h) ?? []
+    close(h)
+    lossy(real)
+}
+
+priv fn cleaner(root: str) -> storage.CleanItem {
+    let item = old_files("temp", "Temporary files", "")
+    item.paths = [root.clone()]
+    item
+}
+
+priv const GB: u64 = 1 << 30
+
+test "summaries" {
+    provide { std.Unsafe } { provide { os.Host } {
+        assert summary(Tally { freed: 3 * GB, deleted: 10, in_use: 37 }, false) == "Freed 3.0 GB · 37 files in use were skipped"
+        assert summary(Tally { recent: 1 }, false) == "Nothing to remove right now · 1 file is less than a day old"
+        assert summary(Tally { deleted: 1, freed: 5, recent: 9 }, false) == "Freed 5 B"
+        assert summary(Tally { in_use: 1, denied: 1, recent: 2 }, false) == "Nothing to remove right now · 1 file in use was skipped · 1 item couldn't be accessed · 2 files are less than a day old"
+        let denied = if win.is_admin() { "2 items couldn't be accessed" } else { "2 items need administrator rights" }
+        assert summary(Tally { deleted: 1, freed: 1024, denied: 2 }, true) == "Freed 1 KB · $denied"
+    } }
+}
+
+test "emptying the bin says what is left" {
+    assert emptied((3 * GB, 12), (0, 0)) == (3 * GB, "Freed 3.0 GB from the Recycle Bin")
+    assert emptied((2 * GB, 2), (GB, 1)) == (GB, "Freed 1.0 GB from the Recycle Bin · 1 item couldn't be removed")
+    assert emptied((0, 0), (7, 2)) == (0, "Freed 0 B from the Recycle Bin · 2 items couldn't be removed")
+}
+
+test "Disk Cleanup categories" {
+    assert disk_cleanup_category("windows-update") == .Some("Windows Update Cleanup")
+    assert disk_cleanup_category("delivery-optimization") == .Some("Delivery Optimization Files")
+    assert disk_cleanup_category("windows-old") == .Some("Previous Windows installation(s)")
+    assert disk_cleanup_category("temp") is .None
+}
+
+test "measure counts what delete old removes" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("measure")?
+        let root = "$case\\item"
+        let outside = "$case\\outside"
+        std.sys.Fs.make_dir_all("$root\\sub")?
+        std.sys.Fs.make_dir_all("$root\\link")?
+        std.sys.Fs.make_dir_all(outside)?
+        old_file("$root\\old.bin", 1000)?
+        old_file("$root\\sub\\old2.bin", 300)?
+        new_file("$root\\new.bin", 500)?
+        old_file("$outside\\far.bin", 700)?
+        keep_old(["$root\\old.bin", "$root\\sub\\old2.bin", "$outside\\far.bin"])
+        set_mount_point("$root\\link", outside)
+        let never = os.Flag.new()
+        let clean = cleaner(root)
+        // Old files only; not the new one, not through the link.
+        assert measure(clean, never) == (1300, 2)
+        // Review items still show everything that is there.
+        let shown = review("downloads", "Downloads", "")
+        shown.paths = [root.clone()]
+        assert measure(shown, never) == (1800, 3)
+        // Cancelled before it started.
+        never.set(true)
+        assert measure(shown, never) == (0, 0)
+        never.set(false)
+        // What "You can free up" promised is what a run frees, and nothing is left to promise afterwards.
+        assert delete_old_item(clean) == .Ok((1300, "Freed 1 KB"))
+        assert measure(clean, never) == (0, 0)
+        assert exists("$root\\new.bin") && exists("$outside\\far.bin")
+        assert delete_old_item(clean) == .Ok((0, "Nothing to remove right now · 1 file is less than a day old"))
+        unlink("$root\\link")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// A root that is a link, or that the protection rules refuse, is never worked in, and the user is told.
+test "refused roots" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("refused")?
+        let never = os.Flag.new()
+        let words = "${brand.NAME} won't clean this folder: it is a link or holds files that must never be deleted."
+        std.sys.Fs.make_dir_all("$case\\real")?
+        std.sys.Fs.make_dir_all("$case\\link")?
+        // Looks like a short name, which could stand for anything.
+        std.sys.Fs.make_dir_all("$case\\short~1")?
+        for f in ["real\\a.bin", "short~1\\b.bin"] { old_file("$case\\$f", 10)? }
+        keep_old(["$case\\real\\a.bin", "$case\\short~1\\b.bin"])
+        set_mount_point("$case\\link", "$case\\real")
+        for root in ["$case\\link", "$case\\short~1"] {
+            assert measure(cleaner(root), never) == (0, 0)
+            assert delete_old_item(cleaner(root)) == .Err(words.clone())
+        }
+        // A review item may be a link the user made: what it leads to counts.
+        let shown = review("downloads", "Downloads", "")
+        shown.paths = ["$case\\link"]
+        assert measure(shown, never) == (10, 1)
+        assert exists("$case\\real\\a.bin") && exists("$case\\short~1\\b.bin")
+        // For anything else a link counts for nothing.
+        let other = disk_cleanup_item("windows-old", "", "")
+        other.paths = ["$case\\link"]
+        assert measure(other, never) == (0, 0)
+        // It is refused only if every root is.
+        let some = cleaner("$case\\link")
+        some.paths.push("$case\\missing")
+        assert delete_old_item(some) == .Ok((0, "Nothing to remove right now"))
+        // One good root among them: that one is cleaned, and it isn't an error.
+        let both = cleaner("$case\\link")
+        both.paths.push("$case\\real")
+        assert measure(both, never) == (10, 1)
+        assert delete_old_item(both) == .Ok((10, "Freed 10 B"))
+        // A folder that has gone: nothing to do.
+        assert delete_old_item(cleaner("$case\\missing")) == .Ok((0, "Nothing to remove right now"))
+        // A file isn't a folder to clean.
+        old_file("$case\\file.bin", 10)?
+        assert measure(cleaner("$case\\file.bin"), never) == (0, 0)
+        assert delete_old_item(cleaner("$case\\file.bin")) == .Err(words.clone())
+        assert exists("$case\\file.bin")
+        unlink("$case\\link")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}
+
+/// Only what lies directly in the folders, and no links: they are moved whole.
+test "what goes to the Recycle Bin" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let case = scratch("recyclable")?
+        for d in ["item\\sub\\deep", "item\\link", "outside", "empty"] { std.sys.Fs.make_dir_all("$case\\$d")? }
+        new_file("$case\\item\\a.txt", 3)?
+        new_file("$case\\item\\sub\\b.txt", 3)?
+        new_file("$case\\outside\\c.txt", 3)?
+        set_mount_point("$case\\item\\link", "$case\\outside")
+        let item = cleaner("$case\\item")
+        let found = recyclable(item)
+        found.sort()
+        assert found == ["$case\\item\\a.txt", "$case\\item\\sub"]
+        assert recyclable(cleaner("$case\\item\\link")).is_empty()
+        assert recyclable(cleaner("$case\\item\\a.txt")).is_empty()
+        assert recyclable(cleaner("$case\\missing")).is_empty()
+        assert recycle_contents(cleaner("$case\\empty")) == .Ok((0, "Nothing to move to the Recycle Bin"))
+        unlink("$case\\item\\link")
+        std.sys.Fs.remove_tree(case)?
+    } }
+}

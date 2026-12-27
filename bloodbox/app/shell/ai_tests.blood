@@ -1,0 +1,177 @@
+/// What AI apps ask the window to do, in the window of the lab: the made-up PC and its clock, but no window of Windows.
+namespace shell
+
+priv fn an_app(world: demo.World) -> App needs { os.Host, desk.All } {
+    world.begin_frame(0.0)
+    App {
+        ui: gui.Ui.new(), title: "Glassbox", procs: procui.State.new(), net_ui: netui.State.new(), stor_ui: storui.State.new(), gpu_ui: gpuui.State.new()
+        cx: pages.Cx { hwnd: 0, is_admin: false }, glass_ok: true, settings: Settings {}, saves: false, settings_open: true
+        snapper: Snapper.from_env(), ai: AiApps.new(mcp.McpHub.for_lab(0)), script: PointerScript.parse("", os.now())
+        frame_log: FrameLog { path: "", since: os.now() }, fps_log: FrameLog { path: "", since: os.now() }
+    }
+}
+
+/// The window's frame at `t`, and what it wants from Windows then.
+priv fn App.at(mut a: App, world: demo.World, t: f64, minimized: bool) -> gui.Output needs { os.Host, desk.All } {
+    world.begin_frame(t)
+    let (input, frame, out) = (gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0), time: t, minimized }, gui.Frame {}, gui.Output {})
+    a.frame(mut input, mut frame, mut out)
+    out
+}
+
+/// An AI app shows the user a place; the next frame is at `t`.
+priv fn App.shown(mut a: App, world: demo.World, t: f64, p: mcp.Place) needs { os.Host, desk.All } {
+    a.ai.hub.with() { mut s => s.ui.push(.Show(p.clone())) }
+    let _ = a.at(world, t, false)
+}
+
+priv fn page(tab: str, page: str) -> mcp.WindowState { mcp.WindowState { tab: tab.clone(), page: page.clone(), transparency: 0.5, glow: 1.0, shine: 1.0, ambient: 1.0, frosted: true } }
+
+/// What an AI app hears about the window.
+priv fn App.told(a: App) -> mcp.WindowState { a.window_state(false) }
+
+test "ai changes stay within the sliders" {
+    let now = Settings { transparency: 0.2, glow: 0.3, shine: 0.4, ambient: 0.5, frosted: false }
+    assert changed_look(now, mcp.LookChange {}) == now
+    let wild = mcp.LookChange { transparency: .Some(9.0), glow: .Some(-1.0), frosted: .Some(true) }
+    assert changed_look(now, wild) == Settings { transparency: 1.0, glow: 0.0, frosted: true, ..now }
+    // Reset and something else at once: everything as it came, but for that.
+    assert changed_look(now, mcp.LookChange { reset: true, shine: .Some(2.0) }) == Settings { shine: 2.0, ..Settings {} }
+}
+
+test "an ai app shows places" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        let a = an_app(world)
+        let _ = a.at(world, 1.0, false)
+        assert a.told() == page("Processes", "") && a.settings_open
+
+        // The same tab: nothing changes under the pointer, so no click is held back.
+        a.shown(world, 1.1, mcp.Place { tab: .Some("processes"), search: .Some("  a "), pid: .Some(demo.MY_PID), tree: .Some(true) })
+        assert a.guard is .None && !a.settings_open && a.procs.view == .Tree && a.procs.selected == .Some(demo.MY_PID)
+        let t = a.told()
+        assert t.search == .Some("a") && (t.selected ?? "").ends_with(" (PID ${demo.MY_PID})")
+        // A process by its number clears the search; a place without either leaves both.
+        a.shown(world, 1.2, mcp.Place { pid: .Some(demo.MY_PID), tree: .Some(false) })
+        assert a.procs.search == "" && a.procs.view == .List
+        a.shown(world, 1.3, mcp.Place { search: .Some("node") })
+        a.shown(world, 1.4, mcp.Place { tab: .Some("processes") })
+        assert a.procs.search == "node" && a.procs.selected == .Some(demo.MY_PID)
+        // One that has gone is not what the user looks at.
+        a.shown(world, 1.5, mcp.Place { pid: .Some(4_000_000_000) })
+        assert a.told().selected is .None
+
+        // Another page: for a moment a click below the title bar goes nowhere.
+        a.shown(world, 2.0, mcp.Place { tab: .Some("network"), net: .Some(.Connections), pid: .Some(1234) })
+        assert a.told() == mcp.WindowState { search: .Some("1234"), ..page("Network", "Connections") }
+        assert if a.guard is .Some((until, r)) { r == gui.ltrb(0.0, 48.0, 1200.0, 780.0) && std.f64.abs(until.since(os.now()) - 0.5) < 0.001 } else { false }
+        // Then it lets go.
+        let _ = a.at(world, 2.6, false)
+        assert a.guard is .None
+        a.shown(world, 3.0, mcp.Place { net: .Some(.Devices), search: .Some("printer") })
+        assert a.told() == mcp.WindowState { search: .Some("printer"), ..page("Network", "Devices") } && a.guard is .Some(_)
+        // A device by its key wins over a search, and clears it.
+        assert a.net.devices.devices.len() > 1
+        let d = a.net.devices.devices[1].clone()
+        a.shown(world, 3.2, mcp.Place { device: .Some(d.key.clone()), search: .Some("printer") })
+        assert a.told() == mcp.WindowState { selected: .Some("${d.display_name()} (${d.ip.text()})"), ..page("Network", "Devices") }
+        // A search that this page doesn't have is no trouble.
+        a.shown(world, 3.4, mcp.Place { net: .Some(.Interfaces), search: .Some("x") })
+        assert a.told() == page("Network", "Interfaces")
+
+        a.shown(world, 4.0, mcp.Place { tab: .Some("storage"), stor: .Some(.Overview), drive: .Some('G') })
+        assert a.told() == mcp.WindowState { selected: .Some("drive G:"), ..page("Storage", "Overview") }
+        a.shown(world, 4.2, mcp.Place { stor: .Some(.Disks), disk: .Some(1) })
+        assert a.told() == mcp.WindowState { selected: .Some("disk 1"), ..page("Storage", "Disks") }
+        a.shown(world, 4.4, mcp.Place { stor: .Some(.Space), folder: .Some("C:\\No such folder") })
+        assert a.told().page == "Space"
+
+        // Only one of the GPU's pages has a search.
+        a.shown(world, 5.0, mcp.Place { tab: .Some("gpu"), gpu: .Some(.Overview), search: .Some("chrome") })
+        assert a.told() == page("GPU", "Overview")
+        a.shown(world, 5.2, mcp.Place { gpu: .Some(.Processes), pid: .Some(77) })
+        assert a.told() == mcp.WindowState { search: .Some("77"), ..page("GPU", "Processes") }
+
+        // A tab nobody knows changes nothing.
+        a.shown(world, 6.0, mcp.Place { tab: .Some("printer") })
+        assert a.told().tab == "GPU"
+        a.shown(world, 6.1, mcp.Place { tab: .Some("ai") })
+        assert a.told() == page("AI", "")
+        assert a.ui.unbalanced == 0
+    } }
+} } }
+
+test "an ai app moves the window" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        let a = an_app(world)
+        assert a.at(world, 1.0, false).commands.is_empty()
+        a.ai.hub.with() { mut s => s.ui = [.Window(.Minimize), .Speed(2000), .Speed(1234), .Look(mcp.LookChange { glow: .Some(5.0) })] }
+        let out = a.at(world, 1.1, false)
+        assert out.commands == [gui.WindowCommand.Minimize] && out.repaint_after < 0.05
+        assert SPEEDS[a.speed] == 2000 && a.settings.glow == 2.0
+        a.ai.hub.with() { mut s => s.ui = [.Window(.Maximize), .Window(.Restore)] }
+        assert a.at(world, 1.2, false).commands == [gui.WindowCommand.Maximize(true)]
+        a.ui.maximized = true
+        a.move_window(.Restore)
+        let _ = a.at(world, 1.3, false)
+        // It closes a moment later, so that the AI app still gets its answer.
+        a.ai.hub.with() { mut s => s.ui = [.Window(.Close)] }
+        assert a.at(world, 2.0, false).commands.is_empty()
+        assert a.at(world, 2.39, false).commands.is_empty()
+        assert a.at(world, 2.41, false).commands == [gui.WindowCommand.Close]
+    } }
+} } }
+
+test "an ai app gets pictures" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        let a = an_app(world)
+        let hub = a.ai.hub
+        hub.with() { mut s => s.shots = [(501, .None), (502, .None), (503, .None)]; s.ui = [.Shot(501), .Shot(502)] }
+        let out = a.at(world, 1.0, false)
+        assert out.screenshots == [SHOT_FOR_AI, SHOT_FOR_AI] && a.ai.shots == [501u64, 502]
+        // Both get the same picture, and one that nobody waits for any more is dropped.
+        a.keep(gui.Screenshot { tag: SHOT_FOR_AI, w: 3200, h: 4, rgba: Vec.filled(3200 * 4 * 4, 255u8) })
+        a.keep(gui.Screenshot { tag: SHOT_FOR_AI, w: 2, h: 2, rgba: Vec.filled(16, 255u8) })
+        assert a.ai.shots.is_empty()
+        let pause = os.Signal.new()
+        for _ in 0..3000 {
+            if (hub.with() { mut s => s.shots[0].1 is .Some(_) && s.shots[1].1 is .Some(_) }) { break }
+            let _ = pause.wait(0.005)
+        }
+        let png: Vec<u8> = hub.with() { mut s => if s.shots[0].1 is .Some(.Ok(p)) { p.clone() } else { [] } }
+        assert hub.with() { mut s => s.shots[1].1 == s.shots[0].1 }
+        // 1600 pixels wide, and half as high as it was.
+        assert png.len() > 33 && png[1..4] == [80u8, 78, 71] && png[16..24] == [0u8, 0, 6, 64, 0, 0, 0, 2]
+        // Minimized: there is nothing to take a picture of.
+        hub.with() { mut s => s.ui = [.Shot(503)] }
+        assert a.at(world, 1.2, true).screenshots.is_empty()
+        assert hub.with() { mut s => s.shots[2].1 == .Some(.Err("The ${brand.NAME} window is minimized.")) }
+    } }
+} } }
+
+test "the light beside AI goes out by itself" { provide { std.Unsafe } { provide { os.Host } {
+    let world = demo.World.new("")
+    provide { demo.LabClock } { provide { demo.NetLabDesk(world), demo.StorLabDesk(world), demo.ProcsLabDesk(world), demo.PcLabDesk(world), demo.GpuLabDesk(world, "", false) } {
+        let a = an_app(world)
+        world.begin_frame(10.0)
+        a.ai.hub.with() { mut s => s.view.running = 0; s.view.last_call = .Some(os.now()); s.view.gen += 1 }
+        let tabs = gui.ltrb(300.0, 8.0, 774.0, 40.0)
+        let after: Vec<f64> = []
+        for t in [10.0f64, 12.0, 13.0] {
+            world.begin_frame(t)
+            let (input, frame, out) = (gui.Input { screen: gui.ltrb(0.0, 0.0, 1200.0, 780.0), time: t }, gui.Frame {}, gui.Output {})
+            a.ui.begin_frame(mut input)
+            a.ai_dot(tabs)
+            a.ui.end_frame(mut frame, mut out)
+            after.push(out.repaint_after)
+        }
+        assert std.f64.abs(after[1] - 0.52) < 0.03 && after[2] == std.f64.INFINITY
+    } }
+} } }
+
+test "what is searched for, without the space around it" {
+    assert something(" \u{a0} ") is .None && something(" a b ") == .Some("a b")
+    assert without_slash("D:\\") == "D:" && without_slash("\\\\") == "" && without_slash("D:") == "D:"
+}

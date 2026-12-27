@@ -1,0 +1,411 @@
+/// The panel with everything about one device. Part of `netui.devices` (src/netui/devices.rs).
+namespace netui.devices
+
+/// What the panel works out about its device once for every version of the table.
+priv struct Facts {
+    known_for: Option<(u64, u64)> = .None
+    /// "Kind · vendor".
+    about: str = ""
+    /// The name it has without one from the user.
+    auto: str = ""
+    vendor: str = ""
+    maker: str = ""
+    upnp: str = ""
+    os: str = ""
+    services: Vec<str> = []
+}
+
+priv fn learn(mut f: Facts, d: net.Device, version: u64, i: u64) {
+    if f.known_for == .Some((version, i)) { return }
+    f.known_for = .Some((version, i))
+    f.about = if d.is_self { "This PC" } else { d.kind.label() }
+    if d.vendor is .Some(v) { f.about.push(" · "); f.about.push(v) } else if d.randomized_mac { f.about.push(" · Private address") }
+    f.auto = net.Device { custom_name: .None, ..d.clone() }.display_name()
+    f.vendor = if d.vendor is .Some(v) { v.clone() } else if d.randomized_mac { "Hidden by private address" } else { "" }
+    f.maker = ""
+    f.upnp = ""
+    if d.upnp is .Some(u) {
+        if u.manufacturer is .Some(m) {
+            let same = if d.vendor is .Some(v) { std.text.lower(m).starts_with(std.text.lower(v)) } else { false }
+            if !same { f.maker = m.clone() }
+        }
+        if u.device_type is .Some(k) { f.upnp = upnp_type(k) ?? "" }
+    }
+    f.os = if d.os_hint is .Some(o) { o.clone() } else { "" }
+    if d.ttl is .Some(ttl) { f.os = if d.os_hint is .Some(_) { "${f.os} (TTL $ttl)" } else { "TTL $ttl" } }
+    f.services = service_names(d.services)
+}
+
+/// A tooltip on `resp` may show now: build its text only then.
+priv fn may_tip(ui: gui.Ui, resp: gui.Response) -> bool { resp.hovered || (if ui.pointer.pos is .Some(p) { resp.rect.contains(p) } else { false }) }
+
+/// `active` is false while the panel slides out: then its buttons do nothing.
+priv fn detail(mut ui: gui.Ui, rect: gui.Rect, mut st: State, v: net.NetView, i: u64, mut cx: pages.Cx, active: bool) needs { os.Host, desk.All } {
+    describe(mut st.texts[i], v.devices.devices[i])
+    learn(mut st.facts, v.devices.devices[i], v.gens[DEVICES], i)
+    let inner = rect.shrink2(18.0, 16.0)
+    let clip = rect.intersect(ui.clip)
+    ui.clip = clip
+    let cy = inner.top() + 58.0
+    detail_head(mut ui, inner, mut st, v.devices.devices[i], i, mut cx, active)
+
+    // Actions at the bottom.
+    let buttons_top = inner.bottom() - (BUTTON_H * 2.0 + 8.0)
+    let body = gui.ltrb(inner.left(), cy + 22.0, inner.right() + 8.0, buttons_top - 12.0)
+    if body.height() > 20.0 {
+        ui.begin_scope(body)
+        ui.clip = body.intersect(rect)
+        ui.begin_scroll(gui.id("dev-detail-scroll"))
+        detail_body(mut ui, mut st, v.devices.devices[i], i, mut cx)
+        let _ = ui.end_scroll()
+        let _ = ui.end_scope()
+    }
+    let row = gui.rect_at(gui.pos2(inner.left(), buttons_top), inner.width(), BUTTON_H)
+    detail_actions(mut ui, row, v.devices.devices[i], st.texts[i], mut cx, active)
+}
+
+priv const BUTTON_H: f32 = 32.0
+
+/// Badge, name (a click on it or the pencil renames), "kind · vendor", and the state in chips.
+priv fn detail_head(mut ui: gui.Ui, inner: gui.Rect, mut st: State, d: net.Device, i: u64, mut cx: pages.Cx, active: bool) needs { os.Host, desk.All } {
+    netui.glyphs.device_badge(mut ui, inner.min.add(24.0, 25.0), 48.0, d.kind, d.online)
+    let tx = inner.left() + 62.0
+    let close_r = gui.rect_around(gui.pos2(inner.right() - 8.0, inner.top() + 10.0), 24.0, 24.0)
+    let close = ui.interact(close_r, gui.id("dev-detail-close"), .Click)
+    glass.close_glyph(mut ui, close_r.center(), close.hovered)
+    if close.clicked && active {
+        st.selected = .None
+        st.rename = .None
+    }
+    let renaming = if st.rename is .Some(r) { r.key == d.key } else { false }
+    if renaming { rename_field(mut ui, gui.ltrb(tx - 8.0, inner.top() - 3.0, close_r.left() - 8.0, inner.top() + 25.0), mut st, d, mut cx) } else {
+        let g = glass.elided(mut ui, st.texts[i].name, close_r.left() - 30.0 - tx, gui.font_sb(17.0), glass.TEXT)
+        let nr = gui.rect_at(gui.pos2(tx, inner.top() - 1.0), g.size().x, g.size().y)
+        let pencil_c = gui.pos2(nr.right() + 13.0, nr.center().y + 1.0)
+        let knob = gui.rect_around(pencil_c, 22.0, 22.0)
+        let resp = ui.interact(nr.union(knob), gui.id("dev-name"), .Click)
+        ui.galley(nr.min, g)
+        if resp.hovered {
+            ui.rect(knob, 11.0, glass.white(16))
+            ui.set_cursor(.Text)
+        }
+        pencil(mut ui, pencil_c, if resp.hovered { glass.TEXT } else { glass.text3() })
+        ui.hover_text(resp, "Rename")
+        if resp.clicked && active { st.rename = .Some(Rename { key: d.key.clone(), text: d.custom_name.clone() ?? st.texts[i].name.clone() }) }
+    }
+    let g = glass.elided(mut ui, st.facts.about, inner.right() - tx - 4.0, gui.font(12.5), glass.text2())
+    ui.galley(gui.pos2(tx, inner.top() + 25.0), g)
+    let cy = inner.top() + 58.0
+    let r = netui.widgets.chip(mut ui, gui.pos2(tx, cy), if d.online { "Online" } else { seen_text(d) }, if d.online { glass.GREEN } else { gui.rgb(140, 146, 166) }, d.online)
+    let x = r.right() + 6.0
+    let (tags, count) = row_tags(d)
+    for k in 0..count {
+        let w = ui.line_of(tag_label(tags[k]), gui.font_sb(11.0), glass.TEXT).size().x + 16.0
+        if x + w > inner.right() { break }
+        x = netui.widgets.chip(mut ui, gui.pos2(x, cy), tag_label(tags[k]), tag_tint(tags[k]), tags[k] == .New).right() + 6.0
+    }
+}
+
+/// `r`, or its two halves.
+priv fn split(r: gui.Rect, two: bool) -> (gui.Rect, gui.Rect) {
+    if !two { return (r, r) }
+    let half = (r.width() - 8.0) / 2.0
+    (gui.rect_at(r.min, half, BUTTON_H), gui.rect_at(r.min.add(half + 8.0, 0.0), half, BUTTON_H))
+}
+
+/// Two rows of buttons, `row1` is the first: scan the ports, open the web page, copy the address, wake it up.
+priv fn detail_actions(mut ui: gui.Ui, row1: gui.Rect, d: net.Device, texts: Texts, mut cx: pages.Cx, active: bool) needs { os.Host, desk.All } {
+    let row2 = gui.rect_at(gui.pos2(row1.left(), row1.top() + BUTTON_H + 8.0), row1.width(), BUTTON_H)
+    let web = web_of(d)
+    let (scan_r, web_r) = split(row1, web is .Some(_))
+    if d.port_scan is .Running { .. } || desk.Net.ports_scanning(d.ip) {
+        let frac: f32 = if d.port_scan is .Running { done, total } && total > 0 { done.to_f32() / total.to_f32() } else { 0.0 }
+        let stop = ui.interact(scan_r, gui.id("dev-ports-stop"), .Click)
+        if stop.hovered { ui.set_cursor(.PointingHand) }
+        netui.widgets.progress(mut ui, scan_r, frac, if stop.hovered { glass.ORANGE } else { glass.BLUE })
+        let label = if stop.hovered { "Stop scan" } else if scan_r.width() > 200.0 { "Scanning ports… ${fmt.f0(frac * 100.0)}%" } else { "Scanning ${fmt.f0(frac * 100.0)}%" }
+        let _ = ui.text(scan_r.center(), .Center, label, gui.font_sb(12.5), glass.TEXT)
+        if stop.clicked && active {
+            desk.Net.cancel_ports()
+            cx.toast("Port scan stopped", false)
+        }
+    } else {
+        let label = if d.port_scan is .Done { .. } { "Rescan ports" } else { "Scan ports" }
+        if glass.pill_button(mut ui, gui.id("dev-scan-ports"), scan_r, label, .Accent, false).clicked && active { desk.Net.scan_ports(d.ip) }
+    }
+    if web is .Some(w) {
+        let resp = glass.pill_button(mut ui, gui.id("dev-open-web"), web_r, "Open in browser", .Glass, false)
+        ui.hover_text(resp, if may_tip(ui, resp) { url_of(d.ip, w) } else { "" })
+        if resp.clicked && active {
+            let url = url_of(d.ip, w)
+            desk.Pc.open(url)
+            cx.toast("Opening $url", false)
+        }
+    }
+    let can_wake = d.mac is .Some(_) && !d.online && !d.is_self
+    let (copy_r, wake_r) = split(row2, can_wake)
+    if glass.pill_button(mut ui, gui.id("dev-copy-ip"), copy_r, "Copy IP", .Glass, false).clicked && active {
+        ui.copy_text(texts.ip)
+        cx.toast("IP copied", false)
+    }
+    if can_wake && d.mac is .Some(mac) {
+        let resp = glass.pill_button(mut ui, gui.id("dev-wake"), wake_r, "Wake", .Glass, false)
+        ui.hover_text(resp, "Send a Wake-on-LAN packet")
+        if resp.clicked && active {
+            match desk.Net.wake(mac) {
+                .Ok(_) => cx.toast("Wake signal sent to ${texts.name}", false)
+                .Err(e) => cx.toast("Couldn't send wake signal: $e", true)
+            }
+        }
+    }
+}
+
+/// Renaming in place: a glass capsule with a text field. Enter or a click elsewhere saves, Escape cancels, an empty
+/// name goes back to the found one.
+priv fn rename_field(mut ui: gui.Ui, r: gui.Rect, mut st: State, d: net.Device, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let id = gui.id(RENAME_ID)
+    glass.glow(mut ui, r.expand(1.0), r.height() / 2.0 + 1.0, glass.rgba(glass.BLUE, 95), 18.0)
+    glass.capsule(mut ui, r, 0.7, .Some((glass.BLUE, 0.16)))
+    let space = gui.ltrb(r.left() + 12.0, r.center().y - 10.0, r.right() - 12.0, r.center().y + 10.0)
+    let done: Option<str> = .None
+    let .Some(rn) = std.mem.take(mut st.rename) else { return }
+    let _ = ui.text_field(space, id, mut rn.text, st.facts.auto, gui.FieldStyle { font: gui.font_sb(15.0), color: glass.TEXT, hint_color: glass.text3() })
+    if rn.fresh {
+        rn.fresh = false
+        ui.request_focus(id)
+        ui.select_all(id, rn.text)
+    } else if ui.lost_focus(id) {
+        // Not on Escape: `handle_keys` has ended the renaming before the field is drawn.
+        done = .Some(util.trim(rn.text).to_owned())
+    }
+    let .Some(name) = done else { st.rename = .Some(move rn); return }
+    let auto = st.facts.auto
+    if name.is_empty() {
+        if d.custom_name is .Some(_) {
+            desk.Net.rename(d.key, .None)
+            cx.toast("Name reset to $auto", false)
+        }
+        return
+    }
+    let same = if d.custom_name is .Some(old) { old == name } else { name == auto }
+    if same { return }
+    desk.Net.rename(d.key, .Some(name.clone()))
+    cx.toast("Renamed to $name", false)
+}
+
+priv fn fact(mut ui: gui.Ui, w: f32, key: str, value: str) { if !util.trim(value).is_empty() { let _ = netui.widgets.kv(mut ui, w, key, value, false) } }
+priv fn fact_of(mut ui: gui.Ui, w: f32, key: str, value: Option<str>) { if value is .Some(s) { fact(mut ui, w, key, s) } }
+
+priv fn detail_body(mut ui: gui.Ui, mut st: State, d: net.Device, i: u64, mut cx: pages.Cx) needs { os.Host, desk.All } {
+    let w = ui.available_width() - 8.0
+    latency_part(mut ui, w, d, mut st.line)
+    ui.add_space(8.0)
+    netui.widgets.divider(mut ui, w)
+
+    // Who it is.
+    let copied = ""
+    if netui.widgets.kv(mut ui, w, "IP address", st.texts[i].ip, true).1 {
+        ui.copy_text(st.texts[i].ip)
+        copied = "IP copied"
+    }
+    if d.mac is .Some(_) {
+        if netui.widgets.kv(mut ui, w, "MAC address", st.texts[i].mac, true).1 {
+            ui.copy_text(st.texts[i].mac)
+            copied = "MAC address copied"
+        }
+        if d.randomized_mac {
+            let (nr, _) = ui.allocate(w, 16.0, .Hover)
+            let _ = ui.text(gui.pos2(nr.right(), nr.top() + 6.0), .RightCenter, "Private (randomized) address", gui.font(11.5), glass.text3())
+            ui.add_space(4.0)
+        }
+    } else { let _ = netui.widgets.kv(mut ui, w, "MAC address", "Unknown", false) }
+    fact(mut ui, w, "Vendor", st.facts.vendor)
+    fact_of(mut ui, w, "Hostname", d.hostname)
+    fact_of(mut ui, w, "Bonjour name", d.mdns)
+    fact_of(mut ui, w, "NetBIOS name", d.netbios)
+    if d.upnp is .Some(u) { fact_of(mut ui, w, "Model", u.model) }
+    fact(mut ui, w, "Manufacturer", st.facts.maker)
+    fact(mut ui, w, "UPnP type", st.facts.upnp)
+    fact(mut ui, w, "OS guess", st.facts.os)
+    // A damaged file of known devices can say anything. Windows' dates end before this.
+    if d.first_seen > 0 { let _ = netui.widgets.kv(mut ui, w, "First seen", if d.first_seen < 1 << 38 { desk.Pc.format_start(d.first_seen) } else { "Unknown" }, false) }
+    let last = if d.online { "Now" } else if d.last_seen > 0 { capitalize(fmt.ago(d.last_seen)) } else { "Unknown" }
+    let _ = netui.widgets.kv(mut ui, w, "Last seen", last, false)
+
+    // What it advertises.
+    if !st.facts.services.is_empty() {
+        netui.widgets.divider(mut ui, w)
+        netui.widgets.section(mut ui, w, "Services")
+        chip_flow(mut ui, w, st.facts.services)
+        ui.add_space(6.0)
+    }
+
+    netui.widgets.divider(mut ui, w)
+    let (hr, _) = ui.allocate(w, 20.0, .Hover)
+    let _ = glass.caps(mut ui, hr.min.add(0.0, 2.0), "Open ports", glass.text2())
+    let state = match d.port_scan {
+        .Done { at } => "Scanned ${fmt.ago(at)}"
+        .Running { done, total } => if total > 0 { "Scanning… ${fmt.f0(done.to_f32() / total.to_f32() * 100.0)}%" } else { "Scanning…" }
+        .NotScanned => if d.ports.is_empty() { "" } else { "Quick check" }
+    }
+    let _ = ui.text(gui.pos2(hr.right(), hr.top() + 8.0), .RightCenter, state, gui.font(11.5), glass.text3())
+    if d.ports.is_empty() {
+        st.text.clear()
+        match d.port_scan {
+            .Done { .. } => st.text.push("No open ports found.")
+            .Running { .. } => st.text.push("Looking for open ports…")
+            .NotScanned => {
+                st.text.push("Not scanned yet. Scan ports checks ")
+                std.text.push_u64(mut st.text, net.ports.SCAN_LIST.len())
+                st.text.push(" common services.")
+            }
+        }
+        let g = words(mut ui, mut st.job, st.text, w, gui.font(12.0), glass.text3(), 3, false)
+        let (r, _) = ui.allocate(w, g.size().y + 6.0, .Hover)
+        ui.galley(r.min.add(0.0, 2.0), g)
+    }
+    for port in d.ports {
+        if port_row(mut ui, w, st.texts[i].ip, port) {
+            ui.copy_text("${st.texts[i].ip}:${port.port}")
+            copied = "Address copied"
+        }
+    }
+    ui.add_space(6.0)
+    if !copied.is_empty() { cx.toast(copied, false) }
+}
+
+/// Live latency: the hub pings the selected device about once a second. `line` is scratch space.
+priv fn latency_part(mut ui: gui.Ui, w: f32, d: net.Device, mut line: Vec<f32>) {
+    let (r, _) = ui.allocate(w, 98.0, .Hover)
+    let _ = glass.caps(mut ui, r.min, "Latency", glass.text2())
+    let n = d.ping_hist.len()
+    let newest: Option<f32> = d.ping_hist.get_cloned(n.saturating_sub(1))
+    let cur = if newest is .Some(x) { newest } else { latency(d) }
+    if newest is .Some(x) && !std.f32.is_finite(x) {
+        let _ = ui.text(r.min.add(0.0, 18.0), .LeftTop, "No reply", gui.font_sb(20.0), glass.text2())
+    } else {
+        let text = fmt.ms(cur)
+        let (num, unit) = util.split_once(text, " ") ?? (text, "")
+        let _ = glass.big_value(mut ui, r.min.add(-1.0, 16.0), num, unit, 24.0)
+    }
+    let ok: u64 = 0
+    let sum: f32 = 0.0
+    for x in d.ping_hist { if std.f32.is_finite(x) { ok += 1; sum += x } }
+    if n > 0 {
+        let loss = (n - ok).to_f32() / n.to_f32() * 100.0
+        if ok > 0 { let _ = ui.text(gui.pos2(r.right(), r.top() + 26.0), .RightCenter, "avg ${fmt.ms(.Some(sum / ok.to_f32()))}", gui.font_sb(12.5), glass.TEXT) }
+        let col = if ok == n { glass.text2() } else if loss < 10.0 { AMBER } else { glass.RED }
+        let _ = ui.text(gui.pos2(r.right(), r.top() + 44.0), .RightCenter, "${fmt.f0(loss)}% loss", gui.font(12.0), col)
+    }
+    let sr = gui.ltrb(r.left(), r.top() + 58.0, r.right(), r.bottom() - 2.0)
+    if ok > 0 { latency_spark(mut ui, sr, d.ping_hist, mut line); return }
+    let _ = ui.text(gui.pos2(sr.left(), sr.center().y), .LeftCenter, if n == 0 { "Measuring…" } else { "Not responding to ping" }, gui.font(12.0), glass.text3())
+}
+
+/// The latencies as one line. It passes over pings without an answer, which get a red tick, so its glowing head stays
+/// on the last real answer.
+priv fn latency_spark(mut ui: gui.Ui, r: gui.Rect, vals: [f32], mut line: Vec<f32>) {
+    let n = vals.len()
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let top: f32 = 2.0
+    for i in 0..n {
+        if !std.f32.is_finite(vals[i]) { continue }
+        if first is .None { first = .Some(i) }
+        last = i
+        top = std.f32.max(top, vals[i])
+    }
+    let .Some(from) = first else { return }
+    if !r.is_positive() { return }
+    let max = top * 1.25
+    let dx = r.width() / (std.num.max(net.NET_HIST, 2) - 1).to_f32()
+    for i in 0..n {
+        if std.f32.is_finite(vals[i]) { continue }
+        let x = r.right() - (n - 1 - i).to_f32() * dx
+        ui.segment(gui.pos2(x, r.bottom() - 6.0), gui.pos2(x, r.bottom()), gui.stroke(1.6, glass.rgba(glass.RED, 210)))
+    }
+    let x_last = r.right() - (n - 1 - last).to_f32() * dx
+    if last == from {
+        let c = gui.pos2(x_last, r.bottom() - std.f32.clamp(vals[last] / max, 0.0, 1.0) * r.height())
+        glass.glow(mut ui, gui.rect_around(c, 10.0, 10.0), 5.0, glass.rgba(glass.TEAL, 140), 12.0)
+        ui.disc(c, 2.6, glass.TEAL)
+        return
+    }
+    line.clear()
+    for i in from..last + 1 { line.push(vals[i]) }
+    bridge(mut line)
+    let sub = gui.ltrb(r.right() - (n - 1 - from).to_f32() * dx, r.top(), x_last, r.bottom())
+    glass.sparkline(mut ui, sub, line, max, line.len(), glass.TEAL)
+}
+
+/// Fills gaps (not finite) with a straight line between the values beside them. The first value and the last are there.
+priv fn bridge(mut line: Vec<f32>) {
+    let prev: u64 = 0
+    for i in 1..line.len() {
+        if !std.f32.is_finite(line[i]) { continue }
+        let (a, b) = (line[prev], line[i])
+        for k in prev + 1..i { line[k] = a + (b - a) * (k - prev).to_f32() / (i - prev).to_f32() }
+        prev = i
+    }
+}
+
+/// An open port: number, service, and what it said by itself. True when it is clicked, which copies "ip:port".
+priv fn port_row(mut ui: gui.Ui, w: f32, ip: str, port: net.OpenPort) -> bool {
+    let (r, resp) = ui.allocate(w, 26.0, .Click)
+    if resp.hovered {
+        ui.rect(r.expand2(4.0, 0.0), 8.0, glass.white(10))
+        ui.set_cursor(.Copy)
+    }
+    let cy = r.center().y
+    let _ = ui.text(gui.pos2(r.left() + 42.0, cy), .RightCenter, "${port.port}", gui.font_sb(12.5), glass.TEXT)
+    let g = if port.service.is_empty() { glass.elided(mut ui, net.ports.name(port.port) ?? "unknown", 72.0, gui.font(12.5), glass.text2()) } else { glass.elided(mut ui, port.service, 72.0, gui.font(12.5), glass.text2()) }
+    ui.galley(gui.pos2(r.left() + 54.0, cy - g.size().y / 2.0), g)
+    if port.banner is .Some(b) && !util.trim(b).is_empty() {
+        let x = r.left() + 132.0
+        let g = glass.elided(mut ui, util.trim(b), r.right() - x, gui.font(11.5), glass.text3())
+        ui.galley(gui.pos2(x, cy - g.size().y / 2.0), g)
+    }
+    let tip = ""
+    if may_tip(ui, resp) {
+        tip = "$ip:${port.port}"
+        if port.banner is .Some(b) { tip.push(" · "); tip.push(b) }
+    }
+    ui.hover_text(resp, tip)
+    resp.clicked
+}
+
+/// Glass chips on as many lines as they need.
+priv fn chip_flow(mut ui: gui.Ui, w: f32, items: [str]) {
+    let lines: u64 = 1
+    let x: f32 = 0.0
+    for s in items {
+        let cw = chip_width(mut ui, s)
+        if x > 0.0 && x + cw > w { lines += 1; x = 0.0 }
+        x += cw + 6.0
+    }
+    let (r, _) = ui.allocate(w, lines.to_f32() * 26.0, .Hover)
+    x = r.left()
+    let y = r.top() + 12.0
+    for s in items {
+        let cw = chip_width(mut ui, s)
+        if x > r.left() && x + cw > r.right() { x = r.left(); y += 26.0 }
+        let _ = netui.widgets.chip(mut ui, gui.pos2(x, y), s, gui.rgb(130, 142, 175), false)
+        x += cw + 6.0
+    }
+}
+
+priv fn chip_width(mut ui: gui.Ui, s: str) -> f32 { ui.line_of(s, gui.font_sb(11.0), glass.TEXT).size().x + 16.0 }
+
+/// A small pencil: the name can be changed.
+priv fn pencil(mut ui: gui.Ui, c: gui.Pos2, col: gui.Color) {
+    let d = gui.vec2(0.7071, -0.7071)
+    let n = gui.vec2(0.7071, 0.7071)
+    let tip = c.add(-4.6, 4.6)
+    let a = tip.plus(d.times(2.6))
+    let b = c.add(4.0, -4.0)
+    let side = n.times(1.7)
+    ui.polygon([a.plus(side), b.plus(side), b.minus(side), a.minus(side)], col, gui.NO_STROKE)
+    ui.polygon([tip, a.plus(side), a.minus(side)], col, gui.NO_STROKE)
+    let (across, back) = (side.times(1.2), d.times(1.8))
+    ui.segment(b.plus(across).minus(back), b.minus(across).minus(back), gui.stroke(1.0, gui.black(140)))
+}

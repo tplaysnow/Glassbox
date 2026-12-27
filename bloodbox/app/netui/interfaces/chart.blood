@@ -1,0 +1,199 @@
+/// The chart of Wi‑Fi channels: each network is a glowing dome over the channels it uses, as high as its signal is
+/// strong. Port of the bands and the chart of src/netui/interfaces.rs.
+namespace netui.interfaces
+
+@derive(Copy, Eq)
+priv enum Band { G24, G5, G6 }
+
+priv const BANDS: [Band; 3] = [.G24, .G5, .G6]
+
+priv fn band_of(n: net.WifiNetwork) -> Band {
+    if n.band_ghz >= 5.9 { .G6 } else if n.band_ghz >= 4.0 { .G5 } else if n.band_ghz > 0.0 || n.channel <= 14 { .G24 } else { .G5 }
+}
+
+priv fn ix(b: Band) -> u64 { match b { .G24 => 0, .G5 => 1, .G6 => 2 } }
+priv fn band_name(b: Band) -> str { match b { .G24 => "2.4 GHz", .G5 => "5 GHz", .G6 => "6 GHz" } }
+priv fn band_color(b: Band) -> gui.Color { match b { .G24 => glass.ORANGE, .G5 => glass.TEAL, .G6 => glass.PURPLE } }
+
+/// A shade of the band's colour for each network, so that curves on top of each other can be told apart.
+priv fn shade(b: Band, bssid: [u8; 6]) -> gui.Color {
+    let other = match b { .G24 => gui.rgb(255, 112, 67), .G5 => glass.BLUE, .G6 => gui.rgb(255, 55, 140) }
+    let h: u32 = 7
+    for x in bssid { h = h.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    glass.lerp_color(band_color(b), other, (h % 5).to_f32() / 8.0)
+}
+
+/// Where a channel is on the band's axis, in steps of 20 MHz (2.4 GHz: in channel numbers). On 5 GHz the unused
+/// channels between 64 and 100 are squeezed together.
+priv fn slot(b: Band, channel: u32) -> f32 {
+    let c = channel.to_f32()
+    match b {
+        .G24 => c
+        .G5 => if c <= 64.0 { (c - 36.0) / 4.0 } else if c < 100.0 { 7.0 + (c - 64.0) / 36.0 } else if c <= 144.0 { 8.0 + (c - 100.0) / 4.0 } else if c < 149.0 { 19.0 + (c - 144.0) / 5.0 } else { 20.0 + (c - 149.0) / 4.0 }
+        .G6 => (c - 1.0) / 4.0
+    }
+}
+
+/// Half the width of a network's curve, in slots. On 2.4 GHz channels overlap their neighbours.
+priv fn half_width(b: Band) -> f32 { if b == .G24 { 2.0 } else { 1.0 } }
+
+/// The part of the axis that is shown when the highest slot in use is `used`.
+priv fn domain(b: Band, used: f32) -> (f32, f32) {
+    match b {
+        .G24 => (-1.2, std.f32.max(used, 13.0) + 2.2)
+        .G5 => (-1.5, std.f32.max(used, 24.0) + 1.5)
+        .G6 => (-1.5, std.f32.max(used, 23.0) + 1.5)
+    }
+}
+
+priv const TICKS_5: [u32; 14] = [36, 44, 52, 60, 100, 108, 116, 124, 132, 140, 149, 157, 165, 173]
+
+/// The channels with a number below the axis, by position, and whether it is a main one. `.None` after the last.
+priv fn tick(b: Band, i: u64) -> Option<(u32, bool)> {
+    match b {
+        .G24 => if i < 14 { .Some((i.to_u32() + 1, i == 0 || i == 5 || i == 10)) } else { .None }
+        .G5 => if i < 14 { .Some((TICKS_5[i], i == 0 || i == 4 || i == 10)) } else { .None }
+        .G6 => if i < 60 { .Some((1 + 16 * i.to_u32(), false)) } else { .None }
+    }
+}
+
+/// A band's part of the chart.
+@derive(Copy)
+priv struct Section { at: gui.Rect, lo: f32, hi: f32 }
+
+priv fn Section.x(s: Section, slot: f32) -> f32 { s.at.left() + (slot - s.lo) / (s.hi - s.lo) * s.at.width() }
+
+/// The name of a network over its curve.
+@derive(Copy)
+priv struct Label { at: gui.Rect, i: u64, color: gui.Color }
+
+/// Height on the chart of a signal's strength.
+priv fn level(r: gui.Rect, dbm: f32, least: f32) -> f32 {
+    let (top, bottom) = (r.top() + 24.0, r.bottom() - 20.0)
+    bottom - std.f32.clamp((dbm + 95.0) / 70.0, least, 1.0) * (bottom - top)
+}
+
+/// What is behind the curves: the bands with their channels, and lines for −40, −60 and −80 dBm. The band at 6 GHz is
+/// there only if a network uses it.
+priv fn chart_frame(mut ui: gui.Ui, r: gui.Rect, nets: [net.WifiNetwork], mut taken: Vec<gui.Rect>) -> [Section; 3] {
+    let count: u64 = 2
+    for n in nets { if band_of(n) == .G6 { count = 3 } }
+    let (top, bottom) = (r.top() + 24.0, r.bottom() - 20.0)
+    let axis = r.left() + 30.0
+    let gap: f32 = 18.0
+    let unit = (r.width() - 30.0 - gap * (count - 1).to_f32()) / (if count == 3 { 1.0 + 1.35 + 1.0 } else { 1.0 + 1.35 })
+    for i in 0..3u64 { let _ = ui.text(gui.pos2(axis - 8.0, level(r, -40.0 - 20.0 * i.to_f32(), 0.0)), .RightCenter, ["−40", "−60", "−80"][i], gui.font(10.0), glass.text3()) }
+    let _ = ui.text(gui.pos2(axis - 8.0, bottom), .RightCenter, "dBm", gui.font(9.5), glass.text3())
+    let out: [Section; 3] = [Section { at: r, lo: 0.0, hi: 1.0 }; 3]
+    let x = axis
+    for i in 0..count {
+        let b = BANDS[i]
+        let at = gui.ltrb(x, top, x + unit * (if b == .G5 { 1.35 } else { 1.0 }), bottom)
+        let used: f32 = 0.0
+        for n in nets { if band_of(n) == b { used = std.f32.max(used, slot(b, n.channel)) } }
+        let (lo, hi) = domain(b, used)
+        let s = Section { at, lo, hi }
+        netui.overview.legend_dot(mut ui, gui.pos2(at.left() + 4.0, r.top() + 8.0), band_color(b))
+        let _ = glass.caps(mut ui, gui.pos2(at.left() + 13.0, r.top() + 2.0), band_name(b), glass.text2())
+        for k in 0..3u64 {
+            let y = level(r, -40.0 - 20.0 * k.to_f32(), 0.0)
+            ui.dashed_line([gui.pos2(at.left(), y), gui.pos2(at.right(), y)], gui.stroke(1.0, glass.white(12)), 3.0, 5.0)
+        }
+        ui.segment(gui.pos2(at.left(), bottom), gui.pos2(at.right(), bottom), gui.stroke(1.0, glass.white(34)))
+        // The main channels first, then those that still fit between them.
+        taken.clear()
+        numbers(mut ui, b, s, true, mut taken)
+        numbers(mut ui, b, s, false, mut taken)
+        out[i] = s
+        x = at.right() + gap
+    }
+    out
+}
+
+/// The numbers of the main channels, or of the others. One that would touch another is left out.
+priv fn numbers(mut ui: gui.Ui, b: Band, s: Section, main: bool, mut taken: Vec<gui.Rect>) {
+    let bottom = s.at.bottom()
+    let i: u64 = 0
+    while tick(b, i) is .Some(t) {
+        i += 1
+        if t.1 != main || slot(b, t.0) > s.hi - (if b == .G24 { 2.0 } else { 0.5 }) { continue }
+        let x = s.x(slot(b, t.0))
+        ui.segment(gui.pos2(x, bottom), gui.pos2(x, bottom + 3.0), gui.stroke(1.0, glass.white(30)))
+        let g = ui.line_of("${t.0}", gui.font(10.0), glass.text3())
+        let at = gui.rect_around(gui.pos2(x, bottom + 4.0 + g.size().y / 2.0), g.size().x, g.size().y)
+        if (taken.any { o => o.expand2(5.0, 0.0).intersects(at) }) { continue }
+        taken.push(at)
+        ui.galley(at.min, g)
+    }
+}
+
+/// Points of a curve.
+priv const STEPS: u64 = 28
+
+/// `lit`: the network under the pointer or the selected one. The others are faint then.
+priv fn chart(mut ui: gui.Ui, r: gui.Rect, nets: [net.WifiNetwork], lit: Option<[u8; 6]>, mut air: Air) needs { os.Crt } {
+    let sections = chart_frame(mut ui, r, nets, mut air.taken)
+    // Weak ones first, so that strong ones are on top; the connected one above them, and the lit one last.
+    air.drawn.clear()
+    for i in 0..nets.len() { air.drawn.push(i) }
+    air.drawn.sort_by_key { i => (if lit is .Some(x) && x == nets[i].bssid { 1i64 << 41 } else { 0i64 }) + (if nets[i].connected { 1i64 << 40 } else { 0i64 }) + nets[i].rssi.to_i64() }
+    air.labels.clear()
+    for i in air.drawn { dome(mut ui, r, nets[i], i, sections[ix(band_of(nets[i]))], lit, mut air.labels) }
+    // The strongest takes its place first; names that would touch another are left out.
+    air.taken.clear()
+    for k in 0..air.labels.len() {
+        let l = air.labels[air.labels.len() - 1 - k]
+        if l.at.top() < r.top() + 14.0 || (air.taken.any { o => o.expand(2.0).intersects(l.at) }) { continue }
+        air.taken.push(l.at)
+        let g = glass.elided(mut ui, name_of(nets[l.i]), l.at.width(), gui.font(10.5), l.color)
+        ui.galley(l.at.min, g)
+    }
+}
+
+priv fn name_of(n: net.WifiNetwork) -> view str { if n.ssid.is_empty() { "Hidden" } else { n.ssid } }
+
+/// A network's curve. Its name goes to `labels`, for later.
+priv fn dome(mut ui: gui.Ui, r: gui.Rect, n: net.WifiNetwork, i: u64, s: Section, lit: Option<[u8; 6]>, mut labels: Vec<Label>) needs { os.Crt } {
+    let (top, bottom) = (r.top() + 24.0, r.bottom() - 20.0)
+    let b = band_of(n)
+    let c = slot(b, n.channel)
+    let (x0, x1) = (s.x(c - half_width(b)), s.x(c + half_width(b)))
+    let peak = level(r, n.rssi.to_f32(), 0.04)
+    let is_lit = lit is .Some(x) && x == n.bssid
+    let focus = is_lit || lit is .None
+    let strong = is_lit || n.connected
+    let k: f32 = if focus { 1.0 } else { 0.28 }
+    let color = shade(b, n.bssid)
+
+    let old = ui.clip
+    ui.clip = gui.ltrb(s.at.left() - 1.0, r.top(), s.at.right() + 1.0, bottom + 0.5).intersect(old)
+    let points = ui.take_points()
+    for j in 0..STEPS + 1 {
+        let t = -1.0 + 2.0 * j.to_f32() / STEPS.to_f32()
+        let h = os.Crt.powf(std.f32.max(1.0 - t * t, 0.0), 0.55)
+        points.push(gui.pos2(x0 + (x1 - x0) * (t + 1.0) / 2.0, bottom - (bottom - peak) * h))
+    }
+    ui.begin_mesh()
+    for p in points {
+        let lift = (bottom - p.y) / std.f32.max(bottom - top, 1.0)
+        ui.vertex(p, glass.rgba(color, ((26.0 + 50.0 * lift) * k).to_u8()))
+        ui.vertex(gui.pos2(p.x, bottom), glass.rgba(color, 0))
+    }
+    for j in 0..STEPS.to_u32() {
+        ui.triangle(2 * j, 2 * j + 1, 2 * j + 2)
+        ui.triangle(2 * j + 1, 2 * j + 3, 2 * j + 2)
+    }
+    ui.end_mesh()
+    ui.line(points, gui.stroke(if strong { 8.0 } else { 6.0 }, glass.rgba(color, ((if strong { 46.0f32 } else { 26.0 }) * k).to_u8())))
+    let bright = glass.lerp_color(color, gui.WHITE, if strong { 0.45 } else { 0.25 })
+    ui.line(points, gui.stroke(if strong { 2.2 } else { 1.5 }, glass.rgba(bright, (255.0 * std.f32.max(k, 0.45)).to_u8())))
+    ui.give_points(move points)
+    ui.clip = old
+
+    if !strong && (!focus || n.ssid.is_empty()) { return }
+    let size = ui.line_of(name_of(n), gui.font(10.5), glass.TEXT).size()
+    let w = std.f32.min(size.x, 96.0)
+    // Not `clamp`: that ends the app if a band is narrower than its name.
+    let x = std.f32.min(std.f32.max((x0 + x1) / 2.0, s.at.left() + w / 2.0), s.at.right() - w / 2.0)
+    labels.push(Label { at: gui.rect_at(gui.pos2(x - w / 2.0, peak - 4.0 - size.y), w, size.y), i, color: if strong { glass.TEXT } else { glass.lerp_color(color, gui.WHITE, 0.55) } })
+}

@@ -1,0 +1,449 @@
+/// Windows' GPU performance counters (the data behind Task Manager's per-process GPU columns): how long each
+/// process kept each engine busy ("GPU Engine" Running Time) and the memory it uses ("GPU Process Memory").
+/// Read as raw values for every instance through PerfLib V2 (what PDH uses underneath, at about half the
+/// cost); busy percentages are computed here from two samples. Queries are open only while they are needed.
+/// Port of `src/gpu/procs.rs`.
+namespace gpu.procs
+
+/// A parsed counter instance name: "pid_1234_luid_0x00000000_0x0000D1C6_phys_0_eng_3_engtype_Copy".
+@derive(Copy, Eq, Show)
+pub struct Instance {
+    pub pid: u32
+    /// Adapter LUID as `Gpu.key`.
+    pub key: u64
+    pub phys: u32
+    /// Node index (engine counters only).
+    pub node: Option<u32>
+}
+
+/// Parses a GPU counter instance name in UTF-16, as Windows hands it over (one pass, no copies: this runs for
+/// every one of ~1000 instances each sample). None for names of another shape. The name ends at a NUL or with
+/// the slice.
+pub fn parse_name(s: [u8]) -> Option<Instance> {
+    let at: u64 = 0
+    if !skip(s, mut at, b"pid_") { return .None }
+    let .Some(pid) = digits(s, mut at, 10, 10) else { return .None }
+    if !skip(s, mut at, b"_luid_0x") { return .None }
+    let .Some(high) = digits(s, mut at, 16, 8) else { return .None }
+    if !skip(s, mut at, b"_0x") { return .None }
+    let .Some(low) = digits(s, mut at, 16, 8) else { return .None }
+    if !skip(s, mut at, b"_phys_") { return .None }
+    let .Some(phys) = digits(s, mut at, 10, 10) else { return .None }
+    let node: Option<u32> = .None
+    if skip(s, mut at, b"_eng_") {
+        node = digits(s, mut at, 10, 10)
+        if node is .None { return .None }
+    }
+    .Some(Instance { pid, key: (high.to_u64() << 32) | low.to_u64(), phys, node })
+}
+
+/// Moves `at` past `lit` (lowercase ASCII; the name may use any case).
+priv fn skip(s: [u8], mut at: u64, lit: [u8]) -> bool {
+    if s.len() < at + lit.len() * 2 { return false }
+    for i in 0..lit.len() {
+        if s[at + i * 2 + 1] != 0 || std.text.ascii_lower(s[at + i * 2]) != lit[i] { return false }
+    }
+    at += lit.len() * 2
+    true
+}
+
+/// The number at `at`: at most `max` digits, and it must fit.
+priv fn digits(s: [u8], mut at: u64, radix: u32, max: u64) -> Option<u32> {
+    let v: u64 = 0
+    let n: u64 = 0
+    while at + 1 < s.len() && s[at + 1] == 0 {
+        let c = s[at]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if radix == 16 && std.text.is_ascii_hexdigit(c) { (c | 0x20) - 'a' + 10 } else { break }
+        v = v * radix.to_u64() + d.to_u64()
+        n += 1
+        at += 2
+        if n > max || v > 0xFFFF_FFFF { return .None }
+    }
+    if n > 0 { .Some(v.to_u32()) } else { .None }
+}
+
+/// How busy one process kept one node of one GPU since the previous sample, in percent.
+@derive(Copy, Eq, Show)
+pub struct Busy { pub pid: u32, pub key: u64, pub node: u32, pub pct: f32 }
+
+/// Memory one process uses on one GPU, in bytes.
+@derive(Copy, Eq, Show)
+pub struct ProcMem {
+    pub pid: u32
+    pub key: u64
+    pub dedicated: u64 = 0
+    pub shared: u64 = 0
+    /// Resident in the GPU's own (local) memory: the fallback when "dedicated" is implausible.
+    pub local: u64 = 0
+}
+
+/// How long one process has kept one node of one GPU busy so far (100 ns units).
+@derive(Copy)
+pub struct RunTime { pub pid: u32, pub node: u32, pub key: u64, pub total: i64 }
+
+/// Where the same process and node is in `v`, looking from `hint` on, or `v.len()`. Windows lists instances in
+/// the same order each time, so it is nearly always at `hint` or just after it.
+priv fn find_run(v: [RunTime], r: RunTime, hint: u64) -> u64 {
+    for i in hint..v.len() { if v[i].pid == r.pid && v[i].node == r.node && v[i].key == r.key { return i } }
+    for i in 0..std.num.min(hint, v.len()) { if v[i].pid == r.pid && v[i].node == r.node && v[i].key == r.key { return i } }
+    v.len()
+}
+
+/// Busy percentages from two samples of cumulative running time. An instance that appeared in between (a new
+/// process or device) ran at most for the whole interval, so its total counts if it fits; counters that went
+/// backwards count 0.
+pub fn busy_from(prev: [RunTime], cur: [RunTime], wall_100ns: i64, mut out: Vec<Busy>) {
+    out.clear()
+    if wall_100ns <= 0 { return }
+    let hint: u64 = 0
+    for r in cur {
+        let i = find_run(prev, r, hint)
+        let delta: i64 = if i < prev.len() { hint = i + 1; r.total - prev[i].total } else if r.total <= wall_100ns { r.total } else { 0 }
+        if delta > 0 {
+            let pct = std.f64.min(delta.to_f64() * 100.0 / wall_100ns.to_f64(), 100.0).to_f32()
+            out.push(Busy { pid: r.pid, key: r.key, node: r.node, pct })
+        }
+    }
+}
+
+/// One process on one GPU, while the list is put together.
+@derive(Copy)
+priv struct Slot { gpu: u64, mem: ProcMem }
+
+/// Buffers for `aggregate`, kept between samples.
+pub struct Tally {
+    /// (GPU's position, pid) -> position in `slots`.
+    priv index: Map<u64, u64> = Map.new()
+    priv slots: Vec<Slot> = []
+    /// `width` percentages per slot, one for each engine type.
+    priv sums: Vec<f32> = []
+}
+
+pub fn Tally.new() -> Tally { Tally {} }
+
+priv fn slot(mut t: Tally, gpu: u64, pid: u32, key: u64, width: u64) -> u64 {
+    let id = (gpu << 32) | pid.to_u64()
+    if t.index.lookup(id) is .Some(i) { return i }
+    let i = t.slots.len()
+    t.index.insert(id, i)
+    t.slots.push(Slot { gpu, mem: ProcMem { pid, key } })
+    for _ in 0..width { t.sums.push(0.0) }
+    i
+}
+
+/// Per process and GPU: the busiest engine type (summing the nodes of one type) and the memory in use.
+/// GPUs not in `gpus` are ignored; processes using nothing are left out; sorted busiest first.
+pub fn aggregate(gpus: [gpu.Live], busy: [Busy], mem: [ProcMem], mut t: Tally, mut out: Vec<gpu.GpuProc>) {
+    t.index.clear()
+    t.slots.clear()
+    t.sums.clear()
+    out.clear()
+    let width: u64 = 0
+    for l in gpus { width = std.num.max(width, l.gpu.engines.len()) }
+    for b in busy {
+        let g = position(gpus, b.key)
+        if b.pid == 0 || g == gpus.len() || b.node.to_u64() >= gpus[g].node_group.len() { continue }
+        let group = gpus[g].node_group[b.node.to_u64()]
+        if group < gpus[g].gpu.engines.len() { t.sums[slot(mut t, g, b.pid, b.key, width) * width + group] += b.pct }
+    }
+    for m in mem {
+        let g = position(gpus, m.key)
+        if m.pid == 0 || g == gpus.len() { continue }
+        let i = slot(mut t, g, m.pid, m.key, width)
+        t.slots[i].mem.dedicated += m.dedicated
+        t.slots[i].mem.shared += m.shared
+        t.slots[i].mem.local += m.local
+    }
+    for i in 0..t.slots.len() {
+        let s = t.slots[i]
+        let g = gpus[s.gpu].gpu
+        let best: u64 = 0
+        let util: f32 = 0.0
+        for e in 0..g.engines.len() {
+            let v = t.sums[i * width + e]
+            if v > util { best = e; util = v }
+        }
+        util = std.f32.min(util, 100.0)
+        // Some processes report more "dedicated" memory than the card has (reserved address space, shared
+        // allocations): then what is resident in the card's memory is the honest number.
+        let dedicated = if g.dedicated_total is .Some(total) && s.mem.dedicated > total { std.num.min(s.mem.local, total) } else { s.mem.dedicated }
+        // Rounded away: a process at 0.0 % with no memory isn't using the GPU.
+        if util < 0.05 && dedicated == 0 && s.mem.shared == 0 { continue }
+        let engine = if util >= 0.05 { g.engines[best].name.clone() } else { "" }
+        out.push(gpu.GpuProc { pid: s.mem.pid, gpu: s.mem.key, util, engine: move engine, dedicated, shared: s.mem.shared })
+    }
+    sort_procs(mut out)
+}
+
+/// Where the GPU with this key is, or `gpus.len()`.
+priv fn position(gpus: [gpu.Live], key: u64) -> u64 {
+    for i in 0..gpus.len() { if gpus[i].gpu.key == key { return i } }
+    gpus.len()
+}
+
+/// Busiest first, then by dedicated memory; ties by pid so rows don't jump around.
+pub fn sort_procs(mut v: Vec<gpu.GpuProc>) { v.sort_unstable_by { a, b => order(a, b) } }
+
+priv fn order(a: gpu.GpuProc, b: gpu.GpuProc) -> Ordering {
+    util.cmp_f32(b.util, a.util).then(b.dedicated.cmp(a.dedicated)).then(b.shared.cmp(a.shared)).then(a.pid.cmp(b.pid)).then(a.gpu.cmp(b.gpu))
+}
+
+// ------------------------------------------------------------------ PerfLib V2
+
+/// The "GPU Engine" and "GPU Process Memory" counter sets of Windows' GPU performance counters (dxgmms2).
+priv const ENGINE_SET: os.Guid = os.Guid { a: 0x978C_167D, b: 0x4764, c: 0x4D9C, d: [0x98, 0x24, 0x14, 0x74, 0x73, 0x51, 0xDC, 0x81] }
+priv const MEMORY_SET: os.Guid = os.Guid { a: 0xF802_502B, b: 0x77B4, c: 0x4713, d: [0x81, 0xB3, 0x3B, 0xE0, 0x57, 0x59, 0xDA, 0x5D] }
+priv const ERROR_NOT_ENOUGH_MEMORY: u32 = 8
+priv const REG_COUNTERSET_ENGLISH_NAME: u32 = 9
+priv const REG_COUNTER_ENGLISH_NAMES: u32 = 10
+priv const MULTIPLE_INSTANCES: u32 = 4
+/// Results never need more than this.
+priv const MAX_BYTES: u64 = 128 << 20
+
+/// Counters of one counter set, every instance, read straight from Windows' performance library (PerfLib
+/// V2): what PDH does underneath, at about half the cost for a thousand instances.
+pub struct CounterSet {
+    /// The query, or 0 when it isn't open.
+    priv h: u64 = 0
+    /// Reused result buffer, and how much of it is valid.
+    priv buf: Vec<u8> = []
+    priv len: u64 = 0
+}
+
+/// What Windows knows about a counter set.
+priv fn set_info(set: os.Guid, what: u32) -> Option<Vec<u8>> needs { os.Host } {
+    let buf: Vec<u8> = Vec.zeroed_u8(4096)
+    for _ in 0..4u64 {
+        let needed: u32 = 0
+        let room = buf.len().to_u32()
+        match os.Graphics.counter_set_info(.None, set, what, 0, mut buf, room, mut needed) {
+            0 => { return .Some(buf) }
+            ERROR_NOT_ENOUGH_MEMORY | os.ERROR_MORE_DATA => { buf.resize_u8(needed.to_u64() + 64, 0) }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+/// The NUL-terminated UTF-16 text at `off` of `b`, if it fits.
+priv fn wide_in(b: [u8], off: u64) -> Option<str> {
+    let units: Vec<u16> = []
+    let i = off
+    while i + 1 < b.len() {
+        let c = std.bytes.load_u16_le(b, i)
+        if c == 0 { return .Some(os.from_wide(units)) }
+        units.push(c)
+        i += 2
+    }
+    .None
+}
+
+/// Bytes `at` to `at + 4` of `b` as a number, or 0 past the end.
+priv fn u32_in(b: [u8], at: u64) -> u32 { if at + 4 <= b.len() { std.bytes.load_u32_le(b, at) } else { 0 } }
+
+/// (counter id, English name) of every counter in a set.
+priv fn counter_names(set: os.Guid) -> Vec<(u32, str)> needs { os.Host } {
+    let .Some(b) = set_info(set, REG_COUNTER_ENGLISH_NAMES) else { return [] }
+    let out: Vec<(u32, str)> = []
+    // A header (size, count), then (counter id, offset of its name) pairs.
+    for i in 0..std.num.min(u32_in(b, 4).to_u64(), (b.len() - 8) / 8) {
+        let at = 8 + i * 8
+        if wide_in(b, u32_in(b, at + 4).to_u64()) is .Some(name) { out.push((u32_in(b, at), name.clone())) }
+    }
+    out
+}
+
+/// The counter set's id: the known one, or looked up by English name (should another Windows build use
+/// another id).
+priv fn find_set(known: os.Guid, name: str) -> Option<os.Guid> needs { os.Host } {
+    if !counter_names(known).is_empty() { return .Some(known) }
+    let ids: Vec<os.Guid> = Vec.filled(512, os.Guid {})
+    let n: u32 = 0
+    if os.Graphics.counter_sets(.None, mut ids, 512, mut n) != 0 { return .None }
+    for i in 0..std.num.min(n.to_u64(), ids.len()) {
+        if set_info(ids[i], REG_COUNTERSET_ENGLISH_NAME) is .Some(b) && wide_in(b, 0) is .Some(s) && same_name(s, name) { return .Some(ids[i]) }
+    }
+    .None
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// Opens a query for these counters (English names) of every instance; not open if any is missing.
+priv fn open_set(known: os.Guid, name: str, counters: [str]) -> CounterSet needs { os.Host } {
+    let .Some(set) = find_set(known, name) else { return CounterSet {} }
+    let names = counter_names(set)
+    let cs = CounterSet {}
+    if os.Graphics.open_query(.None, mut cs.h) != 0 || cs.h == 0 { return CounterSet {} }
+    for want in counters {
+        let id: Option<u32> = .None
+        for (i, n) in names { if id is .None && same_name(n, want) { id = .Some(i) } }
+        let added = false
+        if id is .Some(counter) {
+            let r = os.CounterRequest { set, counter }
+            added = os.Graphics.add_counter(cs.h, mut r, r.size) == 0 && r.status == 0
+        }
+        if !added { cs.close(); break }
+    }
+    cs
+}
+
+pub fn CounterSet.is_open(c: CounterSet) -> bool { c.h != 0 }
+
+/// Ends the query and gives its memory back.
+priv fn CounterSet.close(mut c: CounterSet) needs { os.Host } {
+    if c.h != 0 { let _ = os.Graphics.close_query(c.h) }
+    c = CounterSet {}
+}
+
+/// Reads every counter now.
+priv fn CounterSet.query(mut c: CounterSet) -> bool needs { os.Host } {
+    for _ in 0..4u64 {
+        let needed: u32 = 0
+        let room = c.buf.len().to_u32()
+        match os.Graphics.query_data(c.h, mut c.buf, room, mut needed) {
+            0 => {
+                c.len = std.num.min(needed.to_u64(), c.buf.len())
+                return true
+            }
+            // Leave headroom for instances that appear meanwhile.
+            ERROR_NOT_ENOUGH_MEMORY | os.ERROR_MORE_DATA => {
+                let want = std.num.max(needed.to_u64() + 16384, c.buf.len() * 2)
+                c.buf.resize_u8(std.num.min(want, MAX_BYTES), 0)
+            }
+            _ => { break }
+        }
+    }
+    c.len = 0
+    false
+}
+
+/// Calls `f(instance name, value)` for every instance of the `slot`-th counter of the last query.
+priv fn CounterSet.for_each(c: CounterSet, slot: u64, f: ([u8], u64) -> ()) {
+    let b = c.buf.view_of()[0..c.len]
+    // PERF_DATA_HEADER, then one block per counter: PERF_COUNTER_HEADER (status, type, size) + data.
+    let off: u64 = 48
+    if slot >= u32_in(b, 4).to_u64() { return }
+    for _ in 0..slot {
+        if off + 12 > b.len() { return }
+        off += u32_in(b, off + 8).to_u64()
+    }
+    if off + 24 > b.len() || u32_in(b, off) != 0 || u32_in(b, off + 4) != MULTIPLE_INSTANCES { return }
+    let end = std.num.min(off + u32_in(b, off + 8).to_u64(), b.len())
+    // PERF_MULTI_INSTANCES (total size, count), then per instance: PERF_INSTANCE_HEADER (size including the
+    // name that follows, id), PERF_COUNTER_DATA (data size, block size), the value.
+    let count = u32_in(b, off + 20)
+    let p = off + 24
+    for _ in 0..count {
+        let head = u32_in(b, p).to_u64()
+        let bytes = u32_in(b, p + head).to_u64()
+        let block = u32_in(b, p + head + 4).to_u64()
+        let data = p + head + 8
+        if head < 8 || block < 8 || data + bytes > end { return }
+        f(b[p + 8..p + head], if bytes == 8 { std.bytes.load_u64_le(b, data) } else if bytes == 4 { u32_in(b, data).to_u64() } else { 0 })
+        p += head + block
+    }
+}
+
+/// Busy percentages over a shorter time than this (seconds) are mostly noise: such a sample is skipped.
+priv const MIN_WINDOW: f64 = 0.15
+
+/// Per-process engine running times: open while GPU busy times or the process list are needed.
+pub struct EngineTimes {
+    priv q: CounterSet = CounterSet {}
+    priv prev: Vec<RunTime> = []
+    priv cur: Vec<RunTime> = []
+    priv last: Option<os.Instant> = .None
+}
+
+/// Opens the query and takes the baseline sample. It isn't open if Windows' GPU counters aren't available.
+pub fn EngineTimes.open() -> EngineTimes needs { os.Host } {
+    let e = EngineTimes { q: open_set(ENGINE_SET, "GPU Engine", ["Running Time"]) }
+    let none: Vec<Busy> = []
+    if e.is_open() { let _ = e.sample(mut none) }
+    e
+}
+
+pub fn EngineTimes.closed() -> EngineTimes { EngineTimes {} }
+
+pub fn EngineTimes.is_open(e: EngineTimes) -> bool { e.q.is_open() }
+
+pub fn EngineTimes.close(mut e: EngineTimes) needs { os.Host } {
+    e.q.close()
+    e = EngineTimes {}
+}
+
+/// Takes a sample; `out` gets every (process, GPU, node) that was busy since the previous one.
+/// False (and `out` empty) for the first sample, one too soon after the previous (that one stays the
+/// baseline), or when the counters couldn't be read.
+pub fn EngineTimes.sample(mut e: EngineTimes, mut out: Vec<Busy>) -> bool needs { os.Host } {
+    out.clear()
+    let now = os.now()
+    if e.last is .Some(t) && now.since(t) < MIN_WINDOW { return false }
+    if !e.q.query() {
+        e.last = .None
+        return false
+    }
+    std.mem.swap(mut e.prev, mut e.cur)
+    e.cur.clear()
+    collect(e.q, mut e.cur)
+    let ok = e.last is .Some(_)
+    if e.last is .Some(t) { busy_from(e.prev, e.cur, ((now.ns - t.ns) / 100).to_i64(), mut out) }
+    e.last = .Some(now)
+    ok
+}
+
+/// The running time of every engine instance of the last query.
+priv fn collect(q: CounterSet, mut out: Vec<RunTime>) {
+    q.for_each(0) { name, v =>
+        if parse_name(name) is .Some(i) && i.phys == 0 && i.node is .Some(node) {
+            out.push(RunTime { pid: i.pid, node, key: i.key, total: std.num.min(v, 0x7FFF_FFFF_FFFF_FFFF).to_i64() })
+        }
+    }
+}
+
+/// Per-process GPU memory: open only while the Processes page is on screen.
+pub struct Memory { priv q: CounterSet = CounterSet {}, pub rows: Vec<ProcMem> = [] }
+
+pub fn Memory.open() -> Memory needs { os.Host } {
+    Memory { q: open_set(MEMORY_SET, "GPU Process Memory", ["Dedicated Usage", "Shared Usage", "Local Usage"]) }
+}
+
+pub fn Memory.closed() -> Memory { Memory {} }
+
+pub fn Memory.is_open(m: Memory) -> bool { m.q.is_open() }
+
+pub fn Memory.close(mut m: Memory) needs { os.Host } {
+    m.q.close()
+    m = Memory {}
+}
+
+/// Reads every process's memory into `rows`; none when it isn't open or can't be read.
+pub fn Memory.sample(mut m: Memory) needs { os.Host } {
+    m.rows.clear()
+    if !m.is_open() || !m.q.query() { return }
+    for slot in 0..3u64 { add_memory(m.q, slot, mut m.rows) }
+}
+
+/// Adds the `slot`-th counter to the rows. Every counter lists the same processes in the same order, so a
+/// process's row is nearly always the next one.
+priv fn add_memory(q: CounterSet, slot: u64, mut rows: Vec<ProcMem>) {
+    let next: u64 = 0
+    q.for_each(slot) { name, v =>
+        if parse_name(name) is .Some(i) && i.phys == 0 && i.node is .None {
+            let at = find_row(rows, i.pid, i.key, next)
+            if at == rows.len() { rows.push(ProcMem { pid: i.pid, key: i.key }) }
+            match slot {
+                0 => { rows[at].dedicated += v }
+                1 => { rows[at].shared += v }
+                _ => { rows[at].local += v }
+            }
+            next = at + 1
+        }
+    }
+}
+
+priv fn find_row(rows: [ProcMem], pid: u32, key: u64, hint: u64) -> u64 {
+    if hint < rows.len() && rows[hint].pid == pid && rows[hint].key == key { return hint }
+    for i in 0..rows.len() { if rows[i].pid == pid && rows[i].key == key { return i } }
+    rows.len()
+}

@@ -1,0 +1,90 @@
+namespace net.oui
+
+fn mac(s: str) -> [u8; 6] {
+    let m: [u8; 6] = [0; 6]
+    let raw = std.text.from_hex(s.replace(":", "")) ?? []
+    for i in 0..6u64 { m[i] = raw[i] }
+    m
+}
+
+fn v(s: str) -> str { vendor(mac(s)) ?? "-" }
+
+test "well known prefixes" {
+    assert v("00:1C:B3:12:34:56") == "Apple"
+    assert v("B8:27:EB:01:02:03") == "Raspberry Pi"
+    assert v("DC:A6:32:01:02:03") == "Raspberry Pi"
+    assert v("24:0A:C4:01:02:03") == "Espressif"
+    assert v("00:50:56:C0:00:08") == "VMware"
+    assert v("08:00:27:11:22:33") == "VirtualBox"
+    assert v("00:15:5D:00:00:01") == "Hyper-V"
+    assert v("3C:5A:B4:00:00:01") == "Google"
+    assert v("00:17:88:00:00:01") == "Philips Hue"
+    assert v("00:0E:58:00:00:01") == "Sonos"
+    assert v("00:1B:63:00:00:01") == "Apple"
+    assert v("F4:F5:D8:00:00:01") == "Google"
+    assert v("FC:A6:67:00:00:01") == "Amazon"
+}
+
+test "a typical pc and lan" {
+    // Only the first three bytes name the maker; the rest is made up.
+    // A Wi-Fi card and its Bluetooth PAN adapter.
+    assert v("BC:09:1B:00:00:01") == "Intel"
+    assert v("BC:09:1B:00:00:05") == "Intel"
+    // Onboard Ethernet carries the motherboard maker's OUI, not the chip's.
+    assert v("D8:BB:C1:00:00:01") == "MSI"
+    // A Realtek card sold under TP-Link's OUI.
+    assert v("E4:C3:2A:00:00:01") == "TP-Link"
+    // A mesh router and speakers.
+    assert v("68:4A:76:00:00:01") == "eero"
+    assert v("38:42:0B:00:00:01") == "Sonos"
+    assert v("F0:F6:C1:00:00:01") == "Sonos"
+}
+
+test "no vendor for random, group or blank addresses" {
+    // Private (randomized) addresses, and VirtualBox / ZeroTier style locally administered ones.
+    // Then: the bit set on an otherwise-Apple prefix; multicast, broadcast, zero; an IEEE Registration Authority
+    // block (subdivided into MA-M / MA-S, not in the table).
+    for s in [
+        "02:00:00:00:00:01", "06:11:22:00:00:01", "0A:00:27:00:00:01", "0E:AA:BB:00:00:01"
+        "02:1C:B3:12:34:56"
+        "01:00:5E:7F:FF:FA", "33:33:00:00:00:01", "FF:FF:FF:FF:FF:FF", "00:00:00:00:00:00", "00:00:00:12:34:56"
+        "70:B3:D5:00:00:01"
+    ] { assert vendor(mac(s)) is .None }
+}
+
+test "kind hints" {
+    assert kind_hint(mac("F0:F6:C1:00:00:01")) == .Some(.Speaker)
+    assert kind_hint(mac("68:4A:76:00:00:01")) == .Some(.Router)
+    assert kind_hint(mac("24:0A:C4:01:02:03")) == .Some(.Iot)
+    assert kind_hint(mac("B8:27:EB:01:02:03")) == .Some(.Computer)
+    assert kind_hint(mac("00:1C:B3:12:34:56")) is .None
+    assert kind_hint(mac("02:00:00:00:00:01")) is .None
+}
+
+test "the table is well formed" {
+    assert COUNT >= 8000
+    // Blocks ascend, and hold only globally administered unicast prefixes.
+    for i in 0..BLOCKS.len() {
+        assert BLOCKS[i][0] & 3 == 0
+        if i > 0 { assert std.bytes.load_u24_be(BLOCKS[i - 1], 0) < std.bytes.load_u24_be(BLOCKS[i], 0) }
+    }
+    let names: Set<str> = Set.new()
+    let all = VENDORS.replace("\n", "").split("|")
+    assert all.len() == 346 && all[345] == ""
+    for i in 0..345u64 {
+        let (at, end) = entry(i)
+        let name = VENDORS[at + 1..end].clone()
+        assert all[i] == VENDORS[at..end].clone()
+        assert !name.is_empty() && name.len() <= 24 && name.trim() == name && names.insert(name)
+    }
+}
+
+test "every possible prefix is looked up safely, and every vendor is used" {
+    let hits: u64 = 0
+    let used: [bool; 345] = [false; 345]
+    for p in 0..0x100_0000u32 {
+        if lookup([(p >> 16).to_u8(), (p >> 8).to_u8(), p.to_u8(), 0x12, 0x34, 0x56]) is .Some(i) { hits += 1; used[i] = true }
+    }
+    assert hits == COUNT
+    for u in used { assert u }
+}

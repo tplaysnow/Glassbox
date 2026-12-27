@@ -1,0 +1,93 @@
+/// GPU ▸ Processes: which rows show, and in what order. Port of `RowIn`, `order` and `rows_in` in
+/// src/gpuui/processes.rs.
+namespace gpuui.processes
+
+/// What a row shows besides its numbers, for sorting and searching.
+priv struct Row { name: str = "", gpu: str = "" }
+
+/// One row per (process, GPU), named from the app's process snapshot ("Process 1234" when it isn't in it).
+priv fn name_rows(mut rows: Vec<Row>, v: gpu.GpuView, names: gpuui.ShortNames, procs: Map<u32, pages.ProcRef>) {
+    while rows.len() < v.procs.len() { rows.push(Row {}) }
+    rows.truncate(v.procs.len())
+    for i in 0..v.procs.len() {
+        let p = v.procs[i]
+        rows[i].name.clear()
+        if procs.get_view(p.pid) is .Some(r) { rows[i].name.push(r.name) } else if p.pid == 4 { rows[i].name.push("System") } else { rows[i].name.push("Process ${p.pid}") }
+        rows[i].gpu.clear()
+        if v.gpus.find_index({ g => g.key == p.gpu }) is .Some(at) { rows[i].gpu.push(names.at(at)) }
+    }
+}
+
+/// The rows matching `q` (name, PID, engine or GPU), sorted by `sort` (busiest first breaks ties), into `out`.
+priv fn order(procs: [gpu.GpuProc], rows: [Row], q: str, sort: Sort, desc: bool, mut out: Vec<u64>) {
+    let want: view str = util.trim(q)
+    out.clear()
+    for i in 0..rows.len() {
+        let p = procs[i]
+        if want.is_empty() || has_fold(rows[i].name, want) || "${p.pid}".starts_with(want) || has_fold(p.engine, want) || has_fold(rows[i].gpu, want) { out.push(i) }
+    }
+    // Never equal for two rows, so it makes no difference that equals could change places.
+    out.sort_unstable_by { a, b => compare(procs[a], rows[a], procs[b], rows[b], sort, desc) }
+}
+
+/// The load, below everything when it wasn't measured.
+priv fn load(p: gpu.GpuProc) -> f32 { if std.f32.is_finite(p.util) { p.util } else { -1.0 } }
+
+priv fn compare(p: gpu.GpuProc, a: Row, q: gpu.GpuProc, b: Row, sort: Sort, desc: bool) -> Ordering {
+    let o: Ordering = match sort {
+        .Name => cmp_fold(a.name, b.name)
+        .Pid => p.pid.cmp(q.pid)
+        .Gpu => cmp_fold(a.gpu, b.gpu)
+        .Engine => cmp_fold(p.engine, q.engine)
+        .Usage => util.total_cmp_f32(load(p), load(q))
+        .Dedicated => p.dedicated.cmp(q.dedicated)
+        .Shared => p.shared.cmp(q.shared)
+    }
+    if desc { o = o.reverse() }
+    // Idle rows have no engine: they go after the named ones in both directions.
+    if sort == .Engine && p.engine.is_empty() != q.engine.is_empty() { return if p.engine.is_empty() { .Greater } else { .Less } }
+    o.then(util.total_cmp_f32(load(q), load(p))).then(p.pid.cmp(q.pid)).then(p.gpu.cmp(q.gpu))
+}
+
+/// Reads a text in lowercase, character by character, without making a copy of it. "İ" becomes two characters, as in
+/// Rust's `to_lowercase`.
+@derive(Copy)
+priv struct Low { at: u64 = 0, dot: bool = false }
+
+priv fn next_low(s: str, mut l: Low) -> Option<u32> {
+    if l.dot { l.dot = false; return .Some(0x307) }
+    if l.at >= s.len() { return .None }
+    let d = std.text.decode_char(s, l.at)
+    l.at += d.len
+    if d.c == 0x130 { l.dot = true; return .Some('i') }
+    .Some(std.text.lower_char(d.c))
+}
+
+priv fn cmp_fold(a: str, b: str) -> Ordering {
+    let (x, y) = (Low {}, Low {})
+    while true {
+        match (next_low(a, mut x), next_low(b, mut y)) {
+            (.Some(c), .Some(d)) => { if c != d { return c.cmp(d) } }
+            (.Some(_), .None) => { return .Greater }
+            (.None, .Some(_)) => { return .Less }
+            _ => { return .Equal }
+        }
+    }
+    .Equal
+}
+
+/// Whether `q` is in `s`, whatever is in capitals.
+priv fn has_fold(s: str, q: str) -> bool {
+    let from = Low {}
+    while true {
+        if starts_fold(s, from, q) { return true }
+        if next_low(s, mut from) is .None { return false }
+    }
+    false
+}
+
+priv fn starts_fold(s: str, from: Low, q: str) -> bool {
+    let (x, y) = (from, Low {})
+    while next_low(q, mut y) is .Some(c) { if next_low(s, mut x) != .Some(c) { return false } }
+    true
+}

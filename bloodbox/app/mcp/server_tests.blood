@@ -1,0 +1,184 @@
+/// Port of the tests in src/mcp/server.rs.
+namespace mcp.server
+
+test "hosts and origins" {
+    for h in ["127.0.0.1", "127.0.0.1:4527", "localhost:4527", "LOCALHOST", "[::1]:4527", "[::1]"] { assert local_host(h) }
+    for h in ["", "evil.com", "evil.com:4527", "127.0.0.1.evil.com", "localhost.evil.com:4527", "127.0.0.1:x", "[::2]:4527", "0.0.0.0", "192.168.1.5:4527", "[", ":", ":1", "é", "127.0.0.1:1:2"] { assert !local_host(h) }
+    for o in ["http://localhost:6274", "http://127.0.0.1", "https://localhost", "vscode-webview://abc", "app://obsidian.md"] { assert good_origin(o) }
+    for o in ["https://evil.com", "http://evil.com:4527", "null", "", "http://127.0.0.1.evil.com", "http://localhost@evil.com", "http://"] { assert !good_origin(o) }
+}
+
+priv fn asked(method: str, path: str, h: Vec<(str, str)>) -> u16 {
+    let r = mcp.http.Request { method: method.clone(), path: path.clone(), headers: mcp.http.Headers.of(h) }
+    if door(r, "k".repeat(48)) is .Some(no) { no.status } else { 0 }
+}
+
+test "the door" {
+    let key = "k".repeat(48)
+    let h: (str, str) = ("host", "127.0.0.1:4527")
+    let a: (str, str) = ("authorization", "Bearer $key")
+    let c: (str, str) = ("content-type", "application/json; charset=utf-8")
+    let good: Vec<(str, str)> = [h.clone(), a.clone(), c.clone()]
+    assert asked("POST", "/mcp", good) == 0
+    assert asked("POST", "/mcp/", good) == 0
+    assert asked("GET", "/mcp", good) == 405
+    assert asked("DELETE", "/mcp", good) == 405
+    assert asked("POST", "/", good) == 404
+    assert asked("POST", "/.well-known/oauth-protected-resource", good) == 404
+    assert asked("GET", "/", []) == 200
+    assert asked("POST", "/mcp", [h.clone()]) == 401
+    assert asked("POST", "/mcp", [h.clone(), ("authorization", "Bearer nope"), c.clone()]) == 401
+    assert asked("POST", "/mcp", [h.clone(), ("authorization", key.clone()), c.clone()]) == 401
+    assert asked("POST", "/mcp", [h.clone(), ("authorization", "Bearer ${key}x"), c.clone()]) == 401
+    // What a web page could send without asking the browser first.
+    assert asked("POST", "/mcp", [h.clone(), a.clone(), ("content-type", "text/plain")]) == 415
+    // DNS rebinding: the name in the address bar is the attacker's. A page elsewhere: its Origin is.
+    assert asked("POST", "/mcp", [("host", "evil.com:4527"), a.clone(), c.clone()]) == 403
+    assert asked("POST", "/mcp", [h.clone(), a.clone(), c.clone(), ("origin", "https://evil.com")]) == 403
+    assert asked("GET", "/", [("host", "evil.com")]) == 403
+}
+
+test "keys are compared whole" { assert same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab") && !same("", "a") && same("", "") }
+
+struct Said { status: u16, session: Option<str>, got: Vec<mcp.json.Json> }
+
+priv fn connect(port: u16) -> mcp.http.Conn needs { os.Host } {
+    let tcp = mcp.must(os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), port, 0), 5.0))
+    mcp.http.Conn.new(tcp)
+}
+
+priv fn send(port: u16, key: str, extra: str, body: str) -> Said needs { os.Host } {
+    let c = connect(port)
+    let got: Vec<mcp.json.Json> = []
+    let r = try c.post("127.0.0.1:$port", "Authorization: Bearer $key\r\n$extra", body, 20.0) { m => if mcp.json.parse(m) is .Ok(j) { got.push(j.clone()) } }
+    c.close()
+    // A full server answers without reading the request, and Windows may then drop the answer: status 0.
+    let (status, session) = r.ok() ?? (0, .None)
+    Said { status, session: move session, got: move got }
+}
+
+/// Serves `hub` on a port of its own until its choices change.
+priv fn serve_on(hub: mcp.McpHub) -> (u16, std.sys.Thread<()>) needs { os.Host } {
+    let d = mcp.must(os.Door.open(0).ok())
+    let desk = Desk.new(hub)
+    let t = mcp.must((std.sys.Thread.spawn((desk, d, hub.epoch()), os.named("serves")) { move j => j.0.open(j.1, j.2) }).ok())
+    (d.port, t)
+}
+
+/// The whole way: an app's bytes in, what the tool did, and the answer out.
+test "a conversation" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let hub = mcp.test_hub()
+        let key = hub.key()
+        let (port, thread) = serve_on(hub)
+        // A stranger gets nowhere, and nothing is noted about them.
+        assert send(port, "0".repeat(48), "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}").status == 401
+        assert hub.view().clients.is_empty()
+
+        // An older app shakes hands; its name goes along in the session id.
+        let r = send(port, key, "", "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"2\"}}}")
+        assert r.status == 200 && r.got[0].at("result", "protocolVersion") == .Some(mcp.json.Json.Str("2025-06-18"))
+        let session = "Mcp-Session-Id: ${r.session ?? ""}\r\n"
+        assert send(port, key, session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").status == 202
+        let r = send(port, key, session, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"change_bloodbox\",\"arguments\":{\"refresh\":\"2s\"}}}")
+        assert r.got[0].at("result", "isError") == .Some(mcp.json.Json.Bool(false))
+        assert r.got[0].str_at("id") == .Some("a")
+        let ui = hub.take_ui()
+        assert ui.len() == 1 && ui[0] is .Speed(2000)
+        let v = hub.view()
+        assert v.clients[0].name == "Claude Code" && v.log[0].client == "Claude Code"
+        // This very test is the program on the other end.
+        assert v.clients[0].program == .Some(mcp.file_name(os.exe_path()))
+
+        // A current one says everything with each request.
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"opencode\",\"version\":\"2\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+        let msg = mcp.json.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"change_bloodbox\",\"arguments\":{},$meta}}").ok() ?? mcp.json.Json.Null
+        let r = send(port, key, mcp.rpc.headers_for(msg, .None), msg.text())
+        assert r.status == 200 && r.got[0].at("result", "isError") == .Some(mcp.json.Json.Bool(true)) // nothing to change was named
+        assert hub.view().clients[0].name == "OpenCode"
+
+        // Several at once, as one revision allowed; the notification among them has no answer.
+        let r = send(port, key, session, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}]")
+        assert r.status == 200 && r.got[0] is .Arr(list) && list.len() == 2
+
+        // An app calls its own request off; the user's card goes.
+        let t = mcp.must((std.sys.Thread.spawn((port, key.clone(), session.clone()), os.named("asks")) { move j =>
+            send(j.0, j.1, j.2, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{\"name\":\"open_in_windows\",\"arguments\":{\"what\":\"disk_management\"}}}").status
+        }).ok())
+        assert mcp.asked_for(hub).title == "Open Windows' Disk Management"
+        assert send(port, key, session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"x\"}}").status == 202
+        assert t.join() == 200
+        assert hub.view().requests.is_empty()
+
+        // Switched off, a connection that is still open gets no answer, and the door closes.
+        let late = connect(port)
+        os.sleep_ms(50)
+        hub.set_on(false)
+        hub.door.set()
+        assert (try late.post("127.0.0.1:$port", "Authorization: Bearer $key\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 5.0) { _m => {} }).is_err()
+        late.close()
+        thread.join()
+        assert os.Tcp.connect(os.sock_addr(.V4(std.sys.Ipv4Addr.LOCALHOST), port, 0), 0.3) is .None
+    } }
+}
+
+/// What Windows has promised this program, in MB.
+priv fn committed() -> u64 needs { os.Host } {
+    let m = os.ProcessMemory {}
+    assert os.Processes.memory_of(os.INVALID_HANDLE, mut m, m.bytes) != 0
+    m.pagefile / (1024 * 1024)
+}
+
+/// Every call here has a connection of its own and leaves a line in the activity list.
+test "one connection after another costs no memory" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let hub = mcp.test_hub()
+        hub.back.ctl.publish(collector.Snapshot {})
+        let (port, thread) = serve_on(hub)
+        let before = committed()
+        for i in 0..50u64 {
+            let r = send(port, hub.key(), "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_process\",\"arguments\":{\"name\":\"nobody-is-called-$i.exe\"}}}")
+            assert r.status == 200
+        }
+        assert hub.view().log.len() == 50 && hub.view().log[0].text == "Looked at nobody-is-called-49.exe"
+        assert committed().saturating_sub(before) < 10
+        hub.set_on(false)
+        hub.door.set()
+        thread.join()
+    } }
+}
+
+/// The 49th at once is turned away, and there is room again once others have left.
+test "only so many connections" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let hub = mcp.test_hub()
+        let (port, thread) = serve_on(hub)
+        let all: Vec<mcp.http.Conn> = []
+        for _ in 0..MAX_CONNS { all.push(connect(port)) }
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let full = false
+        for _ in 0..50u64 {
+            let status = send(port, hub.key(), "", ping).status
+            assert status == 503 || status == 0
+            if status == 503 {
+                full = true
+                break
+            }
+            os.sleep_ms(10)
+        }
+        assert full
+        for c in all { c.close() }
+        let ok = false
+        for _ in 0..200u64 {
+            if send(port, hub.key(), "", ping).status == 200 {
+                ok = true
+                break
+            }
+            os.sleep_ms(10)
+        }
+        assert ok
+        hub.set_on(false)
+        hub.door.set()
+        thread.join()
+    } }
+}

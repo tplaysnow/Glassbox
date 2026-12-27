@@ -1,0 +1,165 @@
+/// The threads of a scan: a crew that works through a list of addresses, for the calls that can only wait. Port of
+/// the worker pools in `src/net/scan.rs`. The threads are the hub's; the next scan uses them again.
+namespace net.scan
+
+/// What a crew does with each address.
+@derive(Copy, Eq)
+priv enum Task {
+    /// Ask the wire for its MAC, on this interface.
+    Resolve(u32)
+    /// Look up its name and put it in the table.
+    Name
+    /// Ping it. One thread does them all.
+    Ping
+}
+
+/// What came of an address.
+@derive(Copy)
+priv struct Reply { ip: std.sys.Ipv4Addr, mac: Option<[u8; 6]> = .None, ping: Option<net.probe.PingReply> = .None }
+
+priv struct Work {
+    todo: Vec<std.sys.Ipv4Addr>
+    next: u64 = 0
+    done: u64 = 0
+    /// Not collected yet. It has room for all from the start, so that a hand has nothing to make itself (see `os.Crew`).
+    out: Vec<Reply> = []
+    /// How many still work on it. When the last one goes, `event` is set, if not 0.
+    hands: u64
+    event: u64 = 0
+}
+
+/// One worker's hold on the work they share.
+linear struct Hand {
+    work: std.sync.Shared<std.sync.Mutex<Work>>
+    task: Task
+    sink: net.ScanSink
+    cancel: os.Flag
+}
+
+/// A crew at work. `part_with` it.
+priv linear struct Crew { work: std.sync.Shared<std.sync.Mutex<Work>>, task: Task }
+
+/// Up to `hands` threads that do `task` with each of `ips`. `event`, if not 0, is set when they are through.
+priv fn start_crew(ips: Vec<std.sys.Ipv4Addr>, task: Task, hands: u64, sink: net.ScanSink, cancel: os.Flag, event: u64) -> Crew needs { os.Host } {
+    let n = std.num.min(ips.len(), hands)
+    let work = std.sync.Shared.new_mutex(Work { todo: ips.clone(), out: Vec.with_capacity(ips.len()), hands: n, event })
+    for _i in 0..n { sink.hire(Hand { work: std.sync.Shared.share(work), task, sink, cancel }) }
+    Crew { work: move work, task }
+}
+
+/// This hand goes home.
+fn drop_hand(move h: Hand) needs { os.Host } {
+    let Hand { work, .. } = move h
+    std.sync.Shared.with_mutex(work) { mut w =>
+        w.hands -= 1
+        // Before anyone can see that it is over: then the event may be closed.
+        if w.hands == 0 && w.event != 0 { let _ = os.Kernel.set_event(w.event) }
+    }
+    std.sync.Shared.release_mutex(move work)
+}
+
+/// The next address, unless the scan was cancelled. (Names are looked up to the end, as they come in after it anyway.)
+priv fn next_ip(h: Hand) -> Option<std.sys.Ipv4Addr> needs { os.Host } {
+    if h.task != Task.Name && h.cancel.is_set() { return .None }
+    std.sync.Shared.with_mutex(h.work) { mut w =>
+        let ip = w.todo.get_cloned(w.next)
+        if ip is .Some(_) { w.next += 1 }
+        ip
+    }
+}
+
+priv fn hand_in(h: Hand, r: Reply) { std.sync.Shared.with_mutex(h.work) { mut w => w.done += 1; w.out.push(r) } }
+
+fn work_on(move h: Hand) needs { os.Host } {
+    match h.task {
+        .Resolve(card) => while next_ip(h) is .Some(ip) { hand_in(h, Reply { ip, mac: ask_wire(card, ip) }) }
+        // A name is put in the table whenever it arrives, even after the sweep finished.
+        .Name => while next_ip(h) is .Some(ip) { look_up(h.sink, ip); hand_in(h, Reply { ip }) }
+        .Ping => ping_all(h)
+    }
+    drop_hand(move h)
+}
+
+priv fn ask_wire(card: u32, ip: std.sys.Ipv4Addr) -> Option<[u8; 6]> needs { os.Host } {
+    match net.probe.resolve(card, ip) {
+        .Ok(mac) => .Some(mac)
+        // ERROR_BAD_NET_NAME / ERROR_NOT_FOUND / ERROR_NETWORK_UNREACHABLE: nobody answered.
+        .Err(67 | 1168 | 1231) => .None
+        // Anything else (access denied on locked-down PCs…): plain SendARP.
+        .Err(_) => net.probe.arp(ip)
+    }
+}
+
+/// Reverse DNS.
+priv fn look_up(sink: net.ScanSink, ip: std.sys.Ipv4Addr) needs { os.Host } {
+    let .Some(raw) = net.resolve.reverse(.V4(ip)) else { return }
+    let name = util.trim_end_matches(proto.trim(raw), ".")
+    if name.is_empty() || (try std.sys.IpAddr.parse(name)).is_ok() { return }
+    sink.with() { mut tab =>
+        if online_at(tab, ip) is .Some(i) {
+            tab.devices[i].hostname = .Some(name.clone())
+            classify.apply(mut tab.devices[i])
+        }
+    }
+}
+
+/// What came in since the last time, how many addresses are done, and whether the crew has gone home.
+priv fn collect(c: Crew) -> (Vec<Reply>, u64, bool) {
+    std.sync.Shared.with_mutex(c.work) { mut w =>
+        let out = w.out.clone()
+        w.out.clear()
+        (out, w.done, w.hands == 0)
+    }
+}
+
+/// Lets go of the crew. False if some are still waiting for an answer: they finish on their own, and take no further
+/// address (the next scan clears the flag that stopped them), unless they look up names.
+priv fn part_with(move c: Crew) -> bool needs { os.Host } {
+    let over = collect(c).2
+    if c.task != Task.Name { std.sync.Shared.with_mutex(c.work) { mut w => w.next = w.todo.len() } }
+    let Crew { work, .. } = move c
+    std.sync.Shared.release_mutex(move work)
+    over
+}
+
+// ------------------------------------------------------------------ pings
+
+/// Pings under way at once.
+priv const PINGS: u64 = 32
+priv const REPLY: u64 = net.probe.REPLY
+priv const ERROR_IO_PENDING: u32 = 997
+
+/// One ICMP echo per address, for round-trip time and TTL (the TTL hints at the OS). Each has its own event, so the
+/// time is taken the moment the reply is there.
+priv fn ping_all(h: Hand) needs { os.Host } {
+    let port = os.Net.icmp_open()
+    if port == 0 || port == os.INVALID_HANDLE { return }
+    let mem = os.alloc((PINGS + 1) * REPLY)
+    os.put_bytes(mem, net.probe.PAYLOAD)
+    let events = [os.Kernel.create_event(.None, 0, 0, .None) for _i in 0..PINGS]
+    let busy: Vec<Option<(std.sys.Ipv4Addr, os.Instant)>> = Vec.filled(PINGS, .None)
+    while true {
+        let running: u64 = 0
+        for i in 0..PINGS {
+            while busy[i] is .None && next_ip(h) is .Some(ip) {
+                let at = os.now()
+                let reply = os.ptr(mem + (i + 1) * REPLY)
+                let r = os.Lan.icmp_start(port, events[i], .None, .None, ip.bits().swap_bytes(), os.ptr(mem), 32, .None, reply, REPLY.to_u32(), 900)
+                if r != 0 || os.Kernel.last_error() == ERROR_IO_PENDING { busy[i] = .Some((ip, at)) } else { hand_in(h, Reply { ip }) }
+            }
+            if busy[i] is .Some(_) { running += 1 }
+        }
+        if running == 0 { break }
+        let first = os.Lan.wait_any(PINGS.to_u32(), events, 0, 5000).to_u64()
+        let now = os.now()
+        for i in 0..PINGS {
+            let .Some((ip, at)) = busy[i] else { continue }
+            if i != first && os.Kernel.wait(events[i], 0) != os.WAIT_OBJECT_0 { continue }
+            busy[i] = .None
+            hand_in(h, Reply { ip, ping: net.probe.read_reply(mem + (i + 1) * REPLY, .V4(ip), now.since(at)) })
+        }
+    }
+    for e in events { let _ = os.Kernel.close(e) }
+    let _ = os.Net.icmp_close(port)
+    os.free(mem)
+}

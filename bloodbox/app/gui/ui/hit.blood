@@ -1,0 +1,235 @@
+/// Which widget the mouse is on, and what it does to it. Port of egui's widget_rect.rs, hit_test.rs and
+/// interaction.rs.
+///
+/// Widgets are found in the rectangles of the frame before: only then is it known what lies on top.
+namespace gui
+
+/// Widgets this close to the pointer can still be hit.
+priv const SEARCH_RADIUS: f32 = 5.0
+
+@derive(Copy, Eq, Show)
+priv struct Widget {
+    id: Id
+    layer: LayerId
+    rect: Rect
+    /// The part that reacts: what the clip rectangle leaves of `rect`.
+    hot: Rect
+    sense: Sense
+    enabled: bool = true
+}
+
+/// The widgets of one frame, in the order they were made.
+priv struct Widgets { list: Vec<Widget> = [], by_id: std.Map<Id, u32> = std.Map.new() }
+
+priv fn widgets_clear(mut w: Widgets) { w.list.clear(); w.by_id.clear() }
+priv fn widget_of(w: Widgets, id: Id) -> Option<Widget> {
+    let .Some(i) = w.by_id.get_cloned(id) else { return .None }
+    .Some(w.list[i.to_u64()])
+}
+/// The same widget twice in a frame: the last place wins.
+priv fn widgets_insert(mut w: Widgets, new: Widget) {
+    let fresh = w.list.len().to_u32()
+    let at = w.by_id.ensure(new.id, fresh)
+    let i = w.by_id.values_view()[at]
+    if i == fresh { w.list.push(new); return }
+    let old = w.list[i.to_u64()]
+    w.list[i.to_u64()] = Widget { rect: new.rect, hot: new.hot, sense: old.sense.union(new.sense), enabled: old.enabled || new.enabled, ..old }
+}
+
+/// What the pointer is on.
+priv struct Hits {
+    /// Everything near the pointer, from the back to the front.
+    close: Vec<Widget> = []
+    contains: Vec<Id> = []
+    click: Option<Id> = .None
+    drag: Option<Id> = .None
+}
+
+/// The widget being pressed. It keeps the mouse until the button is up.
+@derive(Copy)
+priv struct Pressed { click: Option<Id> = .None, drag: Option<Id> = .None }
+
+/// What the mouse does in this frame.
+priv struct Interaction {
+    clicked: Option<Id> = .None
+    drag_started: Option<Id> = .None
+    dragged: Option<Id> = .None
+    drag_stopped: Option<Id> = .None
+    hovered: Vec<Id> = []
+    contains: Vec<Id> = []
+}
+
+priv fn has_nan(r: Rect) -> bool { r.min.x != r.min.x || r.min.y != r.min.y || r.max.x != r.max.x || r.max.y != r.max.y }
+
+/// Puts a short list in order without moving equal things and without allocating.
+priv fn put_in_order<T>(mut v: Vec<T>, rank: T -> u64) {
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && rank(v[j - 1]) > rank(v[j]) { v.swap(j - 1, j); j -= 1 }
+    }
+}
+
+priv fn hit_test(mut hits: Hits, widgets: Widgets, areas: Areas, pos: Pos2) {
+    hits.close.clear()
+    hits.contains.clear()
+    hits.click = .None
+    hits.drag = .None
+    for w in widgets.list {
+        if w.hot.is_negative() || has_nan(w.hot) { continue }
+        if w.hot.distance_sq_to_pos(pos) <= SEARCH_RADIUS * SEARCH_RADIUS { hits.close.push(w) }
+    }
+    if hits.close.len() == 0 { return }
+    put_in_order(mut hits.close) { w => rank_of(areas, w.layer) }
+
+    // From the top down to the first layer that covers the pointer all around. What is behind can't be hit.
+    let first = hits.close.len() - 1
+    while !hits.close[first].hot.shrink(SEARCH_RADIUS).contains(pos) && first > 0 { first -= 1 }
+    let lowest = hits.close[first].layer
+    while first > 0 && hits.close[first - 1].layer == lowest { first -= 1 }
+    if first > 0 { hits.close.drop_front(first) }
+
+    // Disabled widgets still cover what is behind them, but don't react.
+    for i in 0..hits.close.len() { if !hits.close[i].enabled { hits.close[i].sense = .Hover } }
+
+    // A widget that is entirely behind one of another layer is gone.
+    for i in 0..hits.close.len() {
+        for j in i + 1..hits.close.len() {
+            if hits.close[j].hot.contains_rect(hits.close[i].hot) && hits.close[i].layer != hits.close[j].layer { hits.close[i].hot = NOTHING }
+        }
+    }
+    hits.close.retain { w => w.hot != NOTHING }
+
+    let (click, drag) = hit_on_close(hits.close, pos)
+    if click is .Some(i) { hits.click = .Some(hits.close[i].id) }
+    if drag is .Some(i) { hits.drag = .Some(hits.close[i].id) }
+    for w in hits.close { if w.hot.contains(pos) { hits.contains.push(w.id) } }
+}
+
+/// The widgets in `close` that get a click and a drag at `pos`.
+priv fn hit_on_close(close: [Widget], pos: Pos2) -> (Option<u64>, Option<u64>) {
+    let inf = std.f32.INFINITY
+    let click = closest(close, pos, 0.0) { w => w.sense.clicks() }
+    let drag = closest(close, pos, 0.0) { w => w.sense.drags() }
+    match (click, drag) {
+        (.None, .None) => {
+            // Nothing right under the pointer: the closest one nearby.
+            let near = closest(close, pos, inf) { w => w.sense.interactive() }
+            if near is .Some(i) { (if close[i].sense.clicks() { near } else { .None }, if close[i].sense.drags() { near } else { .None }) } else { (.None, .None) }
+        }
+        (.None, .Some(d)) => {
+            let near_click = closest(close, pos, inf) { w => w.sense.clicks() }
+            if near_click is .Some(c) {
+                // A small button on a big thing that can be dragged: help hitting the button.
+                if !close[d].hot.contains_rect(close[c].hot) { (.None, drag) } else if close[c].sense.drags() { (near_click, near_click) } else { (near_click, drag) }
+            } else {
+                // The same for a small handle on a big background.
+                let taken = close[d].id
+                let near_drag = closest(close, pos, inf) { w => w.sense.drags() && w.id != taken }
+                if near_drag is .Some(n) && close[d].hot.contains_rect(close[n].hot) { (.None, near_drag) } else { (.None, drag) }
+            }
+        }
+        // Dragging does nothing here, also when something close could be dragged.
+        (.Some(_), .None) => (click, .None)
+        (.Some(c), .Some(d)) => {
+            if d < c {
+                // The button is on top of the thing that can be dragged.
+                (click, if close[c].sense.drags() { click } else { drag })
+            } else if close[d].sense.clicks() { (drag, drag) } else {
+                // What can be dragged is on top, and stops the click.
+                (.None, drag)
+            }
+        }
+    }
+}
+
+priv fn closest(close: [Widget], pos: Pos2, max_dist: f32, wanted: Widget -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_sq = max_dist * max_dist
+    for i in 0..close.len() {
+        let w = close[i]
+        if !wanted(w) || w.hot.is_negative() { continue }
+        let d = w.hot.distance_sq_to_pos(pos)
+        // Equally close: the front one, unless the back one is hard to hit.
+        if best is .Some(b) && d == best_sq && prefer_back(close[b].hot, w.hot) { continue }
+        if d <= best_sq { best_sq = d; best = .Some(i) }
+    }
+    best
+}
+
+/// A thin handle partly under something bigger: easier to hit if it wins.
+priv fn prefer_back(back: Rect, front: Rect) -> bool {
+    if front.contains_rect(back) { return false }
+    let b = std.f32.min(back.width(), back.height())
+    let f = std.f32.min(front.width(), front.height())
+    b <= 0.5 * f && b <= 16.0
+}
+
+priv fn known(w: Widgets, id: Option<Id>) -> Option<Widget> { if id is .Some(i) { widget_of(w, i) } else { .None } }
+
+/// What the mouse does to the widgets in `hits`.
+priv fn interact_with(mut act: Interaction, mut pressed: Pressed, widgets: Widgets, hits: Hits, p: Pointer, escape: bool) {
+    // A pressed widget that is gone can't be clicked any more. (It may still be dragged, and come back.)
+    if known(widgets, pressed.click) is .None { pressed.click = .None }
+    let before = act.dragged
+    let clicked: Option<Id> = .None
+    let dragged = act.dragged
+    if escape { dragged = .None; pressed.drag = .None }
+
+    for e in p.events {
+        match e {
+            .Moved(_) => {}
+            // A second button does not change what is pressed.
+            .Pressed { .. } => {
+                if pressed.click is .None { pressed.click = hits.click }
+                if pressed.drag is .None { pressed.drag = hits.drag }
+            }
+            .Released { clicks, .. } => {
+                if clicks > 0 && !p.is_dragging() && known(widgets, pressed.click) is .Some(w) { clicked = .Some(w.id) }
+                pressed.click = .None
+                pressed.drag = .None
+                dragged = .None
+            }
+        }
+    }
+    if dragged is .None && known(widgets, pressed.drag) is .Some(w) && w.enabled {
+        // A widget that can be clicked too is only dragged once it can't be a click any more.
+        let moving = if w.sense is .ClickDrag { p.is_dragging() } else { w.sense.drags() }
+        if moving { dragged = .Some(w.id) }
+    }
+    if !p.could_be_click() { pressed.click = .None }
+    if !p.any_down() || p.pos is .None { pressed = Pressed {} }
+
+    act.clicked = clicked
+    act.dragged = dragged
+    act.drag_stopped = if dragged != before { before } else { .None }
+    act.drag_started = if dragged != before { dragged } else { .None }
+
+    act.contains.clear()
+    for i in hits.contains { act.contains.push(i) }
+    if hits.click is .Some(i) { act.contains.push(i) }
+    if hits.drag is .Some(i) { act.contains.push(i) }
+
+    act.hovered.clear()
+    if clicked is .Some(_) || dragged is .Some(_) {
+        // While something is clicked or dragged nothing else is hovered.
+        if clicked is .Some(i) { act.hovered.push(i) }
+        if dragged is .Some(i) { act.hovered.push(i) }
+        return
+    }
+    if hits.click is .Some(i) { act.hovered.push(i) }
+    if hits.drag is .Some(i) { act.hovered.push(i) }
+    // Things that only hover do so if they are on top of what reacts.
+    let top = std.num.max(place_in(hits.close, hits.click), place_in(hits.close, hits.drag))
+    for i in 0..hits.close.len() {
+        let w = hits.close[i]
+        if hits.contains.contains(w.id) && !hover_interactive(widgets, w) && top <= i { act.hovered.push(w.id) }
+    }
+}
+
+/// Disabled widgets count as what they would be if they weren't.
+priv fn hover_interactive(widgets: Widgets, w: Widget) -> bool { if widget_of(widgets, w.id) is .Some(k) { k.sense.interactive() } else { w.sense.interactive() } }
+
+priv fn place_in(close: [Widget], id: Option<Id>) -> u64 {
+    if id is .Some(wanted) { for i in 0..close.len() { if close[i].id == wanted { return i } } }
+    0
+}

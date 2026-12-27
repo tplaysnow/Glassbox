@@ -1,0 +1,136 @@
+/// Tooltips. Port of egui's containers/tooltip.rs, with what it uses of popup.rs, frame.rs, widgets/label.rs
+/// and emath's rect_align.rs.
+namespace gui
+
+@derive(Copy)
+priv struct TipBox { widget: Id, around: Rect, count: u64 }
+@derive(Copy)
+priv struct LayerTip { layer: LayerId, widget: Id }
+
+priv struct Tips {
+    /// The boxes of this frame: a second tooltip of a widget goes next to its first.
+    boxes: Vec<TipBox> = []
+    /// Which widget of each layer has a tooltip, in this frame and the last one.
+    on_layers: Vec<LayerTip> = []
+    before: Vec<LayerTip> = []
+    last_shown: f64 = std.f64.NEG_INFINITY
+}
+
+priv fn tips_begin(mut t: Tips) {
+    std.mem.swap(mut t.before, mut t.on_layers)
+    t.on_layers.clear()
+    t.boxes.clear()
+}
+
+/// Shows `text` while the pointer rests on the widget (`on_hover_text`).
+pub fn Ui.hover_text(mut ui: Ui, r: Response, text: str) {
+    if !r.enabled || !tip_due(mut ui, r) { return }
+    let box = TipBox { widget: r.id, around: r.rect, count: 0 }
+    let at: Option<u64> = .None
+    for i in 0..ui.tips.boxes.len() { if ui.tips.boxes[i].widget == r.id { box = ui.tips.boxes[i]; at = .Some(i) } }
+    ui.tips.on_layers.retain { l => l.layer != r.layer }
+    ui.tips.on_layers.push(LayerTip { layer: r.layer, widget: r.id })
+
+    let where = tip_box(mut ui, r.id.with_n(box.count), box.around, text)
+    box.count += 1
+    box.around = box.around.union(where)
+    if at is .Some(i) { ui.tips.boxes[i] = box } else { ui.tips.boxes.push(box) }
+    ui.tips.last_shown = ui.time
+}
+
+/// Decides whether it is time for the tooltip (`should_show_tooltip`), and asks for a frame when it will be.
+priv fn tip_due(mut ui: Ui, r: Response) -> bool {
+    let since_scroll = (ui.time - ui.wheel.last).to_f32()
+    let since_click = ui.pointer.since_click()
+    let since_move = ui.pointer.since_move()
+    if since_scroll < TIP_DELAY {
+        ui.request_repaint_after((TIP_DELAY - since_scroll).to_f64())
+        return false
+    }
+    let open = ui.areas.visible_before.contains(LayerId { order: .Tooltip, id: r.id.with_n(0) })
+    // Whoever clicked knows what it is.
+    if since_click < since_move + 0.1 { return false }
+    if open && ui.pointer.pos is .Some(p) && r.rect.contains(p) { return true }
+    for l in ui.tips.before { if l.layer == r.layer && l.widget != r.id { return false } }
+    if !r.hovered || ui.pointer.pos is .None { return false }
+
+    // Moving on from one tooltip to the next shows it at once.
+    let recent = (ui.time - ui.tips.last_shown).to_f32() < TIP_GRACE
+    if !recent && !open {
+        if !ui.pointer.is_still() || !ui.scroll.is_zero() {
+            // The pointer is still moving.
+            ui.request_repaint()
+            return false
+        }
+        let wait = TIP_DELAY - std.f32.min(std.f32.min(since_scroll, since_move), since_click)
+        if 0.0 < wait {
+            ui.request_repaint_after(wait.to_f64())
+            return false
+        }
+    }
+    // Not while dragging something.
+    !(ui.pointer.any_down() && ui.pointer.moved_too_much)
+}
+
+/// Where a tooltip goes: `from` on the widget meets `to` on the tooltip, with a gap along `gap`.
+@derive(Copy)
+priv struct Side { from: Align2, to: Align2, gap: Vec2 }
+
+/// The first one that fits is taken. Below, and at the left edge, is what everybody expects.
+priv const SIDES: [Side; 12] = [
+    Side { from: .LeftBottom, to: .LeftTop, gap: Vec2 { x: 0.0, y: 1.0 } },
+    Side { from: .RightBottom, to: .RightTop, gap: Vec2 { x: 0.0, y: 1.0 } },
+    Side { from: .LeftTop, to: .LeftBottom, gap: Vec2 { x: 0.0, y: -1.0 } },
+    Side { from: .RightTop, to: .RightBottom, gap: Vec2 { x: 0.0, y: -1.0 } },
+    Side { from: .RightBottom, to: .LeftBottom, gap: Vec2 { x: 1.0, y: 0.0 } },
+    Side { from: .RightTop, to: .LeftTop, gap: Vec2 { x: 1.0, y: 0.0 } },
+    Side { from: .LeftBottom, to: .RightBottom, gap: Vec2 { x: -1.0, y: 0.0 } },
+    Side { from: .LeftTop, to: .RightTop, gap: Vec2 { x: -1.0, y: 0.0 } },
+    Side { from: .CenterTop, to: .CenterBottom, gap: Vec2 { x: 0.0, y: -1.0 } },
+    Side { from: .RightCenter, to: .LeftCenter, gap: Vec2 { x: 1.0, y: 0.0 } },
+    Side { from: .CenterBottom, to: .CenterTop, gap: Vec2 { x: 0.0, y: 1.0 } },
+    Side { from: .LeftCenter, to: .RightCenter, gap: Vec2 { x: -1.0, y: 0.0 } },
+]
+
+priv fn anchor_of(s: Side, around: Rect) -> Pos2 {
+    let f = factors(s.from)
+    let x = if f.x == 0.0 { around.min.x } else if f.x == 1.0 { around.max.x } else { around.center().x }
+    let y = if f.y == 0.0 { around.min.y } else if f.y == 1.0 { around.max.y } else { around.center().y }
+    Pos2 { x: x + s.gap.x * TIP_GAP, y: y + s.gap.y * TIP_GAP }
+}
+
+/// The side of `around` where something of this size stays inside `screen`.
+priv fn best_side(around: Rect, size: Vec2, screen: Rect) -> Side {
+    for s in SIDES { if screen.contains_rect(s.to.anchor(anchor_of(s, around), size.x, size.y)) { return s } }
+    SIDES[0]
+}
+
+/// Paints the box with its text. Returns where it is.
+priv fn tip_box(mut ui: Ui, id: Id, around: Rect, text: str) -> Rect {
+    let size = Vec2 { x: TIP_WIDTH, y: 0.0 }
+    if ui.areas.states.get_view(id) is .Some(s) && s.size is .Some(known) { size = known }
+    let side = best_side(around, size, ui.screen)
+    ui.begin_area(id, .Tooltip, anchor_of(side, around), pivot: side.to, sense: .Hover, width: TIP_WIDTH)
+
+    let edge = BOX_MARGIN + BOX_STROKE.width
+    let inner = ui.available().shrink(edge)
+    inner.max.x = std.f32.max(inner.max.x, inner.min.x)
+    inner.max.y = std.f32.max(inner.max.y, inner.min.y)
+    ui.begin_region(inner)
+    // As wide as it likes, also when the area was narrower with another text.
+    ui.set_max_width(TIP_WIDTH)
+    let j = job(text, TIP_FONT, TEXT_COLOR)
+    j.max_width = ui.available_width()
+    let g = ui.fonts.layout_label(j)
+    let (at, _) = ui.allocate(g.rect.width(), g.rect.height(), .Hover)
+    let box = ui.min_rect().expand(BOX_MARGIN).expand(BOX_STROKE.width)
+    let visible = ui.is_visible(at)
+    let content = ui.end_region()
+    if ui.is_visible(box) {
+        ui.rect_blurred(box.translate(6.0, 10.0), BOX_RADIUS, black(96), 8.0)
+        ui.rectangle(box, RectStyle { radius: BOX_RADIUS, fill: BOX_FILL, stroke: BOX_STROKE, kind: .Inside })
+    }
+    if visible { ui.galley(at.min, g) }
+    let _ = ui.allocate_rect(content.expand(edge), .Hover)
+    ui.end_area()
+}

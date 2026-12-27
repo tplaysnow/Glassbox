@@ -1,0 +1,201 @@
+/// Painting. Every shape becomes triangles in the current layer right away, in `ui.clip` and `ui.fade`
+/// opaque. Port of egui's painter.rs.
+namespace gui
+
+/// Where a mesh that is being painted began.
+@derive(Copy)
+priv struct MeshStart { vertices: u64 = 0, indices: u64 = 0, open: bool = false }
+
+/// Gets the current layer ready for triangles with this texture. False if nothing can show.
+priv fn aim(mut ui: Ui, texture: TextureId) -> bool {
+    if !ui.clip.is_positive() { return false }
+    let first = ui.layers[ui.at].mesh.indices.len().to_u32()
+    let n = ui.layers[ui.at].calls.len()
+    let same = n > 0 && ui.layers[ui.at].calls[n - 1].clip == ui.clip && ui.layers[ui.at].calls[n - 1].texture == texture
+    if !same { ui.layers[ui.at].calls.push(DrawCall { clip: ui.clip, texture, first, count: 0 }) }
+    !ui.hidden && ui.fade > 0.0
+}
+
+@inline
+priv fn faint(ui: Ui, c: Color) -> Color { if ui.fade < 1.0 { c.faded(ui.fade) } else { c } }
+@inline
+priv fn faint_stroke(ui: Ui, s: Stroke) -> Stroke { Stroke { width: s.width, color: faint(ui, s.color) } }
+
+/// Everything painted from now on is `k` opaque (`set_opacity`).
+pub fn Ui.set_opacity(mut ui: Ui, k: f32) { if std.f32.is_finite(k) { ui.fade = std.f32.clamp(k, 0.0, 1.0) } }
+/// `k` times as opaque as now (`multiply_opacity`).
+pub fn Ui.multiply_opacity(mut ui: Ui, k: f32) { if std.f32.is_finite(k) { ui.fade *= std.f32.clamp(k, 0.0, 1.0) } }
+
+// ------------------------------------------------------------------ shapes
+
+/// A straight line (`line_segment`).
+pub fn Ui.segment(mut ui: Ui, from: Pos2, to: Pos2, s: Stroke) {
+    if !aim(mut ui, ATLAS) { return }
+    ui.tess.segment(mut ui.layers[ui.at].mesh, ui.clip, from, to, faint_stroke(ui, s))
+}
+
+/// A line through `points` (`Shape::line`).
+pub fn Ui.line(mut ui: Ui, points: [Pos2], s: Stroke) {
+    if !aim(mut ui, ATLAS) { return }
+    ui.tess.polyline(mut ui.layers[ui.at].mesh, ui.clip, points, false, faint(ui, CLEAR), faint_stroke(ui, s))
+}
+
+/// The same, back to the start (`Shape::closed_line`).
+pub fn Ui.closed_line(mut ui: Ui, points: [Pos2], s: Stroke) { ui.polygon(points, CLEAR, s) }
+
+/// A filled convex shape with an outline (`Shape::convex_polygon`).
+pub fn Ui.polygon(mut ui: Ui, points: [Pos2], fill: Color, s: Stroke) {
+    if !aim(mut ui, ATLAS) { return }
+    ui.tess.polyline(mut ui.layers[ui.at].mesh, ui.clip, points, true, faint(ui, fill), faint_stroke(ui, s))
+}
+
+/// `dash` points drawn, `gap` points left out, along `points` (`Shape::dashed_line`).
+pub fn Ui.dashed_line(mut ui: Ui, points: [Pos2], s: Stroke, dash: f32, gap: f32) {
+    if ui.hidden || !(ui.fade > 0.0) || !aim(mut ui, ATLAS) { return }
+    ui.tess.dashes(mut ui.layers[ui.at].mesh, ui.clip, points, faint_stroke(ui, s), dash, gap)
+}
+
+/// A line whose colour changes along the way: `ink` gives it for each place (`PathStroke::new_uv`).
+pub fn Ui.shaded_line(mut ui: Ui, points: [Pos2], width: f32, ink: Pos2 -> Color) { shaded(mut ui, points, false, width, ink) }
+/// The same, back to the start.
+pub fn Ui.shaded_loop(mut ui: Ui, points: [Pos2], width: f32, ink: Pos2 -> Color) { shaded(mut ui, points, true, width, ink) }
+
+priv fn shaded(mut ui: Ui, points: [Pos2], closed: bool, width: f32, ink: Pos2 -> Color) {
+    if !aim(mut ui, ATLAS) { return }
+    let k = ui.fade
+    if k < 1.0 { ui.tess.shaded(mut ui.layers[ui.at].mesh, ui.clip, points, closed, width) { p => ink(p).faded(k) } } else { ui.tess.shaded(mut ui.layers[ui.at].mesh, ui.clip, points, closed, width, ink) }
+}
+
+/// A filled circle (`circle_filled`).
+pub fn Ui.disc(mut ui: Ui, center: Pos2, radius: f32, fill: Color) { ui.circle(center, radius, fill, NO_STROKE) }
+/// The outline of a circle (`circle_stroke`).
+pub fn Ui.ring(mut ui: Ui, center: Pos2, radius: f32, s: Stroke) { ui.circle(center, radius, CLEAR, s) }
+pub fn Ui.circle(mut ui: Ui, center: Pos2, radius: f32, fill: Color, s: Stroke) {
+    if !aim(mut ui, ATLAS) { return }
+    ui.tess.circle(mut ui.layers[ui.at].mesh, ui.clip, ui.fonts.discs(), center, radius, faint(ui, fill), faint_stroke(ui, s))
+}
+
+/// A filled rectangle with rounded corners (`rect_filled`).
+pub fn Ui.rect(mut ui: Ui, r: Rect, radius: f32, fill: Color) { ui.rectangle(r, RectStyle { radius, fill }) }
+/// The outline of one (`rect_stroke`).
+pub fn Ui.rect_stroke(mut ui: Ui, r: Rect, radius: f32, s: Stroke, kind: StrokeKind) { ui.rectangle(r, RectStyle { radius, stroke: s, kind }) }
+/// A soft one: glows and shadows (`RectShape::with_blur_width`).
+pub fn Ui.rect_blurred(mut ui: Ui, r: Rect, radius: f32, fill: Color, blur: f32) { ui.rectangle(r, RectStyle { radius, fill, blur }) }
+pub fn Ui.rectangle(mut ui: Ui, r: Rect, style: RectStyle) {
+    if !aim(mut ui, ATLAS) { return }
+    ui.tess.rectangle(mut ui.layers[ui.at].mesh, ui.clip, r, RectStyle { fill: faint(ui, style.fill), stroke: faint_stroke(ui, style.stroke), ..style })
+}
+
+/// An empty list for the points of a shape. Give it back with `give_points`: then nothing is allocated for
+/// it in the next frame.
+pub fn Ui.take_points(mut ui: Ui) -> Vec<Pos2> { std.mem.take(mut ui.points) }
+pub fn Ui.give_points(mut ui: Ui, move points: Vec<Pos2>) {
+    points.clear()
+    ui.points = move points
+}
+
+// ------------------------------------------------------------------ meshes
+
+/// Starts free triangles (`Shape::mesh`). Then `vertex` and `triangle`, and `end_mesh`. Nothing else is
+/// painted in between.
+pub fn Ui.begin_mesh(mut ui: Ui) {
+    let open = aim(mut ui, ATLAS)
+    ui.mesh_start = MeshStart { vertices: ui.layers[ui.at].mesh.vertices.len(), indices: ui.layers[ui.at].mesh.indices.len(), open }
+}
+/// A corner with its colour.
+@inline
+pub fn Ui.vertex(mut ui: Ui, pos: Pos2, color: Color) {
+    if ui.mesh_start.open { ui.layers[ui.at].mesh.vertices.push(Vertex { pos, uv: SOLID, color: faint(ui, color) }) }
+}
+/// Three corners by number: the first `vertex` after `begin_mesh` is 0.
+@inline
+pub fn Ui.triangle(mut ui: Ui, a: u32, b: u32, c: u32) {
+    if !ui.mesh_start.open { return }
+    let n = ui.mesh_start.vertices.to_u32()
+    ui.layers[ui.at].mesh.triangle(n + a, n + b, n + c)
+}
+pub fn Ui.end_mesh(mut ui: Ui) {
+    let s = ui.mesh_start
+    if !s.open { return }
+    ui.mesh_start.open = false
+    let around = NOTHING
+    for i in s.vertices..ui.layers[ui.at].mesh.vertices.len() {
+        let p = ui.layers[ui.at].mesh.vertices[i].pos
+        around = around.union(Rect { min: p, max: p })
+    }
+    if ui.clip.intersects(around) { return }
+    ui.layers[ui.at].mesh.vertices.truncate(s.vertices)
+    ui.layers[ui.at].mesh.indices.truncate(s.indices)
+}
+
+// ------------------------------------------------------------------ pictures
+
+/// Hands a picture to the GPU once, at the start: premultiplied RGBA, rows from the top.
+pub fn Ui.load_picture(mut ui: Ui, w: u32, h: u32, move rgba: Vec<u8>) -> TextureId {
+    ui.picture_count += 1
+    let id = TextureId { id: ui.picture_count }
+    ui.pictures.push(TextureUpdate { id, w, h, rw: w, rh: h, rgba: move rgba })
+    id
+}
+
+/// The part `uv` (0..1) of a picture in `r`, tinted with `tint`; `WHITE` leaves its colours (`image`).
+pub fn Ui.picture(mut ui: Ui, r: Rect, texture: TextureId, uv: Rect, tint: Color) {
+    if !aim(mut ui, texture) || !ui.clip.intersects(r) { return }
+    ui.layers[ui.at].mesh.rect_uv(r, uv, faint(ui, tint))
+}
+
+// ------------------------------------------------------------------ text
+
+/// One line of text placed at `at`. Returns where it is (`painter.text`).
+pub fn Ui.text(mut ui: Ui, at: Pos2, anchor: Align2, s: str, f: Font, color: Color) -> Rect {
+    let g = ui.fonts.simple(s, f, color)
+    let r = anchor.anchor(at, g.rect.width(), g.rect.height())
+    ui.galley(r.min, g)
+    r
+}
+
+/// Text in one style, laid out but not painted: to measure it, or to paint it with `galley`
+/// (`layout_no_wrap`).
+pub fn Ui.line_of(mut ui: Ui, s: str, f: Font, color: Color) -> Galley { ui.fonts.simple(s, f, color) }
+/// One line, cut off with "…" at `width` (`TextWrapping::truncate_at_width`).
+pub fn Ui.line_within(mut ui: Ui, s: str, width: f32, f: Font, color: Color) -> Galley {
+    set_words(mut ui.words, s, f, color)
+    ui.words.max_width = width
+    ui.words.max_rows = 1
+    ui.words.break_anywhere = true
+    ui.fonts.layout(ui.words)
+}
+/// Up to `rows` lines, cut off with "…". Lines break between words.
+pub fn Ui.rows_within(mut ui: Ui, s: str, width: f32, rows: u64, f: Font, color: Color) -> Galley {
+    set_words(mut ui.words, s, f, color)
+    ui.words.max_width = width
+    ui.words.max_rows = rows
+    ui.fonts.layout(ui.words)
+}
+/// One line with extra space after each letter.
+pub fn Ui.spaced(mut ui: Ui, s: str, f: Font, color: Color, spacing: f32) -> Galley {
+    set_words(mut ui.words, s, f, color)
+    ui.words.sections[0].letter_spacing = spacing
+    ui.fonts.layout(ui.words)
+}
+
+/// Makes `j` a job for `s` in one style, in the memory it has.
+priv fn set_words(mut j: Job, s: str, f: Font, color: Color) {
+    j.text.clear()
+    j.text.push(s)
+    j.sections[0] = Section { from: 0, to: s.len(), font: f, color }
+    j.max_width = std.f32.INFINITY
+    j.max_rows = 0xFFFF_FFFF_FFFF
+    j.break_anywhere = false
+}
+
+/// Text in several styles, or on several rows.
+pub fn Ui.layout(mut ui: Ui, j: Job) -> Galley { ui.fonts.layout(j) }
+
+/// Paints text that has been laid out, in the colours of its job.
+pub fn Ui.galley(mut ui: Ui, at: Pos2, g: Galley) { ui.galley_tinted(at, g, .None) }
+/// Paints it in one colour instead, if `color` is given (`galley_with_override_text_color`).
+pub fn Ui.galley_tinted(mut ui: Ui, at: Pos2, g: Galley, color: Option<Color>) {
+    if ui.fonts.chars(g) == 0 || !aim(mut ui, ATLAS) { return }
+    ui.fonts.paint(mut ui.layers[ui.at].mesh, ui.clip, g, at, color, ui.fade)
+}

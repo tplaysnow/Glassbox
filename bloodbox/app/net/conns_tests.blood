@@ -1,0 +1,75 @@
+namespace net.conns
+
+fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_octets([a, b, c, d]), port } }
+fn ip(s: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(s) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+
+test "connections: where the other end is" {
+    let me = Local { addrs: [ip("203.0.113.5"), ip("2001:db8:1::5")], nets: [(ip("203.0.113.5"), 24), (ip("2001:db8:1::5"), 64)] }
+    assert remote_scope(ip("127.0.0.1"), me) is .Loopback && remote_scope(ip("203.0.113.5"), me) is .Loopback
+    assert remote_scope(ip("::ffff:127.0.0.1"), me) is .Loopback && remote_scope(ip("::1"), me) is .Loopback
+    assert remote_scope(ip("203.0.113.77"), me) is .Lan && remote_scope(ip("2001:db8:1::9"), me) is .Lan
+    assert remote_scope(ip("192.168.1.2"), me) is .Lan && remote_scope(ip("fe80::1"), me) is .Lan && remote_scope(ip("fd00::1"), me) is .Lan && remote_scope(ip("224.0.0.1"), me) is .Lan
+    assert remote_scope(ip("203.0.114.1"), me) is .Internet && remote_scope(ip("2001:db8:2::1"), me) is .Internet && remote_scope(ip("0.0.0.0"), me) is .Any
+}
+
+test "connections: who can reach a listener" {
+    assert bound_scope(ip("0.0.0.0")) is .Any && bound_scope(ip("::")) is .Any && bound_scope(ip("127.0.0.1")) is .Loopback
+    assert bound_scope(ip("192.168.0.4")) is .Lan && bound_scope(ip("203.0.113.5")) is .Internet
+}
+
+test "connections: listeners have no other end" {
+    let c = tcp(v4(0, 0, 0, 0, 80), v4(0, 0, 0, 0, 0), 2, 7, Local {})
+    assert c.remote is .None && c.state == .Some(net.TcpState.Listen) && c.scope is .Any && c.pid == 7
+    let bound = tcp(v4(127, 0, 0, 1, 80), v4(0, 0, 0, 0, 0), 1, 7, Local {})
+    assert bound.remote is .None && bound.scope is .Loopback && bound.state == .Some(net.TcpState.Closed)
+    let open = tcp(v4(192, 168, 1, 5, 5000), v4(203, 0, 113, 9, 443), 5, 7, Local {})
+    assert open.remote == .Some(v4(203, 0, 113, 9, 443)) && open.scope is .Internet
+    assert tcp_state(12) is .DeleteTcb && tcp_state(13) is .Unknown && tcp_state(0) is .Unknown
+}
+
+fn conn(pid: u32, port: u16, name: Option<str>) -> net.Conn { net.Conn { proto: .Tcp, local: v4(192, 168, 1, 5, port), remote: .Some(v4(203, 0, 113, 9, 443)), pid, remote_host: name.clone() } }
+
+test "connections: names move to the next table" {
+    let old: Vec<net.Conn> = [conn(1, 10, .Some("a")), conn(1, 11, .None), conn(2, 9, .Some("b")), conn(3, 1, .Some("c"))]
+    let new: Vec<net.Conn> = [conn(1, 10, .None), conn(1, 12, .None), conn(2, 8, .None), conn(2, 9, .None), conn(4, 1, .None)]
+    let shown: Vec<net.Conn> = []
+    copy_into(mut shown, old)
+    assert shown.len() == 4 && shown[2].remote_host == .Some("b") && shown[1].remote_host is .None
+    // The same connections, one of them further along and with a name.
+    let later = old.clone()
+    later[1].state = .Some(net.TcpState.TimeWait)
+    later[1].remote_host = .Some("e")
+    later[2].remote_host = .None
+    copy_into(mut shown, later)
+    assert shown[1].state == .Some(net.TcpState.TimeWait) && shown[1].remote_host == .Some("e") && shown[2].remote_host is .None && shown[3].remote_host == .Some("c")
+    carry_names(mut old, mut new)
+    assert new[0].remote_host == .Some("a") && new[3].remote_host == .Some("b") && new[1].remote_host is .None && new[4].remote_host is .None
+    new[4].remote_host = .Some("d")
+    copy_into(mut shown, new)
+    assert shown.len() == 5
+    for i in 0..5u64 { assert order(shown[i], new[i]) is .Equal && shown[i].remote_host == new[i].remote_host }
+}
+
+test "connections: what can't be closed, and what Windows is told" {
+    let c = conn(1, 0x1234, .None)
+    match row_of(c) {
+        .Ok(r) => { assert r.state == 12 && r.local_port == 0x3412 && r.remote_port == 0xBB01 && r.local == 0x0501_A8C0 }
+        .Err(_) => { assert false }
+    }
+    c.remote = .None
+    assert if row_of(c) is .Err(e) { e.starts_with("A listening port") } else { false }
+    c.proto = .Udp
+    assert if row_of(c) is .Err(e) { e.starts_with("Only IPv4 TCP") } else { false }
+}
+
+test "connections: this PC's own, in order" {
+    provide { std.Unsafe } { provide { os.Host } {
+        let r = Reader {}
+        let all: Vec<net.Conn> = []
+        assert r.read(mut all) is .Ok(_)
+        assert !all.is_empty()
+        for i in 1..all.len() { assert !(order(all[i - 1], all[i]) is .Greater) }
+        // Every PC listens somewhere.
+        assert all.find_index({ c => c.state == .Some(net.TcpState.Listen) }) is .Some(_)
+    } }
+}

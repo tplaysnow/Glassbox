@@ -1,0 +1,54 @@
+/// Where the map puts its nodes.
+namespace netui.devices
+
+test "a layout has a place for everybody and stays inside" {
+    for size in [(740.0f32, 380.0f32), (1160.0, 640.0), (2160.0, 1060.0), (700.0, 200.0), (380.0, 300.0), (90.0, 60.0), (1.0, 1.0), (0.0, 0.0), (-40.0, -20.0)] {
+        let area = gui.rect_at(gui.pos2(20.0, 50.0), size.0, size.1)
+        for n in [0u64, 1, 2, 7, 12, 26, 40, 77, 120] {
+            let l = layout(n, area)
+            let sum: u64 = 0
+            for r in 0..l.count {
+                let ring = l.rings[r]
+                assert ring.n > 0 && std.f32.is_finite(ring.rx) && std.f32.is_finite(ring.ry) && std.f32.is_finite(ring.start)
+                if size.1 > 100.0 { assert ring.rx + l.scale.badge / 2.0 <= area.width() / 2.0 + 0.01 && ring.ry + l.scale.badge / 2.0 <= area.height() / 2.0 + 0.01 }
+                // Without any room they are one on the other.
+                if r > 0 { assert ring.rx >= l.rings[r - 1].rx }
+                sum += ring.n
+            }
+            assert sum == n
+        }
+    }
+}
+
+test "few devices are large, many are small" {
+    let area = gui.rect_at(gui.pos2(0.0, 0.0), 1160.0, 640.0)
+    assert layout(6, area).scale.badge == 34.0 && layout(6, area).count == 1 && layout(120, area).scale.badge < 34.0
+}
+
+test "devices are shared out by the room there is" {
+    assert distribute(0, [3, 5, 0, 0], 2) == [0, 0, 0, 0]
+    assert distribute(8, [4, 8, 0, 0], 2) == [2, 6, 0, 0]
+    assert distribute(12, [4, 8, 0, 0], 2) == [4, 8, 0, 0]
+    // More than there is room for: the rest goes on the outermost.
+    assert distribute(30, [4, 8, 0, 0], 2) == [10, 20, 0, 0] && distribute(13, [4, 8, 0, 0], 2) == [4, 9, 0, 0]
+}
+
+test "outer nodes are between the inner ones" {
+    let rings: [Ring; 4] = [Ring { rx: 1.0, ry: 1.0, n: 6 }, Ring { rx: 2.0, ry: 2.0, n: 6 }, Ring {}, Ring {}]
+    stagger(mut rings, 2)
+    assert rings[0].start == PI
+    let apart = PI
+    for i in 0..6u64 { apart = std.f32.min(apart, ang_dist(rings[1].start, rings[0].start + TAU / 6.0 * i.to_f32())) }
+    assert std.f32.abs(apart - TAU / 12.0) < 0.001
+    assert std.f32.abs(ang_dist(0.1, TAU - 0.1) - 0.2) < 0.001 && std.f32.abs(ang_dist(-9.0, -9.0 + PI) - PI) < 0.001
+}
+
+test "a ray leaves a box" {
+    let r = gui.ltrb(-20.0, 10.0, 20.0, 30.0)
+    assert ray_exit(gui.pos2(0.0, 0.0), gui.vec2(0.0, 1.0), r) == .Some(30.0)
+    assert ray_exit(gui.pos2(0.0, 0.0), gui.vec2(0.0, -1.0), r) is .None && ray_exit(gui.pos2(0.0, 0.0), gui.vec2(1.0, 0.0), r) is .None
+}
+
+test "a node springs in" {
+    assert std.f32.abs(ease_out_back(0.0)) < 0.0001 && ease_out_back(1.0) == 1.0 && ease_out_back(9.0) == 1.0 && ease_out_back(0.7) > 1.0
+}

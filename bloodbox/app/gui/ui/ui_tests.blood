@@ -1,0 +1,269 @@
+/// What a user can feel: clicks, layers, scrolling, tooltips, and when the next frame comes. The numbers come from
+/// egui, which `ui_lab` runs side by side with this.
+namespace gui
+
+/// A window for tests: `next` draws a frame a sixtieth of a second later.
+struct Lab { pub ui: Ui, pub input: Input, pub frame: Frame = Frame {}, pub out: Output = Output {}, pub at: Pos2 = Pos2 {} }
+
+fn lab() -> Lab needs { os.Host } { Lab { ui: Ui.new(), input: Input { screen: ltrb(0.0, 0.0, 400.0, 300.0) } } }
+fn Lab.begin(mut l: Lab, secs: f64) { l.input.time += secs; l.ui.begin_frame(mut l.input) }
+fn Lab.end(mut l: Lab) { l.ui.end_frame(mut l.frame, mut l.out) }
+fn Lab.move_to(mut l: Lab, x: f32, y: f32) { l.at = pos2(x, y); l.input.events.push(.PointerMoved(l.at)) }
+fn Lab.button(mut l: Lab, pressed: bool) { l.input.events.push(.PointerButton { pos: l.at, button: .Primary, pressed, mods: l.input.mods }) }
+fn Lab.key(mut l: Lab, key: Key) { l.input.events.push(.Key { key, pressed: true, repeat: false, mods: l.input.mods }) }
+
+priv const FRAME: f64 = 0.016666666666666666
+
+/// Draws one button and tells what happened to it.
+fn Lab.button_frame(mut l: Lab, sense: Sense) -> Response {
+    l.begin(FRAME)
+    let r = l.ui.interact(ltrb(10.0, 10.0, 60.0, 30.0), id("button"), sense)
+    l.end()
+    r
+}
+
+test "a click, a double click and a drag" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let _ = l.button_frame(.ClickDrag)
+    l.move_to(30.0, 20.0)
+    let r = l.button_frame(.ClickDrag)
+    assert r.hovered && r.contains_pointer && !r.down
+    l.button(true)
+    let r = l.button_frame(.ClickDrag)
+    // It could still be a click, so no drag yet.
+    assert r.down && !r.dragged && !r.clicked && r.pos == .Some(pos2(30.0, 20.0))
+    l.button(false)
+    let r = l.button_frame(.ClickDrag)
+    assert r.clicked && r.clicked_by_mouse && !r.double_clicked && !r.down
+    l.button(true)
+    let _ = l.button_frame(.ClickDrag)
+    l.button(false)
+    assert l.button_frame(.ClickDrag).double_clicked
+    // Moving more than 6 points makes it a drag, and letting go is no click then.
+    l.button(true)
+    let _ = l.button_frame(.ClickDrag)
+    l.move_to(40.0, 24.0)
+    let r = l.button_frame(.ClickDrag)
+    assert r.drag_started && r.dragged
+    l.move_to(300.0, 200.0)
+    let r = l.button_frame(.ClickDrag)
+    // While it is dragged it counts as hovered, wherever the pointer is.
+    assert r.dragged && r.hovered && !r.contains_pointer
+    l.button(false)
+    let r = l.button_frame(.ClickDrag)
+    assert r.drag_stopped && !r.clicked
+} } }
+
+test "a button that is off does nothing" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let clicks: u64 = 0
+    l.move_to(30.0, 20.0)
+    for i in 0..6u64 {
+        if i % 2 == 1 { l.button(i % 4 == 1) }
+        l.begin(FRAME)
+        l.ui.begin_scope(l.ui.available())
+        l.ui.disable()
+        let r = l.ui.interact(ltrb(10.0, 10.0, 60.0, 30.0), id("off"), .Click)
+        if r.clicked || r.hovered { clicks += 1 }
+        assert !l.ui.is_enabled() && l.ui.fade == 0.5
+        let _ = l.ui.end_scope()
+        assert l.ui.is_enabled() && l.ui.fade == 1.0
+        l.end()
+    }
+    assert clicks == 0 && l.ui.unbalanced == 0
+} } }
+
+test "what is in front gets the click" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let (behind, front) = (0u64, 0u64)
+    l.move_to(30.0, 20.0)
+    for i in 0..8u64 {
+        if i == 5 || i == 6 { l.button(i == 5) }
+        l.begin(FRAME)
+        if l.ui.interact(ltrb(10.0, 10.0, 60.0, 30.0), id("behind"), .Click).clicked { behind += 1 }
+        l.ui.begin_area(id("box"), .Foreground, pos2(0.0, 0.0))
+        let (_, r) = l.ui.allocate(200.0, 100.0, .Click)
+        l.ui.rect(r.rect, 4.0, WHITE)
+        if r.clicked { front += 1 }
+        assert l.ui.end_area() == ltrb(0.0, 0.0, 200.0, 100.0)
+        // The first frame only measures.
+        assert l.ui.paints_on(.Foreground, id("box")) == (i > 0)
+        l.end()
+    }
+    assert behind == 0 && front == 1 && l.ui.unbalanced == 0
+} } }
+
+test "no frames without a reason" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    for i in 0..4 {
+        l.begin(FRAME)
+        l.end()
+        // The first two settle.
+        assert l.out.repaint_after == if i < 1 { 0.0 } else { std.f64.INFINITY }
+    }
+    // The pointer moved: this frame and one more.
+    l.move_to(5.0, 5.0)
+    l.begin(FRAME)
+    l.end()
+    assert l.out.repaint_after == 0.0
+    l.begin(FRAME)
+    l.end()
+    assert l.out.repaint_after == 0.0
+    l.begin(FRAME)
+    l.end()
+    assert l.out.repaint_after == std.f64.INFINITY
+    // A frame early, because it takes a frame to draw it.
+    l.begin(FRAME)
+    l.ui.request_repaint_after(0.5)
+    l.ui.request_repaint_after(2.0)
+    l.end()
+    assert std.f64.abs(l.out.repaint_after - 0.483333332) < 1.0e-8
+} } }
+
+test "a wheel turn glides" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let last: f32 = 0.0
+    let first: u64 = 0
+    for i in 0..60u64 {
+        if i == 3 { l.move_to(50.0, 50.0) }
+        if i == 6 { l.input.events.push(.Wheel { unit: .Line, delta: vec2(0.0, -3.0), mods: Mods {} }) }
+        l.begin(FRAME)
+        l.ui.spacing = vec2(0.0, 0.0)
+        let (from, to) = l.ui.begin_scroll_rows(id("rows"), 20.0, 100)
+        first = from
+        assert to - from <= 17
+        for _ in from..to { let _ = l.ui.allocate(100.0, 20.0, .Hover) }
+        let s = l.ui.end_scroll()
+        assert s.offset >= last && s.content.y == 2000.0
+        if i == 6 { assert s.offset > 10.0 && s.offset < 60.0 }
+        last = s.offset
+        l.end()
+    }
+    // Three lines of 40 points; the first row is the one the edge cuts.
+    assert std.f32.abs(last - 120.0) < 0.01 && first == std.f32.floor(last / 20.0).to_u64() && l.ui.scroll_offset(id("rows")) == .Some(last) && l.out.repaint_after == std.f64.INFINITY
+} } }
+
+test "a tooltip waits half a second" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let shown: u64 = 0
+    l.move_to(30.0, 20.0)
+    for i in 1..80u64 {
+        l.begin(FRAME)
+        let r = l.ui.interact(ltrb(10.0, 10.0, 60.0, 30.0), id("button"), .Click)
+        l.ui.hover_text(r, "What it does")
+        l.end()
+        let tip = l.frame.vertices.len() > 0
+        if tip && shown == 0 { shown = i }
+    }
+    assert shown >= 30 && shown <= 34
+} } }
+
+test "a rested page allocates nothing" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let before: u64 = 0
+    for i in 0..30 {
+        if i == 10 { before = std.perf.heap_allocs() }
+        l.begin(FRAME)
+        glass.card(mut l.ui, ltrb(10.0, 10.0, 200.0, 100.0), 22.0)
+        let _ = glass.pill_button(mut l.ui, id("b"), ltrb(20.0, 20.0, 120.0, 50.0), "Look for devices again", .Accent, true)
+        let g = glass.elided(mut l.ui, "A line that is too long for its place", 90.0, font(13.0), WHITE)
+        l.ui.galley(pos2(20.0, 60.0), g)
+        l.ui.begin_scroll(id("s"))
+        for _ in 0..20 { let _ = l.ui.allocate(100.0, 20.0, .Hover) }
+        let _ = l.ui.end_scroll()
+        l.end()
+    }
+    assert std.perf.heap_allocs() == before && g_ok(l.frame)
+} } }
+priv fn g_ok(f: Frame) -> bool { f.calls.len() > 0 && f.indices.len() % 3 == 0 && !f.indices.any { i => i.to_u64() >= f.vertices.len() } }
+
+test "animations" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    let values: Vec<f32> = []
+    for i in 0..20u64 {
+        l.begin(FRAME)
+        let v = l.ui.animate_bool(id("a"), i >= 3, 0.1)
+        // The first value is there at once.
+        assert l.ui.animate_value(id("b"), 5.0, 0.4) == 5.0
+        values.push(v)
+        l.end()
+    }
+    assert values[0] == 0.0 && values[2] == 0.0 && values[3] > 0.16 && values[3] < 0.17 && values[8] > 0.99 && values[19] == 1.0
+    assert l.out.repaint_after == std.f64.INFINITY
+} } }
+
+test "Ctrl and plus make everything larger" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    l.input.mods = Mods { ctrl: true }
+    for k in [Key.Char('+'), .Char('+'), .Char('-')] { l.key(k); l.begin(FRAME); l.end() }
+    assert std.f32.abs(l.ui.zoom - 1.1) < 0.001 && l.out.repaint_after == 0.0
+    l.key(.Char('0'))
+    l.begin(FRAME)
+    l.end()
+    assert l.ui.zoom == 1.0
+} } }
+
+test "keys are taken once" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    l.key(.Escape)
+    l.begin(FRAME)
+    assert l.ui.key_pressed(.Escape) && l.ui.consume_key(Mods {}, .Escape) && !l.ui.consume_key(Mods {}, .Escape) && !l.ui.key_pressed(.Escape)
+    l.end()
+} } }
+
+test "places follow each other" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    l.begin(FRAME)
+    l.ui.begin_scope(ltrb(50.0, 40.0, 250.0, 240.0))
+    assert l.ui.max_rect() == ltrb(50.0, 40.0, 250.0, 240.0)
+    let (a, _) = l.ui.allocate(100.0, 20.0, .Hover)
+    let (b, _) = l.ui.allocate(80.0, 10.0, .Hover)
+    l.ui.add_space(7.0)
+    let (c, _) = l.ui.allocate(80.0, 10.0, .Hover)
+    assert a == ltrb(50.0, 40.0, 150.0, 60.0) && b == ltrb(50.0, 63.0, 130.0, 73.0) && c == ltrb(50.0, 83.0, 130.0, 93.0)
+    assert l.ui.available_width() == 200.0 && l.ui.end_scope() == ltrb(50.0, 40.0, 150.0, 93.0)
+    l.end()
+    assert l.ui.unbalanced == 0
+} } }
+
+test "a worker's request gets two frames" { provide { std.Unsafe } { provide { os.Host } {
+    let l = lab()
+    for _ in 0..4u64 { l.begin(FRAME); l.end() }
+    assert l.out.repaint_after == std.f64.INFINITY
+    l.input.woken = true
+    l.begin(0.7)
+    l.end()
+    assert l.out.repaint_after == 0.0
+    l.input.woken = false
+    l.begin(FRAME)
+    l.end()
+    assert l.out.repaint_after == std.f64.INFINITY
+} } }
+
+/// Frame `i`: more in some frames than in others, and nothing but an area in one.
+fn Lab.crowd(mut l: Lab, i: u64) {
+    l.begin(FRAME)
+    if i != 3 { for k in 0..20 + i * 7 { l.ui.rect(ltrb(k.to_f32(), 5.0, k.to_f32() + 40.0, 60.0), 6.0, WHITE) } }
+    l.ui.begin_area(id("over"), .Foreground, pos2(20.0, 20.0))
+    l.ui.rect(ltrb(20.0, 20.0, 50.0, 50.0), 3.0, WHITE)
+    let _ = l.ui.end_area()
+    l.end()
+}
+
+test "a frame whose buffers go back looks the same, and one set of them is enough" { provide { std.Unsafe } { provide { os.Host } {
+    let (kept, back) = (lab(), lab())
+    for i in 0..6u64 {
+        back.ui.take_back(mut back.frame)
+        // The big ones are with the layer again.
+        assert back.frame.vertices.len() <= 100
+        kept.crowd(i)
+        back.crowd(i)
+        assert kept.frame.vertices == back.frame.vertices && kept.frame.indices == back.frame.indices && kept.frame.calls.len() == back.frame.calls.len()
+    }
+    // Twice in a row, and with a frame nothing was lent to.
+    back.ui.take_back(mut back.frame)
+    back.ui.take_back(mut back.frame)
+    let other = Frame {}
+    back.ui.take_back(mut other)
+    assert other.vertices.is_empty()
+} } }
