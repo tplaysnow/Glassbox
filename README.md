@@ -1,6 +1,6 @@
 # Glassbox
 
-A lightweight task manager for Windows 11 with a liquid-glass look. It shows what your PC is doing, what is on your network, what
+A lightweight task manager with a liquid-glass look. It shows what your PC is doing, what is on your network, what
 fills your drives and what your graphics card is up to, and it lets you do something about it.
 
 ![The Processes tab: cards for CPU, GPU, memory, disk and network above a list of processes, with details of one beside it](docs/images/processes.webp)
